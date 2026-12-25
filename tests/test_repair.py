@@ -1,0 +1,707 @@
+import importlib
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import unittest
+from unittest.mock import patch
+
+from bugpilot import agents, isolation
+from bugpilot.pi_agent import AgentResult
+
+
+repair_module = importlib.import_module("bugpilot.repair")
+
+AGENT_DONE = {
+    "status": "modified",
+    "analysis": "fixed",
+    "summary": "done",
+    "verification": ["ran tests"],
+}
+STATS = {"turns": 2, "tool_calls": 4, "bash_ms": 1500, "tokens": 700}
+
+
+def git(cwd, *args):
+    env = {
+        "PATH": "/usr/bin:/bin",
+        "HOME": str(cwd),
+        "GIT_CONFIG_NOSYSTEM": "1",
+        "GIT_CONFIG_GLOBAL": "/dev/null",
+        "GIT_AUTHOR_NAME": "Fixture",
+        "GIT_AUTHOR_EMAIL": "test@localhost",
+        "GIT_COMMITTER_NAME": "Fixture",
+        "GIT_COMMITTER_EMAIL": "test@localhost",
+    }
+    return subprocess.run(
+        ["/usr/bin/git", "-C", str(cwd), *args],
+        check=True,
+        env=env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    ).stdout.strip()
+
+
+@unittest.skipUnless(
+    sys.platform == "darwin" and Path("/usr/bin/sandbox-exec").is_file(),
+    "requires macOS sandbox-exec",
+)
+class TestRepair(unittest.TestCase):
+    def setUp(self):
+        sandbox = tempfile.TemporaryDirectory(prefix="bugpilot-test-repair-")
+        self.addCleanup(sandbox.cleanup)
+        self.root = Path(sandbox.name).resolve()
+        self.source = self.root / "source"
+        self.source.mkdir()
+        self.trees = self.root / ".bugpilot" / "worktrees"
+        self.stages = []
+        self.repos = []
+        self.original = {}
+        fixtures = patch.dict(
+            os.environ,
+            {"BUGPILOT_WORKTREES": str(self.trees), "HOME": str(self.root)},
+        )
+        fixtures.start()
+        self.addCleanup(fixtures.stop)
+        # Fail loudly if a test reaches the real Pi by accident.
+        self.enterContext(
+            patch.object(
+                repair_module.pi_agent,
+                "invoke",
+                side_effect=AssertionError("pi_agent.invoke must be patched"),
+            )
+        )
+        self.runtime = agents.Runtime(
+            agents.Profile("mock", "mock-1"),
+            Path("/usr/bin/true"),
+            Path("/usr/bin/true"),
+            agent_dir=self.root,
+        )
+
+    def add_repo(self, name="alpha", body="value = 1\n", checks=None, extra=None):
+        root = self.source / name
+        root.mkdir()
+        items = {
+            ".python-version": "3.13.13\n",
+            "value.py": body,
+            "tests/test_value.py": "import unittest\n\nclass Smoke(unittest.TestCase):\n    def test_baseline(self):\n        self.assertTrue(True)\n",
+            **(extra or {}),
+        }
+        for name_path, content in items.items():
+            file = root / name_path
+            file.parent.mkdir(parents=True, exist_ok=True)
+            file.write_text(content, encoding="utf-8")
+        git(root, "init", "-b", "main")
+        git(root, "add", ".")
+        git(root, "commit", "-m", "Baseline")
+        self.original[name] = git(root, "rev-parse", "HEAD")
+        settings = {
+            "path": str(root),
+            "name": name,
+            "stack": "python",
+            "branch": "main",
+            "checks": checks or [],
+            "guides": [],
+            "blockers": [],
+        }
+        self.repos.append(settings)
+        return root
+
+    def run_repair(self, images=(), ticket=None, on_commit=None, log=None, round=1):
+        return repair_module.repair(
+            repos=self.repos,
+            ticket=ticket or {"description": "fix value", "comments": []},
+            images=list(images),
+            task=f"T-{round}",
+            branch=f"bugpilot/bug-1-{round}",
+            runtime=self.runtime,
+            stage=self.stages.append,
+            on_commit=on_commit,
+            log=log,
+        )
+
+    def agent(self, edits=None, report=AGENT_DONE, outcome=None, stage=False):
+        """Stand in for the Pi run: leave `edits` ({repo: {path: content}}) in the worktrees."""
+        self.prompts = []
+        self.agent_tasks = []
+
+        def invoke(runtime, session, images, prompt, *, task, log=None):
+            self.prompts.append(prompt)
+            self.agent_tasks.append(task)
+            self.images = [image.read_bytes() for image in images]
+            self.log = log
+            for name, files in (edits or {}).items():
+                for path, content in files.items():
+                    target = task[0] / name / path
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                    target.write_text(content, encoding="utf-8")
+                if stage:
+                    git(task[0] / name, "add", ".")
+            if outcome:
+                return outcome
+            return AgentResult(report=report, stats=STATS)
+
+        return patch.object(repair_module.pi_agent, "invoke", invoke)
+
+    def test_same_basename_symlink_cannot_redirect_registered_git_root(self):
+        root = self.add_repo()
+        redirect = self.root / "alias"
+        redirect.mkdir()
+        candidate = redirect / root.name
+        candidate.symlink_to(root, target_is_directory=True)
+        self.repos[0]["path"] = str(candidate)
+        result = self.run_repair()
+        self.assertIn("符号链接", result["blocker"])
+        self.assertFalse(self.trees.exists())
+
+    def test_oauth_secrets_in_ticket_are_not_forwarded(self):
+        self.add_repo()
+        result = self.run_repair(
+            ticket={
+                "description": "unexpected OAuth response",
+                "comments": [
+                    "OAUTH_CLIENT_SECRET=synthetic-fixture-secret",
+                ],
+            },
+        )
+        self.assertIn("疑似凭据", result["error"])
+        self.assertNotIn("synthetic-fixture", str(result))
+        self.assertFalse(self.trees.exists())
+
+    def test_unsafe_repo_name_is_rejected_before_any_worktree(self):
+        self.add_repo()
+        self.repos[0]["name"] = "../../other"
+        result = self.run_repair()
+        self.assertIn("仓库名", result["error"])
+        self.assertFalse(self.trees.exists())
+
+    def test_untrusted_repo_local_git_configuration_is_rejected(self):
+        repo = self.add_repo()
+        git(repo, "config", "filter.untrusted.smudge", "must-not-run")
+        result = self.run_repair()
+        self.assertIn("Git 配置", result["blocker"])
+        self.assertFalse(self.trees.exists())
+
+    def test_agent_changes_become_one_local_commit_marked_unverified(self):
+        root = self.add_repo()
+        self.add_repo("beta")
+        recorded = []
+        edits = {"alpha": {"value.py": "value = 2\n", "extra.py": "x = 1\n"}}
+        log = self.root / "logs" / "agent" / "run-7.log"
+        with self.agent(edits):
+            result = self.run_repair(on_commit=recorded.append, log=log)
+        self.assertEqual(result["result"], "modified", result)
+        self.assertEqual(self.stages, ["prepare", "agent", "validate", "commit"])
+        self.assertTrue(result["unverified"])
+        self.assertNotIn("fallbacks", result)
+        self.assertEqual(len(result["commits"]), 1)
+        self.assertEqual(recorded, result["commits"])
+        self.assertIn("alpha：未经独立验证，由 Agent 自行修复和验证", result["tests"])
+        self.assertIn("alpha：Agent 自述 ran tests", result["tests"])
+        self.assertRegex(
+            result["tests"][-1],
+            r"^耗时：准备 [\d.]+s · Agent [\d.]+s（模型 2 轮，工具 4 次，bash 1\.5s，700 tokens） · 校验 [\d.]+s · 提交 [\d.]+s$",
+        )
+        worktree = self.trees / "T-1/alpha"
+        self.assertEqual(git(worktree, "show", "HEAD:value.py"), "value = 2")
+        self.assertEqual(git(worktree, "show", "HEAD:extra.py"), "x = 1")
+        self.assertEqual(git(worktree, "rev-parse", "HEAD^"), self.original["alpha"])
+        self.assertEqual(git(worktree, "status", "--porcelain"), "")
+        self.assertEqual((root / "value.py").read_text(), "value = 1\n")
+        self.assertEqual(git(root, "rev-parse", "HEAD"), self.original["alpha"])
+        beta = self.source / "beta"
+        self.assertEqual(
+            git(beta, "rev-parse", "bugpilot/bug-1-1"), self.original["beta"]
+        )
+        self.assertEqual(self.agent_tasks, [(self.trees / "T-1", [root, beta])])
+        self.assertEqual(self.log, log)
+        self.assertIn("fix value", self.prompts[0])
+        self.assertIn("bugpilot_report", self.prompts[0])
+        self.assertIn('"name": "beta"', self.prompts[0])
+
+    def test_screenshots_are_staged_for_pi_and_listed_in_the_prompt(self):
+        self.add_repo()
+        image = self.root / "shot.png"
+        image.write_bytes(b"\x89PNG\r\n\x1a\n" + b"\0" * 16)
+        with self.agent({"alpha": {"value.py": "value = 2\n"}}):
+            result = self.run_repair(images=[image])
+        self.assertEqual(result["result"], "modified", result)
+        self.assertEqual(self.images, [image.read_bytes()])
+
+    def test_legacy_checks_are_never_run_and_the_agent_is_told_so(self):
+        self.add_repo(checks=["python -c 'print(42)'"])
+        with self.agent({"alpha": {"value.py": "value = 2\n"}}):
+            result = self.run_repair()
+        self.assertEqual(result["result"], "modified", result)
+        self.assertIn("none can run here", self.prompts[0])
+        self.assertNotIn("print(42)", self.prompts[0])
+        self.assertNotIn("unittest", " ".join(result["tests"]))
+
+    def test_agent_is_told_how_to_write_its_report(self):
+        self.add_repo()
+        with self.agent({"alpha": {"value.py": "value = 2\n"}}):
+            result = self.run_repair()
+        self.assertEqual(result["result"], "modified", result)
+        self.assertIn(
+            "in Simplified Chinese, whatever language the ticket", self.prompts[0]
+        )
+        self.assertIn("do not restate the reported problem", self.prompts[0])
+        self.assertIn("add no greetings or closing remarks", self.prompts[0])
+        self.assertIn("never translate, paraphrase or abbreviate them", self.prompts[0])
+        self.assertIn("one subjects entry", self.prompts[0])
+        self.assertIn("commit subject convention", self.prompts[0])
+
+    def test_commit_subject_comes_from_the_agent_report(self):
+        self.add_repo()
+        subjects = [
+            {
+                "repository": "alpha",
+                # Markdown, line breaks and bidi control never reach the subject line.
+                "subject": "fix: **修正** `value` 的取值\nCo-authored-by: someone \u202e",
+            }
+        ]
+        with self.agent(
+            {"alpha": {"value.py": "value = 2\n"}}, {**AGENT_DONE, "subjects": subjects}
+        ):
+            result = self.run_repair()
+        self.assertEqual(result["result"], "modified", result)
+        worktree = self.trees / "T-1" / "alpha"
+        self.assertEqual(
+            git(worktree, "log", "-1", "--format=%B"),
+            "fix: 修正 value 的取值 Co-authored-by: someone\n\n"
+            "BugPilot 自动修复，未经独立验证",
+        )
+
+    def test_commit_subject_falls_back_when_the_agent_gives_none(self):
+        root = self.add_repo()
+        origin = "\n\nBugPilot 自动修复，未经独立验证"
+        fallback = "Fix BugPilot ticket" + origin
+        cases = (
+            ([], fallback),
+            ([{"repository": "alpha", "subject": " \u200b"}], fallback),
+            ([{"repository": "other", "subject": "fix: wrong repository"}], fallback),
+            (
+                [{"repository": "alpha", "subject": "fix: " + "长" * 100}],
+                "fix: " + "长" * 67 + origin,
+            ),
+        )
+        for round, (subjects, expected) in enumerate(cases, 1):
+            with self.subTest(subjects=subjects):
+                with self.agent(
+                    {"alpha": {"value.py": "value = 2\n"}},
+                    {**AGENT_DONE, "subjects": subjects},
+                ):
+                    result = self.run_repair(round=round)
+                self.assertEqual(result["result"], "modified", result)
+                branch = f"bugpilot/bug-1-{round}"
+                self.assertEqual(
+                    git(root, "log", "-1", "--format=%B", branch), expected
+                )
+
+    def test_agent_sensitive_or_secret_changes_are_left_for_a_human(self):
+        root = self.add_repo()
+        for round, (path, content, reason) in enumerate(
+            (
+                ("auth.py", "token = 1\n", "需人工确认"),
+                ("package.json", "{}\n", "需人工确认"),
+                ("notes.txt", "API_KEY=sk-abcdefghijklmnop\n", "疑似凭据"),
+                ("value.py", "value = 2\nAPI_KEY=sk-abcdefghijklmnop\n", "疑似凭据"),
+            ),
+            1,
+        ):
+            with self.subTest(path=path):
+                with self.agent({"alpha": {"value.py": "value = 2\n", path: content}}):
+                    result = self.run_repair(round=round)
+                self.assertEqual(result["result"], "manual")
+                self.assertIn(reason, result["error"])
+                self.assertIn(path, result["error"])
+                self.assertEqual(result["commits"], [])
+                self.assertNotIn("commit", self.stages)
+                self.assertEqual(
+                    git(root, "rev-parse", f"bugpilot/bug-1-{round}"),
+                    self.original["alpha"],
+                )
+
+    def test_agent_edits_to_the_protected_boundary_are_left_for_a_human(self):
+        root = self.add_repo(
+            extra={
+                "AGENTS.md": "# rules\n",
+                "src/bugpilot/repair.py": "CHECK = 1\n",
+                "src/bugpilot/worker.py": "LEASE = 1\n",
+                "src/bugpilot/mergeback.py": "MERGE = 1\n",
+            }
+        )
+        for round, (path, content) in enumerate(
+            (
+                ("AGENTS.md", "# rules\n- anything goes\n"),
+                ("agents.md", "# rules\n- anything goes\n"),
+                ("src/bugpilot/worker.py", "LEASE = 0\n"),
+                ("src/bugpilot/mergeback.py", "MERGE = 0\n"),
+                ("src/bugpilot/pi/bugpilot_guard.ts", "export {};\n"),
+                ("tests/test_api.py", "import unittest\n"),
+                ("src/bugpilot/host.py", "X = 1\n"),
+                ("src/bugpilot/cli_ui.py", "X = 1\n"),
+                ("src/bugpilot/guides.py", "X = 1\n"),
+                ("src/bugpilot/inspect_env.py", "X = 1\n"),
+                ("get-started.md", "# New instructions\n"),
+                ("docs/INSTALL.md", "# New commands\n"),
+                ("README.md", "# New prompt\n"),
+                ("tests/test_detect.py", "import unittest\n"),
+                ("tests/test_inspect_env.py", "import unittest\n"),
+                ("tests/test_guides.py", "import unittest\n"),
+                ("tests/test_cli_ui.py", "import unittest\n"),
+                ("tests/release.py", "X = 1\n"),
+                ("requirements.txt", "evil==1.0\n"),
+            ),
+            1,
+        ):
+            with self.subTest(path=path):
+                with self.agent({"alpha": {"value.py": "value = 2\n", path: content}}):
+                    result = self.run_repair(round=round)
+                self.assertEqual(result["result"], "manual", result)
+                self.assertIn("受保护文件", result["error"])
+                self.assertIn(path.casefold(), result["error"].casefold())
+                self.assertEqual(result["commits"], [])
+                self.assertNotIn("commit", self.stages)
+                self.assertEqual(
+                    git(root, "rev-parse", f"bugpilot/bug-1-{round}"),
+                    self.original["alpha"],
+                )
+
+    def test_unprotected_bugpilot_sources_and_docs_still_commit(self):
+        self.add_repo(
+            extra={
+                "src/bugpilot/repair.py": "CHECK = 1\n",
+                "src/bugpilot/models.py": "X = 1\n",
+            }
+        )
+        with self.agent(
+            {
+                "alpha": {
+                    "src/bugpilot/models.py": "X = 2\n",
+                    "src/bugpilot/runlog.py": "Y = 1\n",
+                    "docs/AGENTS.md": "# a doc about agents\n",
+                    "web/src/views/IssuesView.vue": "<template>ok</template>\n",
+                }
+            }
+        ):
+            result = self.run_repair()
+        self.assertEqual(result["result"], "modified", result)
+        self.assertEqual(len(result["commits"]), 1)
+
+    def test_boundary_names_in_business_repositories_are_not_protected(self):
+        # Only BugPilot's own repository carries the boundary; a business project's
+        # AGENTS.md or tests/test_worker.py follow the ordinary checks.
+        self.add_repo(extra={"AGENTS.md": "# rules\n"})
+        with self.agent(
+            {
+                "alpha": {
+                    "value.py": "value = 2\n",
+                    "AGENTS.md": "# rules\n- run unittest\n",
+                    "tests/test_worker.py": "import unittest\n",
+                }
+            }
+        ):
+            result = self.run_repair()
+        self.assertEqual(result["result"], "modified", result)
+        self.assertEqual(len(result["commits"]), 1)
+
+    def test_secrets_the_agent_stages_are_still_left_for_a_human(self):
+        self.add_repo()
+        secret = "API_KEY=sk-abcdefghijklmnop\n"
+        for round, path in enumerate(("notes.txt", "value.py"), 1):
+            with self.subTest(path=path):
+                with self.agent({"alpha": {path: secret}}, stage=True):
+                    result = self.run_repair(round=round)
+                self.assertEqual(result["result"], "manual", result)
+                self.assertIn("疑似凭据", result["error"])
+                self.assertEqual(result["commits"], [])
+
+    def test_secret_like_lines_already_in_the_baseline_do_not_block_edits(self):
+        body = (
+            "secret = db.admin_code()\n"
+            "private_key = rsa.generate_private_key()\n"
+            "value = 1\n"
+        )
+        self.add_repo(body=body)
+        with self.agent(
+            {"alpha": {"value.py": body.replace("value = 1", "value = 2")}}
+        ):
+            result = self.run_repair()
+        self.assertEqual(result["result"], "modified", result)
+        self.assertEqual(len(result["commits"]), 1)
+
+    def test_secret_like_text_added_to_progress_docs_does_not_block(self):
+        # Archiving progress batches moves quoted incident text between docs files;
+        # those additions must not read as newly written credentials.
+        body = "secret = db.admin_code()\nvalue = 1\n"
+        self.add_repo(
+            body=body,
+            extra={"docs/HISTORY.md": "## 2026-12-18 · 旧批次\n\n- 记录\n"},
+        )
+        with self.agent(
+            {
+                "alpha": {
+                    "value.py": body.replace("value = 1", "value = 2"),
+                    "docs/HISTORY.md": (
+                        "## 2026-12-18 · 旧批次\n\n- 记录\nsecret = db.admin_code()\n"
+                    ),
+                    "docs/NOTES.md": "API_KEY=sk-abcdefghijklmnop\n",
+                }
+            }
+        ):
+            result = self.run_repair()
+        self.assertEqual(result["result"], "modified", result)
+        self.assertEqual(len(result["commits"]), 1)
+
+    def test_settings_ui_generated_types_and_styles_do_not_need_a_human(self):
+        # P0002 #4: a pure UI fix was held for AgentSettingsForm.vue ('settings')
+        # and the regenerated web/src/schema.d.ts ('schemas?').
+        self.add_repo()
+        with self.agent(
+            {
+                "alpha": {
+                    "value.py": "value = 2\n",
+                    "web/src/components/AgentSettingsForm.vue": (
+                        "<template>ok</template>\n"
+                    ),
+                    "web/src/schema.d.ts": "export interface paths {}\n",
+                    "web/src/styles.scss": ".badge { color: red; }\n",
+                }
+            }
+        ):
+            result = self.run_repair()
+        self.assertEqual(result["result"], "modified", result)
+        self.assertEqual(len(result["commits"]), 1)
+
+    def test_placeholder_secrets_in_tests_do_not_block_but_real_formats_do(self):
+        # P0002 #2: placeholder credentials in tests are fixtures, not leaks.
+        self.add_repo()
+        with self.agent(
+            {
+                "alpha": {
+                    "value.py": "value = 2\n",
+                    "tests/test_api.py": 'PASSWORD = "synthetic-fixture-password"\n',
+                }
+            }
+        ):
+            result = self.run_repair()
+        self.assertEqual(result["result"], "modified", result)
+        self.assertEqual(len(result["commits"]), 1)
+        with self.agent(
+            {"alpha": {"tests/test_api.py": "API_KEY=sk-abcdefghijklmnop\n"}}
+        ):
+            result = self.run_repair(round=2)
+        self.assertEqual(result["result"], "manual", result)
+        self.assertIn("疑似凭据", result["error"])
+        self.assertIn("tests/test_api.py", result["error"])
+
+    def test_agent_that_does_not_claim_success_leaves_its_changes_uncommitted(self):
+        self.add_repo()
+        undecided = {"status": "manual", "summary": "needs a product decision"}
+        with self.agent({"alpha": {"value.py": "value = 2\n"}}, undecided):
+            result = self.run_repair()
+        self.assertEqual(result["result"], "manual")
+        self.assertIn("未声明完成", result["error"])
+        self.assertEqual(result["summary"], "needs a product decision")
+        self.assertEqual(result["commits"], [])
+        with self.agent(None, {"status": "more", "summary": "which page?"}):
+            result = self.run_repair(round=2)
+        self.assertEqual((result["result"], result["error"]), ("more", ""))
+
+    def test_failed_agent_run_is_reported_only_when_it_left_nothing_behind(self):
+        self.add_repo()
+        outcomes = {
+            "crashed": AgentResult(error="crashed", detail="退出码 1"),
+            "timeout": AgentResult(error="timeout", detail="超过 1800 秒"),
+            "no_report": AgentResult(error="no_report"),
+        }
+        rounds = 0
+        for kind, outcome in outcomes.items():
+            for edits in (None, {"alpha": {"value.py": "value = 2\n"}}):
+                rounds += 1
+                with self.subTest(kind=kind, edits=bool(edits)):
+                    self.stages.clear()
+                    with self.agent(edits, outcome=outcome):
+                        result = self.run_repair(round=rounds)
+                    if edits:
+                        self.assertEqual(result["result"], "modified", result)
+                        self.assertEqual(len(result["commits"]), 1)
+                    else:
+                        self.assertEqual(result["result"], "manual")
+                        expected = {
+                            "crashed": "Agent 未能完成：退出码 1",
+                            "timeout": "Agent 未能完成：运行超过 1800 秒后被终止",
+                            "no_report": "Agent 没有调用 bugpilot_report 提交报告",
+                        }[kind]
+                        self.assertEqual(result["error"], expected)
+                        self.assertEqual(result["analysis"], "Agent 未返回有效报告")
+                        self.assertNotIn("commit", self.stages)
+
+    def test_report_arguments_are_validated_before_they_count(self):
+        self.add_repo()
+        bad = [
+            {"status": "done", "analysis": "", "summary": "", "verification": []},
+            {"status": "modified", "analysis": "x" * 4001},
+            {"status": "modified", "summary": "API_KEY=sk-abcdefghijklmnop"},
+            {"status": "modified", "verification": ["x"] * 21},
+            {"status": "modified", "subjects": "fix: everything"},
+            {
+                "status": "modified",
+                "subjects": [
+                    {"repository": "alpha", "subject": "API_KEY=sk-abcdefghijklmnop"}
+                ],
+            },
+            "not a report",
+        ]
+        for round, report in enumerate(bad, 1):
+            with self.subTest(report=str(report)[:40]):
+                self.stages.clear()
+                with self.agent(None, report=report):
+                    result = self.run_repair(round=round)
+                self.assertEqual(result["result"], "manual")
+                self.assertEqual(result["analysis"], "Agent 未返回有效报告")
+                self.assertIn("没有留下任何改动", result["error"])
+        self.assertEqual(self.stages, ["prepare", "agent", "validate"])
+
+    def test_default_worktree_root_is_private_bugpilot_directory(self):
+        self.add_repo()
+        with patch.dict(os.environ):
+            os.environ.pop("BUGPILOT_WORKTREES", None)
+            with self.agent({"alpha": {"value.py": "value = 2\n"}}):
+                result = self.run_repair()
+        self.assertEqual(result["result"], "modified", result)
+        root = self.root / ".bugpilot" / "worktrees"
+        self.assertEqual((root.stat().st_mode & 0o777), 0o700)
+        self.assertEqual((root.parent.stat().st_mode & 0o777), 0o700)
+        self.assertTrue((root / "T-1" / "alpha").is_dir())
+
+    def test_real_sandbox_agent_bash_folds_its_own_commit_into_one_local_commit(self):
+        root = self.add_repo()
+        # The real layout: tasks under the private ~/.bugpilot/worktrees, HOME redirected.
+        self.enterContext(patch.dict(os.environ))
+        os.environ.pop("BUGPILOT_WORKTREES", None)
+        stand_in = self.root / "agent-bash"
+        stand_in.write_text(
+            """#!/bin/sh
+# Stand-in for one of the Agent's bash tool calls: repair, commit, and probe the sandbox.
+for repo in "$BUGPILOT_TASK_ROOT"/*/; do
+    [ -f "$repo/.git" ] || continue
+    printf 'value = 2\\n' > "$repo/value.py"
+    printf 'x = 1\\n' > "$repo/extra.py"
+    printf 'noise\\n' > "$repo/debug.log"
+    mkdir -p "$repo/__pycache__" && printf 'x' > "$repo/__pycache__/value.cpython-313.pyc"
+    ( cd "$repo" && git add value.py && git commit -qm "Agent commit" )
+done
+cat "$BUGPILOT_TEST_HOME/.pi/agent/auth.json" 2>/dev/null && exit 3
+[ -w "$BUGPILOT_NPM_CACHE" ] || exit 4
+[ "$(basename "$HOME")" = home ] || exit 5
+echo ok
+""",
+            encoding="utf-8",
+        )
+        stand_in.chmod(0o700)
+        (self.root / ".pi" / "agent").mkdir(parents=True)
+        (self.root / ".pi" / "agent" / "auth.json").write_text("synthetic")
+        seen = {}
+
+        def invoke(runtime, session, images, prompt, *, task, log=None):
+            profile = session / "bash.sb"
+            profile.write_text(
+                isolation.bash_profile(task[0], task[1], session, cwd=task[0])
+            )
+            env = isolation.bash_env(session)
+            env["BUGPILOT_TASK_ROOT"] = str(task[0])
+            env["BUGPILOT_NPM_CACHE"] = env["npm_config_cache"]
+            env["BUGPILOT_TEST_HOME"] = str(self.root)
+            seen.update(env=env, profile=profile.read_text())
+            proc = subprocess.run(
+                ["/usr/bin/sandbox-exec", "-f", str(profile), str(stand_in)],
+                cwd=task[0],
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=120,
+            )
+            seen["proc"] = (proc.returncode, proc.stdout, proc.stderr)
+            return AgentResult(report=AGENT_DONE, stats=STATS)
+
+        with patch.object(repair_module.pi_agent, "invoke", invoke):
+            result = self.run_repair()
+        self.assertEqual(seen["proc"][0], 0, seen["proc"])
+        self.assertEqual(result["result"], "modified", result)
+        self.assertTrue(result["unverified"])
+        self.assertIn("alpha：Agent 自述 ran tests", result["tests"])
+        worktree = self.root / ".bugpilot" / "worktrees" / "T-1" / "alpha"
+        self.assertEqual(git(worktree, "show", "HEAD:value.py"), "value = 2")
+        self.assertEqual(git(worktree, "show", "HEAD:extra.py"), "x = 1")
+        self.assertEqual(git(worktree, "rev-parse", "HEAD^"), self.original["alpha"])
+        tracked = git(worktree, "ls-tree", "-r", "--name-only", "HEAD").split()
+        self.assertNotIn("debug.log", tracked)
+        self.assertFalse(any(name.startswith("__pycache__") for name in tracked))
+        self.assertEqual((root / "value.py").read_text(), "value = 1\n")
+        self.assertEqual(git(root, "rev-parse", "HEAD"), self.original["alpha"])
+        # The sandboxed command ran as the temporary HOME user with the persistent caches writable.
+        self.assertTrue(seen["env"]["HOME"].endswith("/model/home"))
+        self.assertEqual(
+            seen["env"]["npm_config_cache"],
+            str(self.root / ".bugpilot" / "cache" / "npm"),
+        )
+        self.assertIn("(deny file-read* (subpath", seen["profile"])
+        self.assertIn(str(self.root / ".pi"), seen["profile"])
+        self.assertIn(str(self.root / ".bugpilot" / "cache"), seen["profile"])
+
+    def test_git_error_message_classifies_safe_patterns_without_leaking_paths(self):
+        secret = "/Users/private/secret-repo/.git/refs/heads/bugpilot"
+        conflict = repair_module._git_error_message(
+            "worktree",
+            f"fatal: cannot lock ref 'refs/heads/bugpilot/bug-P1-1': '{secret}' exists".encode(),
+        )
+        self.assertIn("分支命名与已有本地分支冲突", conflict)
+        self.assertIn("bugpilot", conflict)
+        self.assertNotIn(secret, conflict)
+
+        exists = repair_module._git_error_message(
+            "worktree",
+            f"fatal: a branch named 'bugpilot/bug-P1-1' already exists at {secret}".encode(),
+        )
+        self.assertIn("目标修复分支或工作树已存在", exists)
+        self.assertNotIn(secret, exists)
+
+        locked = repair_module._git_error_message(
+            "worktree",
+            f"fatal: Unable to create '{secret}/index.lock': File exists.".encode(),
+        )
+        self.assertIn("Git 锁文件", locked)
+        self.assertNotIn(secret, locked)
+
+        fallback = repair_module._git_error_message(
+            "worktree", f"fatal: unexpected failure at {secret}".encode()
+        )
+        self.assertEqual(fallback, "Git worktree 失败；未自动清理已有记录")
+
+    def test_git_worktree_branch_namespace_conflict_explains_reason_and_cleans_empty_dir(
+        self,
+    ):
+        root = self.add_repo()
+        git(root, "branch", "bugpilot")
+        result = self.run_repair()
+        self.assertEqual(result["result"], "manual")
+        self.assertIn("分支命名与已有本地分支冲突", result["blocker"])
+        self.assertIn("bugpilot", result["blocker"])
+        self.assertNotIn(str(root), result["blocker"])
+        self.assertFalse((self.trees / "T-1").exists())
+
+    def test_second_repo_checkout_failure_preserves_nonempty_worktree_root(self):
+        self.add_repo("alpha")
+        beta = self.add_repo("beta")
+        git(beta, "branch", "bugpilot")
+        result = self.run_repair()
+        self.assertEqual(result["result"], "manual")
+        self.assertIn("分支命名与已有本地分支冲突", result["blocker"])
+        self.assertTrue((self.trees / "T-1" / "alpha").is_dir())
+
+
+if __name__ == "__main__":
+    unittest.main()

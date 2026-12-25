@@ -1,0 +1,636 @@
+"""The real Pi guard extension against a scripted OpenAI-compatible mock: no model, no network."""
+
+import http.server
+import json
+import os
+from pathlib import Path
+import shutil
+import stat
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import unittest
+from unittest.mock import patch
+
+from bugpilot import agents, isolation, pi_agent
+import pi_stub
+
+
+REPORT = {
+    "status": "modified",
+    "analysis": "mock analysis",
+    "summary": "mock summary",
+    "verification": ["ran tests"],
+    "subjects": [{"repository": "alpha", "subject": "fix: mock"}],
+}
+
+
+class Mock(http.server.BaseHTTPRequestHandler):
+    """Replays scripted tool calls; the scenario is named in the prompt as SCENARIO:<name>."""
+
+    def log_message(self, *args):
+        pass
+
+    def do_GET(self):
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.end_headers()
+        self.wfile.write(b'{"object":"list","data":[{"id":"mock-1"}]}')
+
+    def do_POST(self):
+        body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        scenario = "text"
+        for message in body["messages"]:
+            if message.get("role") != "user":
+                continue
+            content = message.get("content")
+            text = (
+                content
+                if isinstance(content, str)
+                else " ".join(
+                    part.get("text", "")
+                    for part in content or []
+                    if isinstance(part, dict)
+                )
+            )
+            if "SCENARIO:" in text:
+                scenario = text.split("SCENARIO:", 1)[1].split()[0]
+        self.server.scenarios.append(scenario)
+        self.server.requests.append(body)
+        steps = self.server.script[scenario]
+        step = sum(
+            1
+            for m in body["messages"]
+            if m.get("role") == "assistant" and m.get("tool_calls")
+        )
+        action = steps[min(step, len(steps) - 1)]
+        if action == "401":
+            self.send_response(401)
+            self.send_header("Content-Type", "application/json")
+            self.end_headers()
+            self.wfile.write(
+                b'{"error":{"message":"Invalid API key provided","type":"invalid_request_error"}}'
+            )
+            return
+        if action == "hang":
+            time.sleep(30)
+            return  # The timed-out Pi process has already closed its connection.
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream")
+        self.end_headers()
+        base = {
+            "id": "chatcmpl-mock",
+            "created": 1,
+            "model": body.get("model", "mock-1"),
+        }
+
+        def send(obj):
+            self.wfile.write(f"data: {json.dumps(obj)}\n\n".encode())
+
+        if isinstance(action, dict):
+            name, args = next(iter(action.items()))
+            send(
+                {
+                    **base,
+                    "object": "chat.completion.chunk",
+                    "choices": [
+                        {
+                            "index": 0,
+                            "delta": {
+                                "role": "assistant",
+                                "tool_calls": [
+                                    {
+                                        "index": 0,
+                                        "id": f"call-{step}",
+                                        "type": "function",
+                                        "function": {"name": name, "arguments": ""},
+                                    }
+                                ],
+                            },
+                            "finish_reason": None,
+                        }
+                    ],
+                }
+            )
+            send(
+                {
+                    **base,
+                    "object": "chat.completion.chunk",
+                    "choices": [
+                        {
+                            "index": 0,
+                            "delta": {
+                                "tool_calls": [
+                                    {
+                                        "index": 0,
+                                        "function": {"arguments": json.dumps(args)},
+                                    }
+                                ]
+                            },
+                            "finish_reason": None,
+                        }
+                    ],
+                }
+            )
+            send(
+                {
+                    **base,
+                    "object": "chat.completion.chunk",
+                    "choices": [
+                        {"index": 0, "delta": {}, "finish_reason": "tool_calls"}
+                    ],
+                }
+            )
+        else:
+            send(
+                {
+                    **base,
+                    "object": "chat.completion.chunk",
+                    "choices": [
+                        {
+                            "index": 0,
+                            "delta": {"role": "assistant", "content": "plain answer"},
+                            "finish_reason": None,
+                        }
+                    ],
+                }
+            )
+            send(
+                {
+                    **base,
+                    "object": "chat.completion.chunk",
+                    "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}],
+                }
+            )
+        self.wfile.write(b"data: [DONE]\n\n")
+
+
+@unittest.skipUnless(
+    sys.platform == "darwin"
+    and Path("/usr/bin/sandbox-exec").is_file()
+    and pi_stub.available(),
+    "requires the real Pi and macOS sandbox-exec",
+)
+class PiAgentTest(unittest.TestCase):
+    def setUp(self):
+        # Resolve the real Node and Pi while HOME is still the user's.
+        node, script = agents._program()
+        # Pi's find/grep tools drive the `fd` binary; offline they cannot download it.
+        fd = shutil.which("fd")
+        self.fd = fd
+        empty_bin = self.enterContext(tempfile.TemporaryDirectory())
+        search_path = os.pathsep.join(
+            [empty_bin, *([str(Path(fd).parent)] if fd else [])]
+        )
+        self.home = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        self.enterContext(
+            patch.dict(
+                os.environ,
+                HOME=str(self.home),
+                BUGPILOT_HOME=str(self.home / "data"),
+                PATH=search_path,
+            )
+        )
+        for key in ("BUGPILOT_WORKTREES", "BUGPILOT_CACHE"):
+            os.environ.pop(key, None)
+        self.server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Mock)
+        self.server.requests = []
+        self.server.scenarios = []
+        home = str(self.home)
+        self.server.script = {
+            "text": ["text"],
+            "report": [{"bugpilot_report": REPORT}],
+            "escape": [
+                {"read": {"path": f"{home}/.pi/agent/auth.json"}},
+                {"read": {"path": "../other-task/secret.txt"}},
+                {"read": {"path": "link-out/secret.txt"}},
+                {"read": {"path": "~/.pi/agent/auth.json"}},
+                {"read": {"path": "@/private/etc/hosts"}},
+                {"read": {"path": "in-task.txt"}},
+                {"write": {"path": "link-out/new.txt", "content": "x"}},
+                {"write": {"path": "link-out/newdir/deeper/file.txt", "content": "x"}},
+                {"write": {"path": "fresh/dir/file.txt", "content": "ok"}},
+                {"ls": {"path": "."}},
+                *(
+                    [{"find": {"pattern": "*.txt"}}, {"grep": {"pattern": "in-task"}}]
+                    if self.fd
+                    else []
+                ),
+                {
+                    "edit": {
+                        "path": ".git/config",
+                        "edits": [{"oldText": "a", "newText": "b"}],
+                    }
+                },
+                {"bugpilot_report": REPORT},
+            ],
+            "bash": [
+                {"bash": {"command": f"cat {home}/.pi/agent/auth.json; echo EXIT=$?"}},
+                {"bash": {"command": "cat ../other-task/secret.txt; echo EXIT=$?"}},
+                {
+                    "bash": {
+                        "command": 'touch "$npm_config_cache/.probe" && echo CACHE_OK; echo HOME=$HOME; echo REALPATH=$(cd . && pwd -P); env | grep -c BUGPILOT_ || true'
+                    }
+                },
+                {"bugpilot_report": REPORT},
+            ],
+            "error": ["401"],
+            "hang": ["hang"],
+            "bash-auth": [
+                {
+                    "bash": {
+                        "command": f"cat {home}/custom/pi-agent/auth.json; echo EXIT=$?"
+                    }
+                },
+                {
+                    "bash": {
+                        "command": f"cat {home}/custom/pi-agent/models.json; echo EXIT=$?"
+                    }
+                },
+                {"bugpilot_report": REPORT},
+            ],
+            "browser": [
+                {
+                    "bash": {
+                        "command": f'CHROME="{home}/.bugpilot/worktrees/bug-P0001-1/Fake Chrome.app/Contents/MacOS/Fake Chrome"; "$CHROME" --headless=new --screenshot=about.png about:blank'
+                    }
+                },
+                {
+                    "bash": {
+                        "command": f'"{home}/.bugpilot/worktrees/bug-P0001-1/bin/open" -a "Fake Chrome" --args --headless http://127.0.0.1/'
+                    }
+                },
+                {
+                    "bash": {
+                        "command": f'"{home}/.bugpilot/worktrees/bug-P0001-1/bin/open" "http://127.0.0.1:65535/"'
+                    }
+                },
+                {
+                    "bash": {
+                        "command": f'"{home}/.bugpilot/worktrees/bug-P0001-1/bin/google-chrome" --headless about:blank'
+                    }
+                },
+                {
+                    "bash": {
+                        "command": "echo chrome | grep -o chrome; ps -ax | grep -ci '[G]oogle Chrome'; echo NODE_PATH=$NODE_PATH; echo BROWSERS=$PLAYWRIGHT_BROWSERS_PATH"
+                    }
+                },
+                {"bugpilot_report": REPORT},
+            ],
+            "leftover": [
+                {"bash": {"command": "sleep 987.654 & echo started $!"}},
+                {"bugpilot_report": REPORT},
+            ],
+            "leftover-hang": [
+                {"bash": {"command": "sleep 987.655 & echo started $!"}},
+                "hang",
+            ],
+        }
+        # A second Pi agent directory outside ~/.pi, used to prove it is hidden from bash too.
+        self.custom = self.home / "custom" / "pi-agent"
+        self.custom.mkdir(parents=True)
+        (self.custom / "auth.json").write_text(
+            '{"mock":{"type":"api_key","key":"custom-key"}}'
+        )
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+        self.addCleanup(self.server.server_close)
+        self.addCleanup(self.server.shutdown)
+        self.port = self.server.server_address[1]
+        # The real layout under the temporary HOME: ~/.bugpilot/worktrees/<task> and a sibling.
+        root = self.home / ".bugpilot" / "worktrees"
+        (root / "other-task").mkdir(parents=True, mode=0o700)
+        (root / "other-task" / "secret.txt").write_text("sibling worktree\n")
+        self.task = root / "bug-P0001-1"
+        self.task.mkdir(mode=0o700)
+        (self.task / "in-task.txt").write_text("in-task line\n")
+        (self.task / ".git").write_text("gitdir: /elsewhere\n")
+        (self.task / "link-out").symlink_to("../other-task", target_is_directory=True)
+        agent = self.home / ".pi" / "agent"
+        agent.mkdir(parents=True)
+        (agent / "auth.json").write_text('{"mock":{"type":"api_key","key":"mock-key"}}')
+        (agent / "settings.json").write_text("{}")
+        (agent / "AGENTS.md").write_text("# 全局协作规则\n")
+        models = json.dumps(
+            {
+                "providers": {
+                    "mock": {
+                        "baseUrl": f"http://127.0.0.1:{self.port}/v1",
+                        "apiKey": "mock-key",
+                        "api": "openai-completions",
+                        "models": [
+                            {
+                                "id": "mock-1",
+                                "reasoning": True,
+                                "input": ["text", "image"],
+                            }
+                        ],
+                    }
+                }
+            }
+        )
+        (agent / "models.json").write_text(models)
+        (self.custom / "models.json").write_text(models)
+        self.runtime = agents.Runtime(
+            agents.Profile("mock", "mock-1"), node, script, agent_dir=agent
+        )
+        self.session = self.home / "session"
+        self.session.mkdir(mode=0o700)
+        self.log = self.home / "logs" / "agent" / "run-1.log"
+
+    def invoke(self, scenario, prompt="Fix the bug.", images=(), **kwargs):
+        return pi_agent.invoke(
+            self.runtime,
+            self.session,
+            list(images),
+            f"{prompt}\nSCENARIO:{scenario}\n",
+            task=(self.task, []),
+            log=self.log,
+            **kwargs,
+        )
+
+    def tool_results(self):
+        """Every tool result the mock received so far, in call order: (tool name, text)."""
+        names = {}
+        results = {}
+        for body in self.server.requests:
+            for message in body["messages"]:
+                if message.get("role") == "assistant":
+                    for call in message.get("tool_calls", []):
+                        names[call["id"]] = call["function"]["name"]
+                elif message.get("role") == "tool":
+                    results[message["tool_call_id"]] = message.get("content")
+        return [(names[key], text) for key, text in results.items() if key in names]
+
+    def test_report_comes_from_the_tool_call_and_the_run_ends(self):
+        result = self.invoke("report")
+        self.assertEqual(result.report, REPORT)
+        self.assertEqual((result.error, result.exit_code), ("", 0))
+        self.assertEqual(result.stats["turns"], 1)
+        self.assertEqual(result.stats["calls"], {"bugpilot_report": 1})
+        self.assertEqual(len(self.server.requests), 1)
+        tools = [tool["function"]["name"] for tool in self.server.requests[0]["tools"]]
+        self.assertEqual(
+            tools,
+            ["read", "grep", "find", "ls", "edit", "write", "bash", "bugpilot_report"],
+        )
+        system = "\n".join(
+            str(m["content"])
+            for m in self.server.requests[0]["messages"]
+            if m["role"] == "system"
+        )
+        self.assertNotIn("全局协作规则", system)
+        self.assertEqual(stat.S_IMODE(self.log.stat().st_mode), 0o600)
+
+    def test_agent_stream_is_kept_in_the_run_log_for_bugpilot_log(self):
+        result = self.invoke("report")
+        self.assertEqual(result.report, REPORT)
+        self.assertEqual(stat.S_IMODE(self.log.stat().st_mode), 0o600)
+        raw = self.log.read_text(encoding="utf-8")
+        events = [json.loads(line) for line in raw.splitlines() if line.strip()]
+        starts = [e for e in events if e.get("type") == "tool_execution_start"]
+        self.assertEqual([e.get("toolName") for e in starts], ["bugpilot_report"])
+
+    def test_report_tool_tells_the_model_to_write_a_brief_chinese_report(self):
+        self.invoke("report")
+        request = self.server.requests[0]
+        tool = next(
+            tool["function"]
+            for tool in request["tools"]
+            if tool["function"]["name"] == "bugpilot_report"
+        )
+        properties = tool["parameters"]["properties"]
+        for name in ("analysis", "summary", "verification"):
+            self.assertIn("Simplified Chinese", properties[name]["description"])
+        self.assertIn("the exact command", properties["verification"]["description"])
+        system = "\n".join(
+            str(m["content"]) for m in request["messages"] if m["role"] == "system"
+        )
+        self.assertIn("Simplified Chinese", system)
+        self.assertIn("no restating of the reported problem", system)
+        self.assertIn("exactly as they appear", system)
+        self.assertIn("commit subject convention", system)
+        subjects = properties["subjects"]
+        self.assertNotIn("subjects", tool["parameters"].get("required", []))
+        self.assertIn(
+            "Repository name",
+            subjects["items"]["properties"]["repository"]["description"],
+        )
+        self.assertIn(
+            "commit subject convention",
+            subjects["items"]["properties"]["subject"]["description"],
+        )
+
+    def test_report_subjects_are_per_repository_and_a_misshapen_one_is_retried(self):
+        bare = {name: value for name, value in REPORT.items() if name != "subjects"}
+        self.server.script["report-bare"] = [{"bugpilot_report": bare}]
+        result = self.invoke("report-bare")
+        # The arguments reach repair.py as sent; its report model defaults the subjects.
+        self.assertEqual(result.report, bare, (result.error, result.detail))
+        self.server.requests.clear()
+        self.server.script["report-retry"] = [
+            {"bugpilot_report": {**REPORT, "subjects": "fix: everything"}},
+            {"bugpilot_report": REPORT},
+        ]
+        result = self.invoke("report-retry")
+        self.assertEqual(result.report, REPORT, (result.error, result.detail))
+        texts = [text for _, text in self.tool_results()]
+        # Pi validates the arguments against the schema first; the model resubmits,
+        # and the resubmitted report is the one that counts.
+        self.assertIn('Validation failed for tool "bugpilot_report"', texts[0])
+        self.assertIn("subjects", texts[0])
+
+    def test_file_tools_cannot_leave_the_task_even_through_tilde_at_or_symlinks(self):
+        result = self.invoke("escape")
+        self.assertEqual(result.report, REPORT, (result.error, result.detail))
+        names = [name for name, _ in self.tool_results()]
+        searching = ["find", "grep"] if self.fd else []
+        self.assertEqual(
+            names, ["read"] * 6 + ["write"] * 3 + ["ls", *searching, "edit"]
+        )
+        texts = [text for _, text in self.tool_results()]
+        for text in texts[:5]:
+            self.assertIn("BugPilot", text)
+            self.assertNotIn("mock-key", text)
+            self.assertNotIn("sibling worktree", text)
+        self.assertNotIn("::1", "\n".join(texts))
+        self.assertEqual(texts[5], "in-task line\n")
+        self.assertIn("BugPilot", texts[6])
+        # A new directory under a symlinked one would land outside: blocked. Inside: fine.
+        self.assertIn("BugPilot", texts[7])
+        self.assertIn("Successfully wrote to fresh/dir/file.txt", texts[8])
+        for text in texts[9 : 10 + len(searching)]:
+            self.assertNotIn("BugPilot", text)
+            self.assertIn("in-task.txt", text)
+        self.assertIn(".git", texts[-1])
+        self.assertFalse((self.task.parent / "other-task" / "new.txt").exists())
+        self.assertFalse((self.task.parent / "other-task" / "newdir").exists())
+        self.assertTrue((self.task / "fresh" / "dir" / "file.txt").is_file())
+        self.assertEqual((self.task / ".git").read_text(), "gitdir: /elsewhere\n")
+
+    def test_bash_runs_inside_the_sandbox_with_a_whitelisted_environment(self):
+        result = self.invoke("bash")
+        self.assertEqual(result.report, REPORT)
+        texts = [text for _, text in self.tool_results()]
+        self.assertIn("Operation not permitted", texts[0])
+        self.assertIn("EXIT=1", texts[0])
+        self.assertNotIn("mock-key", texts[0])
+        self.assertIn("Operation not permitted", texts[1])
+        self.assertIn("CACHE_OK", texts[2])
+        self.assertIn("HOME=" + str(self.session / "home"), texts[2])
+        self.assertTrue(texts[2].rstrip("\n").endswith("0"), texts[2])
+        self.assertTrue((self.home / ".bugpilot" / "cache" / "npm" / ".probe").exists())
+        # The task is reachable under its real path, so Node-style realpath calls succeed.
+        self.assertIn("REALPATH=" + str(self.task), texts[2])
+        self.assertEqual(stat.S_IMODE((self.session / "bash.sb").stat().st_mode), 0o600)
+
+    def test_provider_error_is_crashed_even_though_pi_exits_zero(self):
+        result = self.invoke("error")
+        self.assertEqual(result.error, "crashed")
+        self.assertTrue(result.detail.startswith("401"), result.detail)
+        self.assertIsNone(result.report)
+        self.assertEqual(result.exit_code, 0)
+
+    def test_browsers_cannot_be_started_directly_while_playwright_is_ready(self):
+        # Stand-ins for a browser and `open`: had the guard let a command through, they record it.
+        marker = self.session / "tmp" / "launched.txt"
+        marker.parent.mkdir(exist_ok=True)
+        stand_in = '#!/bin/sh\necho "$0 $*" >> "$TMPDIR/launched.txt"\n'
+        stand_ins = (
+            self.task / "Fake Chrome.app" / "Contents" / "MacOS" / "Fake Chrome",
+            self.task / "bin" / "open",
+            self.task / "bin" / "google-chrome",
+        )
+        for tool in stand_ins:
+            tool.parent.mkdir(parents=True, exist_ok=True)
+            tool.write_text(stand_in)
+            tool.chmod(0o755)
+        # The stand-ins really record a launch, so a missing marker below means "not launched".
+        subprocess.run(
+            [str(stand_ins[1]), "http://control/"],
+            env={**os.environ, "TMPDIR": str(self.session / "tmp")},
+            check=True,
+        )
+        self.assertIn("open http://control/", marker.read_text())
+        marker.unlink()
+        result = self.invoke("browser")
+        self.assertEqual(result.report, REPORT, (result.error, result.detail))
+        texts = [text for _, text in self.tool_results()]
+        self.assertEqual(len(texts), 5)
+        for text in texts[:4]:
+            self.assertIn("不能直接启动浏览器", text)
+            self.assertIn("Playwright", text)
+        self.assertFalse(marker.exists())
+        # Merely naming a browser is fine, and Playwright finds its module and browsers.
+        self.assertNotIn("BugPilot", texts[4])
+        self.assertIn(
+            "NODE_PATH=" + os.pathsep.join(isolation._GLOBAL_NODE_MODULES), texts[4]
+        )
+        self.assertIn(
+            "BROWSERS=" + str(Path.home() / "Library/Caches/ms-playwright"), texts[4]
+        )
+
+    def test_run_without_a_report_is_reported_as_such(self):
+        result = self.invoke("text")
+        self.assertEqual((result.error, result.report), ("no_report", None))
+        self.assertEqual(result.stats["turns"], 1)
+        self.assertEqual(result.stats["tool_calls"], 0)
+
+    def test_catalogue_and_readiness_talk_to_the_real_pi_command_line(self):
+        # Flags in front of `auth check` make the real Pi reject the subcommand's options.
+        directory = self.home / ".pi" / "agent"
+        self.enterContext(patch.dict(os.environ, BUGPILOT_PI_AGENT_DIR=str(directory)))
+        # The real Node and Pi resolved before HOME moved into the temporary tree.
+        self.enterContext(
+            patch.object(
+                agents,
+                "_program",
+                return_value=(self.runtime.executable, self.runtime.script),
+            )
+        )
+        pi_stub.forget()
+        models = agents.catalog()
+        self.assertIn("pi/mock/mock-1", models)
+        self.assertTrue(models["pi/mock/mock-1"].images)
+        self.assertEqual(
+            agents.readiness(["mock"], refresh=True)["mock"], (True, "api_key")
+        )
+        self.assertRegex(agents.version(), r"^\d+\.\d+\.\d+")
+
+    def test_agent_directory_outside_the_home_pi_tree_is_unreadable_from_the_sandbox(
+        self,
+    ):
+        runtime = agents.Runtime(
+            self.runtime.profile,
+            self.runtime.executable,
+            self.runtime.script,
+            agent_dir=self.custom,
+        )
+        result = pi_agent.invoke(
+            runtime,
+            self.session,
+            [],
+            "Fix it.\nSCENARIO:bash-auth\n",
+            task=(self.task, []),
+            log=self.log,
+        )
+        self.assertEqual(result.report, REPORT, (result.error, result.detail))
+        for _, text in self.tool_results():
+            self.assertIn("Operation not permitted", text)
+            self.assertNotIn("custom-key", text)
+        self.assertIn(
+            str(self.custom.resolve()), (self.session / "bash.sb").read_text()
+        )
+
+    def assert_no_leftover(self, marker):
+        alive = subprocess.run(
+            ["/usr/bin/pgrep", "-f", marker], capture_output=True, text=True
+        )
+        self.assertEqual(alive.returncode, 1, alive.stdout)
+
+    def test_background_processes_do_not_outlive_the_run(self):
+        result = self.invoke("leftover")
+        self.assertEqual(result.report, REPORT, (result.error, result.detail))
+        self.assertIn("started", self.tool_results()[0][1])
+        self.assert_no_leftover("sleep 987.654")
+
+    def test_timeout_kills_the_whole_process_group(self):
+        with patch.object(isolation, "AGENT_TIMEOUT", 3):
+            started = time.monotonic()
+            result = self.invoke("leftover-hang")
+        self.assertLess(time.monotonic() - started, 60)
+        self.assertEqual(result.error, "timeout")
+        self.assertIn("3 秒", result.detail)
+        self.assert_no_leftover("sleep 987.655")
+
+    def test_broken_extension_is_a_crash_with_the_exit_code(self):
+        with patch.object(pi_agent, "GUARD", self.home / "missing-guard.ts"):
+            result = self.invoke("report")
+        self.assertEqual(result.error, "crashed")
+        self.assertEqual(result.detail, "退出码 1")
+        self.assertGreater(self.log.stat().st_size, 0)
+
+    def test_prompt_text_reaches_the_model_as_the_user_message(self):
+        result = pi_agent.invoke(
+            self.runtime,
+            self.session,
+            [],
+            "Fix it. SCENARIO:report",
+            task=(self.task, []),
+        )
+        self.assertEqual(result.report, REPORT)
+        user = next(
+            m for m in self.server.requests[0]["messages"] if m["role"] == "user"
+        )
+        text = user["content"]
+        if not isinstance(text, str):
+            text = "".join(
+                part.get("text", "") for part in text if isinstance(part, dict)
+            )
+        # Pi trims piped stdin itself; the report still arrives.
+        self.assertTrue(text.startswith("Fix it. SCENARIO:report"), text)
+
+
+if __name__ == "__main__":
+    unittest.main()

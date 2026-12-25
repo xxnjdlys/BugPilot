@@ -1,0 +1,768 @@
+import fcntl
+import hashlib
+import ipaddress
+import json
+import os
+import secrets
+import socket
+import sqlite3
+import stat
+from collections.abc import Iterator
+from contextlib import contextmanager
+from datetime import UTC, datetime
+from pathlib import Path
+
+from .models import Cloudflare, Project, Repo, Run
+
+PRIVATE_LAN = tuple(
+    map(ipaddress.IPv4Network, ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16"))
+)
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS users (
+    id INTEGER PRIMARY KEY, name TEXT NOT NULL, email TEXT NOT NULL DEFAULT '',
+    admin INTEGER NOT NULL DEFAULT 0, code_hash TEXT NOT NULL UNIQUE,
+    code TEXT NOT NULL DEFAULT ''
+);
+CREATE TABLE IF NOT EXISTS sessions (
+    key TEXT PRIMARY KEY, user_id INTEGER NOT NULL REFERENCES users,
+    entry TEXT NOT NULL, expires INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS projects (
+    id TEXT PRIMARY KEY, name TEXT NOT NULL, root TEXT UNIQUE NOT NULL,
+    access TEXT NOT NULL CHECK(access IN ('lan','both')), enabled INTEGER NOT NULL DEFAULT 1,
+    repos TEXT NOT NULL, fault TEXT NOT NULL DEFAULT '', round INTEGER NOT NULL DEFAULT 0,
+    -- 确认后自动合入本地基线：0 关，1 开
+    auto_merge INTEGER NOT NULL DEFAULT 0,
+    -- 管理员选择的主分支（修复起点与合入目标）；空串表示按默认顺序解析
+    main_branch TEXT NOT NULL DEFAULT ''
+);
+CREATE TABLE IF NOT EXISTS members (
+    project_id TEXT REFERENCES projects, user_id INTEGER REFERENCES users,
+    PRIMARY KEY(project_id,user_id)
+);
+CREATE TABLE IF NOT EXISTS bugs (
+    project_id TEXT NOT NULL REFERENCES projects, number INTEGER NOT NULL,
+    reporter_id INTEGER NOT NULL REFERENCES users, reporter TEXT NOT NULL,
+    description TEXT NOT NULL, priority INTEGER NOT NULL CHECK(priority BETWEEN 0 AND 3),
+    module TEXT NOT NULL, device TEXT NOT NULL, version TEXT NOT NULL,
+    steps TEXT NOT NULL, expected TEXT NOT NULL, test_version TEXT NOT NULL DEFAULT '',
+    status TEXT NOT NULL DEFAULT 'pending' CHECK(status IN
+        ('pending','fixing','modified','retest','closed','more','manual')),
+    created_at TEXT NOT NULL, updated_at TEXT NOT NULL, PRIMARY KEY(project_id,number)
+);
+CREATE INDEX IF NOT EXISTS queue ON bugs(project_id,status,priority,number);
+CREATE TABLE IF NOT EXISTS attachments (
+    id INTEGER PRIMARY KEY, project_id TEXT NOT NULL, number INTEGER NOT NULL,
+    filename TEXT NOT NULL UNIQUE, media_type TEXT NOT NULL,
+    FOREIGN KEY(project_id,number) REFERENCES bugs
+);
+CREATE TABLE IF NOT EXISTS events (
+    id INTEGER PRIMARY KEY, project_id TEXT NOT NULL, number INTEGER NOT NULL,
+    kind TEXT NOT NULL, actor TEXT NOT NULL, text TEXT NOT NULL, created_at TEXT NOT NULL,
+    attachment_id INTEGER REFERENCES attachments, FOREIGN KEY(project_id,number) REFERENCES bugs
+);
+CREATE INDEX IF NOT EXISTS timeline ON events(project_id,number,id);
+CREATE TABLE IF NOT EXISTS runs (
+    id INTEGER PRIMARY KEY, project_id TEXT NOT NULL, number INTEGER NOT NULL,
+    stage TEXT NOT NULL, result TEXT NOT NULL DEFAULT 'running', started_at TEXT NOT NULL,
+    heartbeat INTEGER NOT NULL, finished_at TEXT NOT NULL DEFAULT '', analysis TEXT NOT NULL DEFAULT '',
+    summary TEXT NOT NULL DEFAULT '', tests TEXT NOT NULL DEFAULT '[]', commits TEXT NOT NULL DEFAULT '[]',
+    error TEXT NOT NULL DEFAULT '', branch TEXT NOT NULL, FOREIGN KEY(project_id,number) REFERENCES bugs
+);
+CREATE UNIQUE INDEX IF NOT EXISTS serial_worker ON runs(result) WHERE result='running';
+CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS run_requests (
+    project_id TEXT PRIMARY KEY REFERENCES projects, created_at TEXT NOT NULL
+);
+-- 微信小程序预览：每个问题最多一个排队/构建/出码/就绪的运行（queued 本身不是崩溃证据）
+CREATE UNIQUE INDEX IF NOT EXISTS wechat_active_run ON runs(project_id,number)
+    WHERE stage='wechat' AND result IN ('queued','building','uploading','ready');
+CREATE TABLE IF NOT EXISTS wechat_configs (
+    project_id TEXT PRIMARY KEY REFERENCES projects(id),
+    -- enabled：项目启用微信预览；auto_preview：修复完成后自动用测试构建出码（默认关闭）
+    enabled INTEGER NOT NULL DEFAULT 0 CHECK(enabled IN (0,1)),
+    auto_preview INTEGER NOT NULL DEFAULT 0 CHECK(auto_preview IN (0,1)),
+    test_script TEXT NOT NULL, test_dist TEXT NOT NULL, test_appid TEXT NOT NULL,
+    -- 正式构建未登记时为空串；私钥按 AppID 托管在数据根，不在这里保存
+    prod_script TEXT NOT NULL DEFAULT '', prod_dist TEXT NOT NULL DEFAULT '', prod_appid TEXT NOT NULL DEFAULT '',
+    -- robot：兼容旧版的代表编号；robots：可用 CI 机器人单值或区间（1–30，默认 1-30）
+    robot INTEGER NOT NULL DEFAULT 30 CHECK(robot BETWEEN 1 AND 30),
+    robots TEXT NOT NULL DEFAULT '1-30',
+    -- node_fallback：仓库没有 Node 版本声明时才使用的兜底版本，空串表示未登记
+    node_fallback TEXT NOT NULL DEFAULT '',
+    -- project_dir：小程序 npm 工程相对仓库根的子目录，空串表示仓库根
+    project_dir TEXT NOT NULL DEFAULT '',
+    -- restore：挂回快照的仓库内被忽略路径列表（JSON 数组）
+    restore TEXT NOT NULL DEFAULT '[]',
+    -- build_network：编译阶段网络策略（none 断网、https 仅放行 443 与 DNS）
+    build_network TEXT NOT NULL DEFAULT 'none' CHECK(build_network IN ('none','https')),
+    -- watch：自动出码触发监听路径前缀列表（JSON 数组，空表示不过滤）
+    watch TEXT NOT NULL DEFAULT '[]',
+    updated_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS wechat_runs (
+    run_id INTEGER PRIMARY KEY REFERENCES runs(id),
+    target TEXT NOT NULL CHECK(target IN ('test','prod')),
+    origin TEXT NOT NULL CHECK(origin IN ('auto','manual')),
+    appid TEXT NOT NULL,
+    -- ready_slot：历史兼容列，不再占用唯一槽位；manifest_sha256 为 64 位十六进制或空
+    ready_slot INTEGER NOT NULL DEFAULT 0 CHECK(ready_slot IN (0,1)),
+    -- robot：本次出码实际使用的 CI 机器人编号（1–30，0 表示未分配或历史记录）
+    robot INTEGER NOT NULL DEFAULT 0 CHECK(robot BETWEEN 0 AND 30),
+    manifest_sha256 TEXT NOT NULL DEFAULT '' CHECK(length(manifest_sha256) IN (0,64)),
+    qr_generated_at TEXT NOT NULL DEFAULT '', qr_refresh_requested_at TEXT NOT NULL DEFAULT '',
+    qr_count INTEGER NOT NULL DEFAULT 0 CHECK(qr_count>=0),
+    qr_refreshing INTEGER NOT NULL DEFAULT 0 CHECK(qr_refreshing IN (0,1)),
+    qr_error TEXT NOT NULL DEFAULT ''
+);
+-- 构建类预览（Android；iOS 以后复用同一组表）：每个项目按端登记，可与微信预览并存
+CREATE TABLE IF NOT EXISTS build_configs (
+    project_id TEXT NOT NULL REFERENCES projects(id),
+    platform TEXT NOT NULL CHECK(platform IN ('android','ios')),
+    -- enabled：项目启用该端预览；auto_build：修复完成后自动从修复提交构建（默认关闭）
+    enabled INTEGER NOT NULL DEFAULT 0 CHECK(enabled IN (0,1)),
+    auto_build INTEGER NOT NULL DEFAULT 0 CHECK(auto_build IN (0,1)),
+    -- 验收身份：构建或上传的安装包必须与登记值一致
+    package_name TEXT NOT NULL DEFAULT '',
+    cert_sha256 TEXT NOT NULL DEFAULT '',
+    -- 构建配方：登记的构建命令（JSON 参数表）、挂回快照的忽略路径与安装包产物的匹配规则（JSON 列表）
+    command TEXT NOT NULL DEFAULT '',
+    restore TEXT NOT NULL DEFAULT '[]',
+    apk TEXT NOT NULL DEFAULT '[]',
+    -- watch：自动构建触发监听路径前缀列表（JSON 数组，空表示不过滤）
+    watch TEXT NOT NULL DEFAULT '[]',
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY(project_id, platform)
+);
+-- 每个问题的每个构建端至多一个排队、构建或就绪的运行，由写事务内的入队检查保证
+CREATE TABLE IF NOT EXISTS build_runs (
+    run_id INTEGER PRIMARY KEY REFERENCES runs(id),
+    platform TEXT NOT NULL CHECK(platform IN ('android','ios')),
+    origin TEXT NOT NULL CHECK(origin IN ('auto','manual')),
+    -- 构建走到哪一步：执行器依次写入 install、compile、pack，就绪后为 ready；失败时停在出错的那一步
+    step TEXT NOT NULL DEFAULT ''
+);
+-- 安装包：管理员发布复测时附带的，挂在发布记录（stage='release'）上；执行器从修复提交
+-- 构建出的，挂在构建运行（stage='build'）上。都随替换、停止、打回与关闭清理；
+-- removed_at 非空表示文件已删除，只留记录说明它被移除过
+CREATE TABLE IF NOT EXISTS apks (
+    run_id INTEGER PRIMARY KEY REFERENCES runs(id),
+    size INTEGER NOT NULL,
+    sha256 TEXT NOT NULL,
+    package_name TEXT NOT NULL,
+    version_name TEXT NOT NULL,
+    version_code INTEGER NOT NULL,
+    label TEXT NOT NULL,
+    cert_sha256 TEXT NOT NULL,
+    ready_at TEXT NOT NULL,
+    removed_at TEXT NOT NULL DEFAULT ''
+);
+-- 已上传并通过校验、还没随发布附上的安装包；超时未用的由下一次上传清理
+CREATE TABLE IF NOT EXISTS apk_uploads (
+    token TEXT PRIMARY KEY,
+    project_id TEXT NOT NULL,
+    user_id INTEGER NOT NULL,
+    size INTEGER NOT NULL,
+    sha256 TEXT NOT NULL,
+    package_name TEXT NOT NULL,
+    version_name TEXT NOT NULL,
+    version_code INTEGER NOT NULL,
+    label TEXT NOT NULL,
+    created_at TEXT NOT NULL
+);
+-- 成员企业微信绑定表：保存单聊 userid 与可读展示名（用户删除时级联清理）
+CREATE TABLE IF NOT EXISTS user_wecom (
+    -- 关联 users.id 的主键
+    user_id INTEGER PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
+    -- 企业微信成员 ID（单聊 chat_id）
+    wecom_userid TEXT NOT NULL DEFAULT '',
+    -- 企业微信成员可读展示名
+    wecom_name TEXT NOT NULL DEFAULT ''
+);
+-- 项目企业微信通知配置表：保存可选项目群与事件订阅（项目删除时级联清理）
+CREATE TABLE IF NOT EXISTS project_notify (
+    -- 关联 projects.id 的主键
+    project_id TEXT PRIMARY KEY REFERENCES projects(id) ON DELETE CASCADE,
+    -- 可选项目群会话 ID
+    wecom_chatid TEXT NOT NULL DEFAULT '',
+    -- 可选项目群展示名
+    wecom_chat_name TEXT NOT NULL DEFAULT '',
+    -- 项目级通知事件开关（JSON 数组，空串表示沿用默认全开）
+    notify_events TEXT NOT NULL DEFAULT ''
+);
+-- 企业微信通知派发队列：短写事务入队，后台异步调用 wecom-cli 发送
+CREATE TABLE IF NOT EXISTS notifications (
+    id INTEGER PRIMARY KEY,
+    -- 所属项目 ID（项目删除时级联清理）与 Bug 编号
+    project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+    number INTEGER NOT NULL,
+    -- 触发事件代码（如 preview.qr_ready、bug.closed）
+    event TEXT NOT NULL,
+    -- 目标企业微信会话 ID（单聊 userid 或群 chat_id）
+    chat_id TEXT NOT NULL,
+    -- 消息类型：markdown 文本或 image 图片
+    msg_type TEXT NOT NULL CHECK(msg_type IN ('markdown','image')),
+    -- Markdown 正文（≤20480 字节）或图片说明
+    content TEXT NOT NULL DEFAULT '',
+    -- 受管图片相对路径（仅允许指向数据根受管预览目录内的 qr.png）
+    image_path TEXT NOT NULL DEFAULT '',
+    -- 派发状态：queued 待发、sending 发送中、sent 已发、failed 失败
+    status TEXT NOT NULL DEFAULT 'queued' CHECK(status IN ('queued','sending','sent','failed')),
+    -- 已尝试发送次数、脱敏失败原因、创建时间、发送完成时间与下次重试时间
+    attempts INTEGER NOT NULL DEFAULT 0 CHECK(attempts >= 0),
+    error TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL,
+    sent_at TEXT NOT NULL DEFAULT '',
+    next_retry_at TEXT NOT NULL DEFAULT ''
+);
+CREATE INDEX IF NOT EXISTS notify_queue ON notifications(status, next_retry_at, id);
+-- 企业邮箱通知派发队列：与企业微信通知同时机入队，后台异步调用 wecom-cli mail send 投递到成员企业邮箱
+CREATE TABLE IF NOT EXISTS mail_notifications (
+    id INTEGER PRIMARY KEY,
+    -- 所属项目 ID（项目删除时级联清理）与 Bug 编号
+    project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+    number INTEGER NOT NULL,
+    -- 触发事件代码（与 notifications.event 相同）
+    event TEXT NOT NULL,
+    -- 收件企业微信成员 userid（JSON 数组；责任人规则与企业微信单聊一致，不含项目群）
+    recipients TEXT NOT NULL,
+    -- 邮件主题与渲染好的 HTML 正文
+    subject TEXT NOT NULL,
+    html TEXT NOT NULL,
+    -- 派发状态：queued 待发、sending 发送中、sent 已发、failed 失败
+    status TEXT NOT NULL DEFAULT 'queued' CHECK(status IN ('queued','sending','sent','failed')),
+    -- 已尝试发送次数、脱敏失败原因、创建时间、发送完成时间与下次重试时间
+    attempts INTEGER NOT NULL DEFAULT 0 CHECK(attempts >= 0),
+    error TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL,
+    sent_at TEXT NOT NULL DEFAULT '',
+    next_retry_at TEXT NOT NULL DEFAULT ''
+);
+CREATE INDEX IF NOT EXISTS mail_notify_queue ON mail_notifications(status, next_retry_at, id);
+-- 企业微信扫码绑定临时会话表：记录基线快照与一次性 6 位验证码散列
+CREATE TABLE IF NOT EXISTS wecom_binds (
+    -- 绑定会话随机 ID
+    id TEXT PRIMARY KEY,
+    -- 发起绑定的 BugPilot 用户 ID（用户删除时级联清理）
+    user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    -- 发起时机器人已有单聊会话时间戳快照（JSON 对象：chat_id -> last_msg_time）
+    baseline TEXT NOT NULL DEFAULT '{}',
+    -- 感应到的候选单聊 chat_id 与可读展示名
+    candidate_chat_id TEXT NOT NULL DEFAULT '',
+    candidate_name TEXT NOT NULL DEFAULT '',
+    -- 一次性 6 位验证码 SHA-256 散列
+    code_hash TEXT NOT NULL DEFAULT '',
+    -- 状态：waiting 等待扫码发消息、code_sent 已发验证码待核验、verified 已绑定、expired 已过期
+    status TEXT NOT NULL DEFAULT 'waiting' CHECK(status IN ('waiting','code_sent','verified','expired')),
+    -- 验证码错误尝试次数
+    attempts INTEGER NOT NULL DEFAULT 0 CHECK(attempts >= 0),
+    -- 创建时间与过期时间（UTC ISO）
+    created_at TEXT NOT NULL,
+    expires_at TEXT NOT NULL
+);
+-- 项目关联仓库的托管开发规范与工具链兜底表：仅由本机 CLI 写入，不侵入业务仓库（项目删除时级联清理）
+CREATE TABLE IF NOT EXISTS repo_guides (
+    -- 所属项目编号（关联 projects.id）
+    project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+    -- 关联仓库的规范化绝对路径（与 projects.repos[].path 对齐）
+    repo_path TEXT NOT NULL,
+    -- 托管开发规范 Markdown 正文（空串表示未配置托管规范）
+    content TEXT NOT NULL DEFAULT '',
+    -- 仓库缺少版本声明文件时的沙箱工具链兜底版本（JSON 对象，如 {"node":"18.20.8"}）
+    toolchains TEXT NOT NULL DEFAULT '{}',
+    -- 最后更新时间（UTC ISO）
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY(project_id, repo_path)
+);
+"""
+
+
+def home() -> Path:
+    return Path(
+        os.getenv("BUGPILOT_HOME", Path.home() / "Library/Application Support/BugPilot")
+    )
+
+
+def now() -> str:
+    return datetime.now(UTC).isoformat(timespec="milliseconds")
+
+
+@contextmanager
+def connect(*, write: bool = False) -> Iterator[sqlite3.Connection]:
+    conn = sqlite3.connect(
+        home() / "bugpilot.sqlite3",
+        timeout=10,
+        isolation_level=None,
+        check_same_thread=False,
+    )
+    conn.row_factory = sqlite3.Row
+    try:
+        conn.execute("PRAGMA foreign_keys=ON")
+        conn.execute("BEGIN IMMEDIATE" if write else "BEGIN")
+        yield conn
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def setup() -> None:
+    root = home()
+    root.mkdir(mode=0o700, parents=True, exist_ok=True)
+    if root.is_symlink() or root.stat().st_uid != os.getuid():
+        raise ValueError("数据目录必须归当前用户所有且不能是符号链接")
+    if root.stat().st_mode & 0o077:
+        raise ValueError(f"数据目录权限过宽，请设置为 0700：{root}")
+    wechat_dirs = ("wechat", "tools", "logs", "notify")
+    for name in (
+        "attachments",
+        "qr",
+        *wechat_dirs,
+        "schema.lock",
+        "worker.lock",
+        "notify.lock",
+        "bugpilot.sqlite3",
+        "bugpilot.sqlite3-shm",
+        "bugpilot.sqlite3-wal",
+        "bugpilot.sqlite3-journal",
+    ):
+        try:
+            info = (root / name).lstat()
+        except FileNotFoundError:
+            continue
+        if name in wechat_dirs:
+            safe = (
+                stat.S_ISDIR(info.st_mode)
+                and info.st_uid == os.getuid()
+                and not info.st_mode & 0o077
+            )
+        elif name in {"attachments", "qr"}:
+            safe = stat.S_ISDIR(info.st_mode)
+        else:
+            safe = stat.S_ISREG(info.st_mode) and info.st_nlink == 1
+        if not safe:
+            raise ValueError(f"拒绝使用异常的受管路径：{name}")
+    for name in ("attachments", *wechat_dirs):
+        (root / name).mkdir(mode=0o700, exist_ok=True)
+    # Both launch agents start together. WAL selection needs an exclusive first open.
+    with (root / "schema.lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        conn = sqlite3.connect(root / "bugpilot.sqlite3", timeout=10)
+        try:
+            conn.execute("PRAGMA journal_mode=WAL")
+            conn.executescript(SCHEMA)
+            # 旧库升级：users.code 存明文邀请码以便管理员随时查看；旧数据无法恢复，留空待重置。
+            columns = {row[1] for row in conn.execute("PRAGMA table_info(users)")}
+            if "code" not in columns:
+                conn.execute(
+                    "ALTER TABLE users ADD COLUMN code TEXT NOT NULL DEFAULT ''"
+                )
+            # 旧库升级：早期每次邀请都新建身份，同一位成员按多个项目邀请后会留下多份同邮箱身份。
+            # 并到最早的一份上，项目授权、企业微信绑定与提报历史一并归过去，其余邀请码作废。
+            if conn.execute(
+                "SELECT 1 FROM users WHERE admin=0 AND email!='' "
+                "GROUP BY email HAVING count(*)>1 LIMIT 1"
+            ).fetchone():
+                conn.execute("BEGIN IMMEDIATE")
+                merge_identities(conn)
+                conn.commit()
+            # 旧库升级：projects.auto_merge 表示确认后自动合入本地基线；新增时
+            # BugPilot 自身项目设为 1，保持它原有的“预览确认后合入”行为，其余默认关闭。
+            columns = {row[1] for row in conn.execute("PRAGMA table_info(projects)")}
+            if "auto_merge" not in columns:
+                from .preview import is_bugpilot_source
+
+                conn.execute("BEGIN IMMEDIATE")
+                conn.execute(
+                    "ALTER TABLE projects ADD COLUMN auto_merge INTEGER NOT NULL DEFAULT 0"
+                )
+                for pid, raw in conn.execute(
+                    "SELECT id, repos FROM projects"
+                ).fetchall():
+                    try:
+                        repos = json.loads(raw)
+                    except ValueError:
+                        continue
+                    if len(repos) == 1 and is_bugpilot_source(
+                        Path(repos[0].get("path", ""))
+                    ):
+                        conn.execute(
+                            "UPDATE projects SET auto_merge=1 WHERE id=?", (pid,)
+                        )
+                conn.commit()
+            # 旧库升级：projects.main_branch 记录管理员选择的主分支；已有项目一律视为未选择，
+            # 登记的主分支按新的默认顺序重算，任一仓库读不到的项目保持原登记。
+            columns = {row[1] for row in conn.execute("PRAGMA table_info(projects)")}
+            if "main_branch" not in columns:
+                from . import projects
+
+                conn.execute("BEGIN IMMEDIATE")
+                conn.execute(
+                    "ALTER TABLE projects ADD COLUMN main_branch TEXT NOT NULL DEFAULT ''"
+                )
+                for pid, raw in conn.execute(
+                    "SELECT id, repos FROM projects"
+                ).fetchall():
+                    try:
+                        repos = json.loads(raw)
+                        for repo in repos:
+                            repo.update(projects.apply_main_branch([repo], "")[0])
+                    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+                        continue
+                    conn.execute(
+                        "UPDATE projects SET repos=? WHERE id=?",
+                        (json.dumps(repos, ensure_ascii=False), pid),
+                    )
+                conn.commit()
+            # 旧库升级：构建配方三列与监听路径（登记命令之前登记的行一律视为尚未登记构建命令）。
+            build_columns = {
+                row[1] for row in conn.execute("PRAGMA table_info(build_configs)")
+            }
+            for name, default in (
+                ("command", "''"),
+                ("restore", "'[]'"),
+                ("apk", "'[]'"),
+                ("watch", "'[]'"),
+            ):
+                if name not in build_columns:
+                    conn.execute(
+                        f"ALTER TABLE build_configs ADD COLUMN {name} TEXT NOT NULL DEFAULT {default}"
+                    )
+            # 旧库升级：微信预览补充工程子目录、挂回路径、编译网络策略与监听路径列。
+            wechat_cols = {
+                row[1] for row in conn.execute("PRAGMA table_info(wechat_configs)")
+            }
+            for name, spec in (
+                ("project_dir", "TEXT NOT NULL DEFAULT ''"),
+                ("restore", "TEXT NOT NULL DEFAULT '[]'"),
+                (
+                    "build_network",
+                    "TEXT NOT NULL DEFAULT 'none' CHECK(build_network IN ('none','https'))",
+                ),
+                ("watch", "TEXT NOT NULL DEFAULT '[]'"),
+            ):
+                if name not in wechat_cols:
+                    conn.execute(f"ALTER TABLE wechat_configs ADD COLUMN {name} {spec}")
+            # 旧库升级：移除微信预览同 AppID 单就绪槽位唯一索引，补齐 robot 池与运行级 robot 字段。
+            has_slot_index = bool(
+                conn.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type='index' AND name='wechat_ready_slot'"
+                ).fetchone()
+            )
+            has_slot_rows = bool(
+                conn.execute(
+                    "SELECT 1 FROM wechat_runs WHERE ready_slot=1 LIMIT 1"
+                ).fetchone()
+            )
+            cfg_cols = {
+                row[1] for row in conn.execute("PRAGMA table_info(wechat_configs)")
+            }
+            run_cols = {
+                row[1] for row in conn.execute("PRAGMA table_info(wechat_runs)")
+            }
+            if (
+                has_slot_index
+                or has_slot_rows
+                or "robots" not in cfg_cols
+                or "robot" not in run_cols
+            ):
+                conn.execute("BEGIN IMMEDIATE")
+                conn.execute("DROP INDEX IF EXISTS wechat_ready_slot")
+                conn.execute("UPDATE wechat_runs SET ready_slot=0 WHERE ready_slot=1")
+                if "robots" not in cfg_cols:
+                    conn.execute(
+                        "ALTER TABLE wechat_configs ADD COLUMN robots TEXT NOT NULL DEFAULT ''"
+                    )
+                    conn.execute(
+                        "UPDATE wechat_configs SET robots="
+                        "CASE WHEN robot=30 THEN '1-30' ELSE CAST(robot AS TEXT) END "
+                        "WHERE robots=''"
+                    )
+                if "robot" not in run_cols:
+                    conn.execute(
+                        "ALTER TABLE wechat_runs ADD COLUMN robot INTEGER NOT NULL DEFAULT 0 "
+                        "CHECK(robot BETWEEN 0 AND 30)"
+                    )
+                conn.commit()
+        finally:
+            conn.close()
+
+
+def merge_identities(conn: sqlite3.Connection) -> int:
+    """把同邮箱的重复成员身份并到最早的一份上；返回并掉的身份数。"""
+    merged = 0
+    groups = conn.execute(
+        "SELECT email, min(id) FROM users WHERE admin=0 AND email!='' "
+        "GROUP BY email HAVING count(*)>1"
+    ).fetchall()
+    for email, keep in groups:
+        dupes = [
+            row[0]
+            for row in conn.execute(
+                "SELECT id FROM users WHERE admin=0 AND email=? AND id!=?",
+                (email, keep),
+            )
+        ]
+        marks = ",".join("?" * len(dupes))
+        conn.execute(
+            f"INSERT OR IGNORE INTO members(project_id,user_id) "
+            f"SELECT project_id,? FROM members WHERE user_id IN ({marks})",
+            (keep, *dupes),
+        )
+        conn.execute(
+            f"UPDATE bugs SET reporter_id=? WHERE reporter_id IN ({marks})",
+            (keep, *dupes),
+        )
+        # 企业微信绑定只留一份：保留的身份尚未绑定时，沿用被并身份已有的绑定。
+        binding = conn.execute(
+            f"SELECT wecom_userid, wecom_name FROM user_wecom "
+            f"WHERE wecom_userid!='' AND user_id IN ({marks}) ORDER BY user_id LIMIT 1",
+            dupes,
+        ).fetchone()
+        if (
+            binding
+            and not conn.execute(
+                "SELECT 1 FROM user_wecom WHERE user_id=? AND wecom_userid!=''", (keep,)
+            ).fetchone()
+        ):
+            conn.execute(
+                "INSERT OR REPLACE INTO user_wecom(user_id,wecom_userid,wecom_name) "
+                "VALUES(?,?,?)",
+                (keep, binding[0], binding[1]),
+            )
+        # 迁移连接未开启外键级联，逐表清理。
+        for table in ("sessions", "members", "user_wecom", "wecom_binds"):
+            conn.execute(f"DELETE FROM {table} WHERE user_id IN ({marks})", dupes)
+        conn.execute(f"DELETE FROM users WHERE id IN ({marks})", dupes)
+        merged += len(dupes)
+    return merged
+
+
+def digest(secret: str) -> str:
+    return hashlib.sha256(secret.encode()).hexdigest()
+
+
+def has_admin() -> bool:
+    with connect() as conn:
+        return (
+            conn.execute("SELECT 1 FROM users WHERE admin=1 LIMIT 1").fetchone()
+            is not None
+        )
+
+
+def admin_code(*, rotate: bool = False) -> str:
+    code = secrets.token_urlsafe(24)
+    with connect(write=True) as conn:
+        row = conn.execute("SELECT id FROM users WHERE admin=1").fetchone()
+        if row:
+            if not rotate:
+                raise ValueError(
+                    "管理员已存在，请用 bugpilot admin 查看，换码须在交互终端确认"
+                )
+            conn.execute(
+                "UPDATE users SET code_hash=?, code=? WHERE id=?",
+                (digest(code), code, row[0]),
+            )
+            conn.execute("DELETE FROM sessions WHERE user_id=?", (row[0],))
+        else:
+            conn.execute(
+                "INSERT INTO users(name,admin,code_hash,code) VALUES('管理员',1,?,?)",
+                (digest(code), code),
+            )
+    return code
+
+
+def admin_initialized() -> bool:
+    """Only return whether an administrator code is available for local display."""
+    with connect() as conn:
+        row = conn.execute(
+            "SELECT length(code)>0 FROM users WHERE admin=1 ORDER BY id LIMIT 1"
+        ).fetchone()
+    return bool(row and row[0])
+
+
+def admin_identity() -> tuple[str, str]:
+    """返回管理员的（名字, 邀请码）；码为空表示旧数据，需运行 admin-code 重新生成。"""
+    with connect() as conn:
+        row = conn.execute(
+            "SELECT name, code FROM users WHERE admin=1 ORDER BY id LIMIT 1"
+        ).fetchone()
+    return (row["name"], row["code"]) if row else ("管理员", "")
+
+
+def setting(conn: sqlite3.Connection, key: str) -> str:
+    row = conn.execute("SELECT value FROM settings WHERE key=?", (key,)).fetchone()
+    return row[0] if row else ""
+
+
+def save_setting(conn: sqlite3.Connection, key: str, value: str) -> None:
+    conn.execute("INSERT OR REPLACE INTO settings VALUES (?,?)", (key, value))
+
+
+def cloud(conn: sqlite3.Connection) -> Cloudflare | None:
+    value = setting(conn, "cloudflare")
+    return Cloudflare.model_validate_json(value) if value else None
+
+
+def lan_host() -> str:
+    return (
+        os.getenv("BUGPILOT_LAN_HOST") or socket.gethostname().split(".")[0] + ".local"
+    )
+
+
+def lan_ip() -> str:
+    # Only source runs lack the installer's Caddy binding. Empty means loopback only.
+    binding = os.getenv("BUGPILOT_LAN_IP")
+    if binding is None:
+        try:
+            addresses = socket.gethostbyname_ex(socket.gethostname())[2]
+        except OSError:
+            return ""
+    else:
+        addresses = [binding]
+    for address in addresses:
+        try:
+            ip = ipaddress.IPv4Address(address)
+        except ipaddress.AddressValueError:
+            continue
+        if any(ip in network for network in PRIVATE_LAN):
+            return address
+    return ""
+
+
+def _port(name: str, default: int) -> int:
+    raw = os.getenv(name, "").strip()
+    if not raw:
+        return default
+    try:
+        value = int(raw)
+    except ValueError as exc:
+        raise ValueError(f"{name} 必须是 1–65535 之间的端口") from exc
+    if not 1 <= value <= 65535:
+        raise ValueError(f"{name} 必须是 1–65535 之间的端口")
+    return value
+
+
+def lan_port() -> int:
+    return _port("BUGPILOT_LAN_PORT", 8443)
+
+
+def api_port() -> int:
+    return _port("BUGPILOT_API_PORT", 18761)
+
+
+def external_port() -> int:
+    return _port("BUGPILOT_EXTERNAL_PORT", 18762)
+
+
+def lan_url() -> str:
+    configured = os.getenv("BUGPILOT_LAN_URL", "").strip()
+    if configured:
+        return configured.rstrip("/")
+    return f"https://{lan_ip() or '127.0.0.1'}:{lan_port()}"
+
+
+def project(
+    conn: sqlite3.Connection, row: sqlite3.Row, *, admin: bool = True
+) -> Project:
+    repos = [Repo.model_validate(r) for r in json.loads(row["repos"])]
+    agent_mode = any(r.verify == "agent" for r in repos)
+    blockers = [f"{r.name}: {msg}" for r in repos for msg in r.blockers]
+    unverified = [f"{r.name}: {msg}" for r in repos for msg in r.unverified]
+    if row["fault"]:
+        blockers.append(row["fault"])
+    if not admin:
+        repos = []
+        blockers = ["自动修复需管理员检查"] if blockers else []
+        unverified = (
+            ["此项目由 Agent 自行验证，BugPilot 不做独立验证"] if agent_mode else []
+        )
+    counts = dict(
+        conn.execute(
+            "SELECT status,count(*) FROM bugs WHERE project_id=? GROUP BY status",
+            (row["id"],),
+        )
+    )
+    cf = cloud(conn) if row["access"] == "both" else None
+    local = f"{lan_url()}/p/{row['id']}" if admin or not cf else ""
+    wechat = None
+    android = None
+    if admin:
+        from .previews import android as android_preview
+        from .previews import wechat as wechat_preview
+
+        wechat = wechat_preview.project_info(conn, row, repos)
+        android = android_preview.project_info(conn, row, repos)
+    wecom_chatid = ""
+    wecom_chat_name = ""
+    notify_events: list[str] | None = None
+    if admin:
+        pn = conn.execute(
+            "SELECT wecom_chatid, wecom_chat_name, notify_events FROM project_notify WHERE project_id=?",
+            (row["id"],),
+        ).fetchone()
+        if pn:
+            wecom_chatid = pn["wecom_chatid"]
+            wecom_chat_name = pn["wecom_chat_name"]
+            if pn["notify_events"]:
+                try:
+                    parsed = json.loads(pn["notify_events"])
+                    if isinstance(parsed, list):
+                        notify_events = [str(item) for item in parsed]
+                except ValueError:
+                    notify_events = None
+    return Project(
+        id=row["id"],
+        name=row["name"],
+        access=row["access"],
+        enabled=bool(row["enabled"]) and not blockers,
+        blockers=blockers,
+        unverified=unverified,
+        repos=repos,
+        counts=counts,
+        url=f"https://{cf.hostname}/p/{row['id']}" if cf else local,
+        lan_url=local if admin else None,
+        auto_merge=bool(row["auto_merge"]),
+        main_branch=row["main_branch"] if admin else "",
+        wechat=wechat,
+        android=android,
+        wecom_chatid=wecom_chatid,
+        wecom_chat_name=wecom_chat_name,
+        notify_events=notify_events,
+    )
+
+
+def run_view(row: sqlite3.Row) -> Run:
+    fields = dict(row)
+    for key in ("tests", "commits"):
+        fields[key] = json.loads(fields[key])
+    # 微信与构建运行标出所属的端；`platform` 来自 build_runs 的联接，其余运行没有。
+    joined = fields.pop("platform", "")
+    fields["platform"] = {
+        "wechat": "wechat",
+        "build": joined,
+    }.get(fields["stage"], "")
+    # `apk` 同样来自与 apks 的联接；没有联接的查询一律当作没有安装包。
+    fields["apk"] = bool(fields.pop("apk", 0))
+    return Run.model_validate(fields)
+
+
+def event(
+    conn: sqlite3.Connection,
+    pid: str,
+    number: int,
+    kind: str,
+    actor: str,
+    text: str,
+    attachment_id: int | None = None,
+) -> None:
+    stamp = now()
+    conn.execute(
+        "INSERT INTO events(project_id,number,kind,actor,text,created_at,attachment_id) "
+        "VALUES(?,?,?,?,?,?,?)",
+        (pid, number, kind, actor, text, stamp, attachment_id),
+    )
+    conn.execute(
+        "UPDATE bugs SET updated_at=? WHERE project_id=? AND number=?",
+        (stamp, pid, number),
+    )

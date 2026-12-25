@@ -1,0 +1,222 @@
+import { RouterLinkStub, enableAutoUnmount, flushPromises, mount } from '@vue/test-utils'
+import { createPinia } from 'pinia'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { createMemoryHistory, createRouter } from 'vue-router'
+import { api } from '../src/api'
+import type { Project, Run } from '../src/api'
+import { useWorkspace } from '../src/stores/workspace'
+import DashboardView from '../src/views/DashboardView.vue'
+import { admin, project } from './fixtures'
+
+function response<T>(data: T) {
+  return { response: new Response(), data }
+}
+
+function deferred<T>() {
+  let resolve!: (value: T) => void
+  const promise = new Promise<T>((done) => {
+    resolve = done
+  })
+  return { promise, resolve }
+}
+
+function visibility(state: 'visible' | 'hidden') {
+  Object.defineProperty(document, 'visibilityState', { value: state, configurable: true })
+}
+
+function count(requests: string[], path: string) {
+  return requests.filter((request) => request === path).length
+}
+
+async function dashboardContext(projects: Project[] = [project]) {
+  const pinia = createPinia()
+  const workspace = useWorkspace(pinia)
+  workspace.user = admin
+  workspace.projects = projects
+  workspace.projectsLoaded = true
+  const router = createRouter({
+    history: createMemoryHistory(),
+    routes: [
+      { path: '/', name: 'dashboard', component: DashboardView },
+      { path: '/issues', name: 'issues', component: DashboardView },
+    ],
+  })
+  await router.push('/')
+  await router.isReady()
+  return { pinia, workspace, router }
+}
+
+function mountDashboard(context: Awaited<ReturnType<typeof dashboardContext>>) {
+  return mount(DashboardView, {
+    global: {
+      plugins: [context.pinia, context.router],
+      stubs: { RouterLink: RouterLinkStub },
+    },
+  })
+}
+
+enableAutoUnmount(afterEach)
+afterEach(() => {
+  visibility('visible')
+  vi.useRealTimers()
+  vi.restoreAllMocks()
+})
+
+describe('工作台刷新', () => {
+  beforeEach(() => visibility('visible'))
+
+  it('挂载时重新获取项目和运行记录，每 15 秒轮询，隐藏时暂停、恢复可见立即刷新', async () => {
+    vi.useFakeTimers()
+    const requests: string[] = []
+    vi.spyOn(api, 'GET').mockImplementation((path) => {
+      requests.push(path)
+      if (path === '/api/projects') return Promise.resolve(response<Project[]>([project]))
+      if (path === '/api/runs') return Promise.resolve(response<Run[]>([]))
+      return Promise.reject(new Error(`unexpected GET ${path}`))
+    })
+    mountDashboard(await dashboardContext())
+    await flushPromises()
+    expect(count(requests, '/api/projects')).toBe(1)
+    expect(count(requests, '/api/runs')).toBe(1)
+
+    await vi.advanceTimersByTimeAsync(14_000)
+    expect(count(requests, '/api/projects')).toBe(1)
+    expect(count(requests, '/api/runs')).toBe(1)
+    await vi.advanceTimersByTimeAsync(1_000)
+    await flushPromises()
+    expect(count(requests, '/api/projects')).toBe(2)
+    expect(count(requests, '/api/runs')).toBe(2)
+
+    visibility('hidden')
+    document.dispatchEvent(new Event('visibilitychange'))
+    await flushPromises()
+    expect(count(requests, '/api/projects')).toBe(2)
+    expect(count(requests, '/api/runs')).toBe(2)
+    await vi.advanceTimersByTimeAsync(30_000)
+    expect(count(requests, '/api/projects')).toBe(2)
+    expect(count(requests, '/api/runs')).toBe(2)
+
+    visibility('visible')
+    document.dispatchEvent(new Event('visibilitychange'))
+    await flushPromises()
+    expect(count(requests, '/api/projects')).toBe(3)
+    expect(count(requests, '/api/runs')).toBe(3)
+    await vi.advanceTimersByTimeAsync(15_000)
+    await flushPromises()
+    expect(count(requests, '/api/projects')).toBe(4)
+    expect(count(requests, '/api/runs')).toBe(4)
+  })
+
+  it('上一次轮询请求未完成时不会重复发起', async () => {
+    vi.useFakeTimers()
+    const projects = deferred<ReturnType<typeof response<Project[]>>>()
+    const runs = deferred<ReturnType<typeof response<Run[]>>>()
+    const requests: string[] = []
+    vi.spyOn(api, 'GET').mockImplementation((path) => {
+      requests.push(path)
+      if (path === '/api/projects') return projects.promise
+      if (path === '/api/runs') return runs.promise
+      return Promise.reject(new Error(`unexpected GET ${path}`))
+    })
+    const view = mountDashboard(await dashboardContext())
+    await flushPromises()
+    expect(count(requests, '/api/projects')).toBe(1)
+    expect(count(requests, '/api/runs')).toBe(1)
+
+    await vi.advanceTimersByTimeAsync(30_000)
+    expect(count(requests, '/api/projects')).toBe(1)
+    expect(count(requests, '/api/runs')).toBe(1)
+
+    projects.resolve(response<Project[]>([project]))
+    runs.resolve(response<Run[]>([]))
+    await flushPromises()
+    expect(view.text()).toContain('缺陷流转')
+    await vi.advanceTimersByTimeAsync(15_000)
+    await flushPromises()
+    expect(count(requests, '/api/projects')).toBe(2)
+    expect(count(requests, '/api/runs')).toBe(2)
+  })
+})
+
+describe('工作台空状态核对', () => {
+  function mockDashboard(
+    projects: Project[],
+    onProjects?: (round: number) => Promise<ReturnType<typeof response<Project[]>>>,
+  ) {
+    const requests: string[] = []
+    let rounds = 0
+    vi.spyOn(api, 'GET').mockImplementation((path) => {
+      requests.push(path)
+      if (path === '/api/runs') return Promise.resolve(response<Run[]>([]))
+      if (path === '/api/projects') {
+        rounds++
+        return onProjects?.(rounds) ?? Promise.resolve(response<Project[]>(projects))
+      }
+      return Promise.reject(new Error(`unexpected GET ${path}`))
+    })
+    return requests
+  }
+
+  it('零计数点击先重新读取项目，确认仍为空才提示', async () => {
+    const empty = [{ ...project, counts: { closed: 1 } }]
+    const requests = mockDashboard(empty)
+    const context = await dashboardContext(empty)
+    const view = mountDashboard(context)
+    await flushPromises()
+    await view.get('button[aria-label="待复测，0 条问题"]').trigger('click')
+    await flushPromises()
+    expect(count(requests, '/api/projects')).toBe(2)
+    expect(document.body.querySelector('.toast-region .toast')?.textContent).toContain(
+      '没有待复测的问题',
+    )
+    expect(context.router.currentRoute.value.name).toBe('dashboard')
+  })
+
+  it('刷新中点击零计数会等待在途请求，不丢弃点击或重复发请求', async () => {
+    const empty = [{ ...project, counts: { closed: 1 } }]
+    const pending = deferred<ReturnType<typeof response<Project[]>>>()
+    const requests = mockDashboard(empty, () => pending.promise)
+    const context = await dashboardContext(empty)
+    const view = mountDashboard(context)
+    await flushPromises()
+    await view.get('button[aria-label="修复中，0 条问题"]').trigger('click')
+    expect(count(requests, '/api/projects')).toBe(1)
+    pending.resolve(response<Project[]>([{ ...project, counts: { fixing: 1 } }]))
+    await vi.waitFor(() => expect(context.router.currentRoute.value.name).toBe('issues'))
+    expect(context.router.currentRoute.value.query).toEqual({ status: 'fixing' })
+    expect(count(requests, '/api/projects')).toBe(1)
+  })
+
+  it('重新读取后已有问题时跳转到对应状态列表', async () => {
+    const empty = [{ ...project, counts: { closed: 1 } }]
+    const populated = [{ ...project, counts: { retest: 1 } }]
+    mockDashboard(empty, (round) =>
+      Promise.resolve(response<Project[]>(round === 1 ? empty : populated)),
+    )
+    const context = await dashboardContext(empty)
+    const view = mountDashboard(context)
+    await flushPromises()
+    await view.get('button[aria-label="待复测，0 条问题"]').trigger('click')
+    await vi.waitFor(() => expect(context.router.currentRoute.value.name).toBe('issues'))
+    expect(context.router.currentRoute.value.query).toEqual({ status: 'retest' })
+  })
+
+  it('重新读取失败时不给出没有问题的提示', async () => {
+    const empty = [{ ...project, counts: { closed: 1 } }]
+    const requests = mockDashboard(empty, (round) =>
+      round === 1
+        ? Promise.resolve(response<Project[]>(empty))
+        : Promise.reject(new Error('offline')),
+    )
+    const context = await dashboardContext(empty)
+    const view = mountDashboard(context)
+    await flushPromises()
+    await view.get('button[aria-label="待复测，0 条问题"]').trigger('click')
+    await flushPromises()
+    expect(count(requests, '/api/projects')).toBe(2)
+    expect(document.body.querySelector('.toast-region .toast')?.textContent ?? '').not.toContain(
+      '没有待复测的问题',
+    )
+    expect(context.router.currentRoute.value.name).toBe('dashboard')
+  })
+})

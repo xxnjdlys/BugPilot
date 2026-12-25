@@ -1,0 +1,26 @@
+# BugPilot 首次开通外网 · 不需要自己的域名
+# 只编辑 BugPilot 数据目录中的 site.toml。不要把填好的文件发给别人或提交到 Git。
+# 保留英文双引号。保存文件不会发布站点，也不会直接修改云端白名单。
+
+# 必填：Cloudflare 控制台 → Workers & Pages → Account Details → Account ID（32 位，不是 Zone ID）。
+account_id = ""
+
+# 必填：你本人能收验证码的管理员邮箱。例：admin@example.com
+admin_email = ""
+
+# Cloudflare 管理 API Token，不是 Global API Key、Tunnel Token 或 BugPilot 管理员码。
+# 首次开通可留空，在终端隐藏输入。开通后撤销高权限令牌。
+# 若使用邀请自动同步，请在此改填仅限该账号的 Access: Apps and Policies 编辑令牌。
+api_token = ""
+
+# 选填：首次开通时的额外邮箱。管理员自动加入。后续邀请同步直接修改云端策略，不回写此列表。
+# 例：allow_emails = ["tester@example.com", "dev@example.com"]
+# 还需在 BugPilot 项目中用同一邮箱邀请成员。
+allow_emails = []
+
+# 以下留空即可自动查询。填写后如与账号不一致，将在创建云资源前停止。
+# Workers & Pages → Your subdomain。例：myteam.workers.dev 或 myteam
+workers_subdomain = ""
+
+# Zero Trust 团队名。例：myteam.cloudflareaccess.com 或 myteam
+team = ""

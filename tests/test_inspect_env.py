@@ -1,0 +1,631 @@
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import tempfile
+import unittest
+from unittest.mock import patch
+
+from bugpilot import isolation
+from bugpilot.inspect_env import inspect_project
+
+
+class InspectEnvTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory(prefix="bugpilot-inspect-")
+        self.addCleanup(tmp.cleanup)
+        self.base = Path(tmp.name).resolve()
+        self.home = self.base / "home"
+        self.home.mkdir()
+        self.repo = self.base / "demo-project"
+        self.repo.mkdir()
+        self.data_home = self.base / "bugpilot-data"
+        self.enterContext(patch.object(Path, "home", return_value=self.home))
+        self.enterContext(
+            patch.dict(
+                os.environ,
+                {
+                    "HOME": str(self.home),
+                    "BUGPILOT_HOME": str(self.data_home),
+                    "PATH": "/usr/bin:/bin",
+                },
+                clear=True,
+            )
+        )
+
+    def git(self, *args, cwd=None):
+        return subprocess.run(
+            ["git", *args],
+            cwd=cwd or self.repo,
+            capture_output=True,
+            text=True,
+            check=True,
+        ).stdout.strip()
+
+    def init_git(self, branch="develop", with_commit=True):
+        self.git("init", "-q", "-b", branch)
+        if with_commit:
+            self.git(
+                "-c",
+                "user.name=Tester",
+                "-c",
+                "user.email=tester@example.invalid",
+                "commit",
+                "--allow-empty",
+                "-qm",
+                "baseline",
+            )
+
+    def write(
+        self,
+        relative: str,
+        content: str = "",
+        *,
+        root: Path | None = None,
+        executable: bool = False,
+    ) -> Path:
+        target = (root or self.repo) / relative
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(content, encoding="utf-8")
+        if executable:
+            target.chmod(0o755)
+        return target
+
+    def install_node(self, version="24.20.0"):
+        self.write(".n/bin/n", "#!/bin/sh\n", root=self.home, executable=True)
+        return self.write(
+            f".n/n/versions/node/{version}/bin/node",
+            f"#!/bin/sh\nprintf 'v%s\\n' '{version}'\n",
+            root=self.home,
+            executable=True,
+        )
+
+    def install_python(self, version="3.13.13"):
+        self.write(".pyenv/bin/pyenv", "#!/bin/sh\n", root=self.home, executable=True)
+        return self.write(
+            f".pyenv/versions/{version}/bin/python",
+            f"#!/bin/sh\nprintf 'Python %s\\n' '{version}'\n",
+            root=self.home,
+            executable=True,
+        )
+
+    def install_go(self, version="1.24.2"):
+        self.write(".gvm/scripts/gvm", "# gvm\n", root=self.home)
+        self.write(f".gvm/gos/go{version}/VERSION", f"go{version}\n", root=self.home)
+        return self.write(
+            f".gvm/gos/go{version}/bin/go",
+            "#!/bin/sh\n",
+            root=self.home,
+            executable=True,
+        )
+
+    def install_sdkman(self, java="21.0.6-tem", gradle="8.10.2", with_android_sdk=True):
+        self.write(".sdkman/bin/sdkman-init.sh", "# sdkman\n", root=self.home)
+        self.write(
+            f".sdkman/candidates/java/{java}/bin/java",
+            "#!/bin/sh\n",
+            root=self.home,
+            executable=True,
+        )
+        self.write(
+            f".sdkman/candidates/gradle/{gradle}/bin/gradle",
+            "#!/bin/sh\n",
+            root=self.home,
+            executable=True,
+        )
+        if with_android_sdk:
+            self.write(
+                "Library/Android/sdk/platforms/android-35/android.jar", root=self.home
+            )
+            self.write(
+                "Library/Android/sdk/build-tools/35.0.0/aapt2",
+                root=self.home,
+                executable=True,
+            )
+            self.write(
+                "Library/Android/sdk/build-tools/35.0.0/lib/apksigner.jar",
+                root=self.home,
+            )
+
+    def install_fvm(self, flutter="3.29.0", dart="3.7.0"):
+        self.write(".local/bin/fvm", "#!/bin/sh\n", root=self.home, executable=True)
+        sdk = self.home / f"fvm/versions/{flutter}"
+        self.write(
+            f"fvm/versions/{flutter}/bin/flutter",
+            "#!/bin/sh\n",
+            root=self.home,
+            executable=True,
+        )
+        self.write("bin/cache/flutter_tools.snapshot", root=sdk)
+        self.write("bin/cache/dart-sdk/bin/dart", root=sdk, executable=True)
+        self.write(
+            "bin/cache/flutter.version.json",
+            json.dumps({"frameworkVersion": flutter, "dartSdkVersion": dart}),
+            root=sdk,
+        )
+
+    def test_multistack_monorepo_detects_python_vue_and_go_and_stays_read_only(self):
+        self.init_git("develop")
+        self.write(".python-version", "3.13.13\n")
+        self.write("requirements.txt", "fastapi==0.115.0\n")
+        self.write(".node-version", "24.20.0\n")
+        self.write(
+            "web/package.json",
+            json.dumps(
+                {
+                    "dependencies": {"vue": "^3.5.0"},
+                    "engines": {"node": ">=24.20.0 <25"},
+                }
+            ),
+        )
+        self.write("services/gateway/go.mod", "module example.com/gw\n\ngo 1.24\n")
+        self.git("add", ".")
+        self.git(
+            "-c",
+            "user.name=Tester",
+            "-c",
+            "user.email=tester@example.invalid",
+            "commit",
+            "-qm",
+            "add monorepo files",
+        )
+        git_cfg_before = (self.repo / ".git/config").read_bytes()
+
+        orig_host_tool = __import__(
+            "bugpilot.detect", fromlist=["_host_tool"]
+        )._host_tool
+        with (
+            patch("bugpilot.detect.installed_go", return_value=[]),
+            patch("bugpilot.detect.installed_nodes", return_value=[]),
+            patch(
+                "bugpilot.detect._host_tool",
+                side_effect=lambda p, kind: (
+                    None if kind == "python" else orig_host_tool(p, kind)
+                ),
+            ),
+        ):
+            missing = inspect_project(self.repo)
+        self.assertEqual(missing["git"]["default_main_branch"], "develop")
+        self.assertFalse(missing["all_sdks_ready"])
+        by_stack = {(s["stack"], s["subdir"]): s for s in missing["stacks"]}
+        self.assertEqual(
+            set(by_stack), {("python", "."), ("vue", "web"), ("go", "services/gateway")}
+        )
+        self.assertEqual(by_stack[("python", ".")]["recommended_manager"], "pyenv")
+        self.assertIn(
+            "pyenv install 3.13.13", by_stack[("python", ".")]["install_sdk_cmd"]
+        )
+        self.assertEqual(by_stack[("vue", "web")]["recommended_manager"], "n")
+        self.assertIn(
+            'N_PREFIX="$HOME/.n" n download 24.20.0',
+            by_stack[("vue", "web")]["install_sdk_cmd"],
+        )
+        self.assertEqual(
+            by_stack[("go", "services/gateway")]["recommended_manager"], "gvm"
+        )
+        self.assertIn(
+            "gvm install go1.24.0",
+            by_stack[("go", "services/gateway")]["install_sdk_cmd"],
+        )
+
+        # After installing all three via their recommended version managers, all_sdks_ready flips true.
+        self.install_python("3.13.13")
+        self.install_node("24.20.0")
+        self.install_go("1.24.2")
+        ready = inspect_project(self.repo / "web")
+        self.assertTrue(ready["all_sdks_ready"])
+        self.assertEqual(ready["missing_count"], 0)
+        self.assertEqual((self.repo / ".git/config").read_bytes(), git_cfg_before)
+        self.assertEqual(self.git("status", "--porcelain"), "")
+
+    def test_android_and_flutter_recommend_sdkman_and_fvm(self):
+        self.init_git("main")
+        # Android subproject + Flutter mobile subproject
+        self.write("native-android/settings.gradle.kts", 'rootProject.name = "demo"\n')
+        self.write(
+            "native-android/build.gradle.kts",
+            'plugins { id("com.android.application") version "8.7.0" apply false }\n',
+        )
+        self.write("native-android/.sdkmanrc", "java=21.0.6-tem\ngradle=8.10.2\n")
+        self.write(
+            "mobile/pubspec.yaml",
+            "name: app\nenvironment:\n  sdk: ^3.7.0\n  flutter: '>=3.29.0'\ndependencies:\n  flutter:\n    sdk: flutter\n",
+        )
+        self.write("mobile/.fvmrc", json.dumps({"flutter": "3.29.0"}))
+        self.write("mobile/android/build.gradle", "// embedded android\n")
+
+        first = inspect_project(self.repo)
+        by_stack = {s["stack"]: s for s in first["stacks"]}
+        self.assertEqual(by_stack["android"]["recommended_manager"], "sdkman")
+        self.assertFalse(by_stack["android"]["sdk_ready"])
+        self.assertIn(
+            "sdk install java 21.0.6-tem", by_stack["android"]["install_sdk_cmd"]
+        )
+        self.assertIn(
+            "sdk install gradle 8.10.2", by_stack["android"]["install_sdk_cmd"]
+        )
+
+        self.assertEqual(by_stack["flutter"]["recommended_manager"], "fvm")
+        self.assertFalse(by_stack["flutter"]["sdk_ready"])
+        self.assertEqual(by_stack["flutter"]["install_sdk_cmd"], "fvm install 3.29.0")
+        self.assertIn("android", first["recommendations"]["preview_candidates"])
+
+        self.install_sdkman("21.0.6-tem", "8.10.2", with_android_sdk=True)
+        self.install_fvm("3.29.0", "3.7.2")
+        second = inspect_project(self.repo)
+        self.assertTrue(second["all_sdks_ready"])
+
+    def test_generic_node_rust_and_uninitialized_or_conflicting_git_states(self):
+        non_git = self.base / "plain-folder"
+        non_git.mkdir()
+        self.write(
+            "package.json",
+            json.dumps({"name": "express-api", "dependencies": {"express": "^5.0.0"}}),
+            root=non_git,
+        )
+        self.write(
+            "Cargo.toml",
+            '[package]\nname = "worker"\nversion = "0.1.0"\n',
+            root=non_git,
+        )
+        report = inspect_project(non_git)
+        self.assertFalse(report["git"]["is_repo"])
+        self.assertFalse(report["recommendations"]["auto_merge_eligible"])
+        stacks = {s["stack"]: s for s in report["stacks"]}
+        self.assertEqual(stacks["node"]["recommended_manager"], "n")
+        self.assertEqual(stacks["rust"]["recommended_manager"], "rustup")
+
+        # Empty git repo without commits + reserved branch conflict check
+        self.init_git("main", with_commit=False)
+        empty_report = inspect_project(self.repo)
+        self.assertTrue(empty_report["git"]["is_repo"])
+        self.assertFalse(empty_report["git"]["has_commits"])
+        self.assertTrue(empty_report["git"]["blockers"])
+
+        self.init_git("main", with_commit=True)
+        self.git("branch", "bugpilot")
+        conflict_report = inspect_project(self.repo)
+        self.assertEqual(conflict_report["git"]["reserved_branch_conflict"], "bugpilot")
+        self.assertFalse(conflict_report["recommendations"]["agent_repair_eligible"])
+
+    def test_invalid_declarations_never_echo_file_contents(self):
+        self.init_git()
+        marker = "UNTRUSTED_MARKER"
+        for raw in (
+            marker,
+            "3.13.13\n" + marker,
+            "\033[2J" + marker,
+            marker + "x" * 4096,
+            marker + "x" * (2 * 1024 * 1024),
+        ):
+            with self.subTest(size=len(raw)):
+                for file in (".node-version", ".python-version", "app/.java-version"):
+                    self.write(file, raw)
+                self.write("app/settings.gradle", "include ':app'")
+                self.write("package.json", json.dumps({"engines": {"node": raw}}))
+                report = inspect_project(self.repo)
+                self.assertFalse(report["all_sdks_ready"])
+                self.assertNotIn(marker, json.dumps(report))
+                for item in report["stacks"]:
+                    self.assertFalse(item["sdk_ready"])
+                    self.assertFalse(item["install_actions"])
+                    self.assertTrue(item["notes"])
+
+    def test_registration_checks_joint_path_and_registered_head(self):
+        from bugpilot import db, projects, inspect_env
+
+        self.install_node("24.20.0")
+        self.install_node("18.20.0")
+        a = self.repo
+        b = self.base / "extra"
+        b.mkdir()
+        for path, version in ((a, "24.20.0"), (b, "18.20.0")):
+            self.repo = path
+            self.init_git("main")
+            self.git("branch", "release")
+            self.write(".node-version", version)
+            self.git("add", ".")
+            self.git(
+                "-c",
+                "user.name=Tester",
+                "-c",
+                "user.email=tester@example.invalid",
+                "commit",
+                "-qm",
+                "fixture",
+            )
+            self.assertTrue(inspect_project(path)["all_sdks_ready"])
+        db.setup()
+        single = projects.register(a, [], main_branch="release", allow_model_data=True)
+        check = inspect_env.registration_sdks(single.repos)[0]
+        self.assertFalse(check["baseline_matches_head"])
+        self.assertFalse(check["sdks_ready"])
+        both = projects.register(a, [b], main_branch="main", allow_model_data=True)
+        results = inspect_env.registration_sdks(both.repos)
+        self.assertEqual(len(results), 2)
+        for result in results:
+            self.assertTrue(result["baseline_matches_head"])
+            self.assertFalse(result["sdks_ready"])
+            self.assertIn("node", result["pending_stacks"])
+
+    def test_settings_plugin_constraints_apply_to_android(self):
+        self.init_git()
+        self.install_sdkman()
+        self.write(".sdkmanrc", "java=21.0.6-tem\ngradle=8.10.2")
+        self.write(
+            "app/build.gradle.kts",
+            'plugins { id("com.android.application") }\nandroid { compileSdk = 35 }',
+        )
+        self.write(
+            "settings.gradle.kts",
+            'pluginManagement { plugins { id("com.android.application") version "9.0.0" } }\ninclude(":app")',
+        )
+        item = inspect_project(self.repo)["stacks"][0]
+        self.assertFalse(item["sdk_ready"])
+        self.assertIn("Android Gradle Plugin", " ".join(item["notes"]))
+
+    def test_invalid_versions_never_produce_install_actions(self):
+        self.init_git()
+        for name, value in {
+            "mobile/pubspec.yaml": "name: app",
+            "mobile/.fvmrc": '{"flutter":"not a version"}',
+            "api/.sdkmanrc": "java=21.0.6-tem extra\ngradle=bad",
+            "api/settings.gradle": "include ':app'",
+            "Gemfile": "",
+            ".ruby-version": "3.3.0 # extra",
+            "Cargo.toml": "",
+            "rust-toolchain.toml": '[toolchain]\nchannel="not valid"',
+            "go.mod": "module demo\ngo invalid",
+            "web/package.json": '{"engines":{"node":"invalid"}}',
+            ".python-version": "invalid",
+        }.items():
+            self.write(name, value)
+        items = inspect_project(self.repo)["stacks"]
+        self.assertEqual(len(items), 7)
+        for item in items:
+            with self.subTest(item["stack"]):
+                self.assertFalse(item["install_sdk_cmd"])
+                self.assertEqual(item["install_actions"], [])
+                self.assertFalse(item["sdk_ready"])
+                self.assertTrue(item["notes"])
+
+    def test_npm_installed_n_link_is_trusted_only_in_its_package(self):
+        self.init_git()
+        self.write("package.json", "{}")
+        n = self.write(".n/lib/node_modules/n/bin/n", root=self.home, executable=True)
+        alias = self.home / ".n/bin/n"
+        alias.parent.mkdir(parents=True)
+        alias.symlink_to(n)
+        with (
+            patch("bugpilot.host.version_manager_bins", return_value=[]),
+            patch("bugpilot.detect._BREW", ()),
+        ):
+            self.assertTrue(
+                inspect_project(self.repo)["stacks"][0]["manager_installed"]
+            )
+            alias.unlink()
+            alias.symlink_to(self.write("n", executable=True))
+            self.assertFalse(
+                inspect_project(self.repo)["stacks"][0]["manager_installed"]
+            )
+
+    def test_range_is_not_a_pin_and_path_cannot_supply_an_untrusted_manager(self):
+        self.init_git()
+        self.write("package.json", '{"engines":{"node":"<20"}}')
+        self.write("bin/n", "", executable=True)
+        with (
+            patch.dict(os.environ, {"PATH": str(self.repo / "bin")}),
+            patch("bugpilot.detect.installed_nodes", return_value=[]),
+            patch("bugpilot.host.version_manager_bins", return_value=[]),
+        ):
+            item = inspect_project(self.repo)["stacks"][0]
+        self.assertFalse(item["manager_installed"])
+        self.assertFalse(item["install_actions"])
+        self.assertFalse(item["install_sdk_cmd"])
+        self.assertTrue(item["notes"])
+
+    def test_deep_target_and_truncated_or_empty_scan(self):
+        self.init_git()
+        empty = inspect_project(self.repo)
+        self.assertFalse(empty["all_sdks_ready"])
+        target = self.write("company/product/frontend/package.json", "{}").parent
+        self.write(".node-version", "24.20.0")
+        for i in range(55):
+            (self.repo / f"module{i}").mkdir()
+        self.install_node()
+        report = inspect_project(target)
+        self.assertTrue(report["scan_truncated"])
+        self.assertFalse(report["all_sdks_ready"])
+        self.assertEqual(report["stacks"][0]["subdir"], "company/product/frontend")
+        self.assertTrue(report["stacks"][0]["sdk_ready"])
+
+    def test_deep_only_sdk_does_not_claim_automatic_selection(self):
+        self.init_git()
+        self.install_node()
+        target = self.write("company/product/frontend/package.json", "{}").parent
+        report = inspect_project(target)
+        self.assertFalse(report["scan_truncated"])
+        self.assertTrue(report["stacks"][0]["sdk_ready"])
+        self.assertFalse(report["stacks"][0]["agent_path_ready"])
+        self.assertFalse(report["all_sdks_ready"])
+        self.write("package.json", '{"workspaces":["company/product/*"]}')
+        self.assertTrue(inspect_project(target)["all_sdks_ready"])
+
+    def test_unparseable_python_metadata_requires_review(self):
+        self.init_git()
+        self.install_python()
+        self.write("pyproject.toml", "[project")
+        item = inspect_project(self.repo)["stacks"][0]
+        self.assertFalse(item["sdk_ready"])
+        self.assertFalse(item["install_actions"])
+
+    def test_flutter_root_pin_and_go_workspace_minimum(self):
+        self.init_git()
+        self.write(".fvmrc", '{"flutter":"3.29.0"}')
+        self.write(
+            "mobile/pubspec.yaml",
+            "name: mobile\ndependencies:\n  flutter:\n    sdk: flutter\n",
+        )
+        self.write("go.work", "go 1.25.0\nuse ./server\n")
+        self.write("server/go.mod", "module demo\ngo 1.22\n")
+        self.install_go("1.22.1")
+        self.install_fvm("3.30.0")
+        with patch("bugpilot.detect._BREW", ()):
+            items = {i["stack"]: i for i in inspect_project(self.repo)["stacks"]}
+        self.assertEqual(items["flutter"]["install_sdk_cmd"], "fvm install 3.29.0")
+        self.assertFalse(items["flutter"]["sdk_ready"])
+        self.assertIn("go1.25.0", items["go"]["install_sdk_cmd"])
+        self.assertNotIn("--default", items["go"]["install_sdk_cmd"])
+        self.assertFalse(items["go"]["sdk_ready"])
+
+    def test_sdkman_exact_tag_gradle_and_maven(self):
+        self.init_git()
+        self.install_sdkman()
+        self.write("api/.sdkmanrc", "java=21.0.6-zulu\ngradle=8.12.1")
+        self.write("api/settings.gradle", "include ':app'")
+        self.write(
+            "other/pom.xml", "<project><java.version>21</java.version></project>"
+        )
+        items = {i["stack"]: i for i in inspect_project(self.repo)["stacks"]}
+        self.assertFalse(items["java-maven"]["sdk_ready"])
+        jvm = items["java-gradle"]
+        self.assertFalse(jvm["sdk_ready"])
+        self.assertIn("sdk install java 21.0.6-zulu", jvm["install_sdk_cmd"])
+        self.assertIn("sdk install gradle 8.12.1", jvm["install_sdk_cmd"])
+        self.write(
+            ".sdkman/candidates/maven/3.9.9/bin/mvn", root=self.home, executable=True
+        )
+        items = {i["stack"]: i for i in inspect_project(self.repo)["stacks"]}
+        self.assertTrue(items["java-maven"]["sdk_ready"])
+
+    def test_android_rejects_conflicting_plugin_or_gradle_jdk_settings(self):
+        self.init_git()
+        self.install_sdkman()
+        self.write("settings.gradle", "include ':app'")
+        build = self.write(
+            "build.gradle", 'plugins { id("com.android.application") version "9.0.0" }'
+        )
+        self.write(".sdkmanrc", "java=21.0.6-tem\ngradle=8.10.2")
+        item = inspect_project(self.repo)["stacks"][0]
+        self.assertFalse(item["sdk_ready"])
+        self.assertFalse(item["install_actions"])
+        self.assertIn("Android Gradle Plugin", " ".join(item["notes"]))
+        build.write_text("android { compileSdk = 35 }")
+        self.write("gradle/gradle-daemon-jvm.properties", "toolchainVersion=17")
+        item = inspect_project(self.repo)["stacks"][0]
+        self.assertFalse(item["sdk_ready"])
+        self.assertIn("daemon JDK", " ".join(item["notes"]))
+
+    def test_android_requires_matching_platform_and_build_tools(self):
+        self.init_git()
+        self.install_sdkman()
+        self.write("settings.gradle", "include ':app'")
+        build = self.write("app/build.gradle", "android { compileSdk = 36 }")
+        self.assertFalse(inspect_project(self.repo)["all_sdks_ready"])
+        build.write_text('android { compileSdk = 35\n buildToolsVersion "34.0.0" }')
+        self.assertFalse(inspect_project(self.repo)["all_sdks_ready"])
+        build.write_text("android { compileSdk = 35 }")
+        self.assertTrue(inspect_project(self.repo)["all_sdks_ready"])
+
+    def test_agent_path_uses_matching_versions_and_reports_conflicts(self):
+        self.init_git()
+        old = self.install_go("1.22.1")
+        self.install_go("1.24.2")
+        self.write("go.mod", "module demo\ngo 1.22\ntoolchain go1.22.1")
+        self.write("web/package.json", '{"engines":{"node":"18.20.0"}}')
+        node = self.install_node("18.20.0")
+        self.install_node()
+        env = isolation.bash_env(self.base / "session", repositories=[self.repo])
+        for tool, expected in [("node", node), ("go", old)]:
+            self.assertEqual(shutil.which(tool, path=env["PATH"]), str(expected))
+        self.assertEqual(env["GOTOOLCHAIN"], "local")
+        self.write("other/package.json", '{"engines":{"node":"24.20.0"}}')
+        report = inspect_project(self.repo)
+        nodes = [i for i in report["stacks"] if i["ecosystem"] == "node"]
+        self.assertEqual(len(nodes), 2)
+        for item in nodes:
+            self.assertTrue(item["sdk_installed"])
+            self.assertTrue(item["sdk_ready"])
+            self.assertFalse(item["agent_path_ready"])
+        self.assertFalse(report["all_sdks_ready"])
+
+    def test_homebrew_framework_python_uses_isolated_libexec_without_shadowing_node(
+        self,
+    ):
+        self.init_git()
+        brew = self.base / "homebrew"
+        real_py = self.write(
+            "Cellar/python@3.14/3.14.4_1/Frameworks/Python.framework/Versions/3.14/bin/python3.14",
+            "#!/bin/sh\nprintf 'Python 3.14.4\\n'\n",
+            root=brew,
+            executable=True,
+        )
+        libexec_py = brew / "Cellar/python@3.14/3.14.4_1/libexec/bin/python"
+        libexec_py.parent.mkdir(parents=True, exist_ok=True)
+        libexec_py.symlink_to(real_py)
+        brew_py3 = brew / "bin/python3"
+        brew_py3.parent.mkdir(parents=True, exist_ok=True)
+        brew_py3.symlink_to(real_py)
+        # Put a conflicting Node 24 binary in Homebrew's shared bin/ while project pins Node 18.
+        brew_node = self.write(
+            "Cellar/node/24.20.0/bin/node",
+            "#!/bin/sh\nprintf 'v24.20.0\\n'\n",
+            root=brew,
+            executable=True,
+        )
+        (brew / "bin/node").symlink_to(brew_node)
+        pinned_node = self.install_node("18.20.0")
+        self.write(
+            "pyproject.toml", '[project]\nname = "svc"\nrequires-python = ">=3.14"\n'
+        )
+        self.write("web/package.json", '{"engines":{"node":"18.20.0"}}')
+        with (
+            patch("bugpilot.detect._BREW", (brew,)),
+            patch("bugpilot.detect._HOST_BIN", (str(brew / "bin"),)),
+            patch("bugpilot.detect._version_probe", return_value="Python 3.14.4"),
+        ):
+            report = inspect_project(self.repo)
+            self.assertTrue(report["all_sdks_ready"])
+            by_stack = {s["stack"]: s for s in report["stacks"]}
+            self.assertEqual(by_stack["python"]["matched_executable"], str(libexec_py))
+            env = isolation.bash_env(self.base / "session", repositories=[self.repo])
+            self.assertEqual(shutil.which("node", path=env["PATH"]), str(pinned_node))
+            self.assertEqual(shutil.which("python", path=env["PATH"]), str(libexec_py))
+
+    def test_go_conflicting_toolchains_and_legacy_minor_pin(self):
+        self.init_git()
+        self.write("go.work", "go 1.22\ntoolchain go1.22.1\nuse ./server\n")
+        self.write("server/go.mod", "module demo\ngo 1.22\ntoolchain go1.24.2\n")
+        with patch("bugpilot.detect.installed_go", return_value=[]):
+            server_go = next(
+                s
+                for s in inspect_project(self.repo)["stacks"]
+                if s["stack"] == "go" and s["subdir"] == "server"
+            )
+            self.assertFalse(server_go["sdk_ready"])
+            self.assertEqual(server_go["install_actions"], [])
+            self.assertIn("冲突", " ".join(server_go["notes"]))
+
+        (self.repo / "go.work").unlink()
+        self.write("server/go.mod", "module demo\ngo 1.20\n")
+        with patch("bugpilot.detect.installed_go", return_value=[]):
+            legacy = inspect_project(self.repo)["stacks"][0]
+            self.assertEqual(
+                legacy["install_sdk_cmd"],
+                'source "$HOME/.gvm/scripts/gvm" && gvm install go1.20 -B',
+            )
+            self.assertEqual(
+                legacy["install_actions"],
+                [
+                    {
+                        "tool": "go",
+                        "version": "1.20",
+                        "argv": ["gvm", "install", "go1.20", "-B"],
+                    }
+                ],
+            )
+
+
+if __name__ == "__main__":
+    unittest.main()

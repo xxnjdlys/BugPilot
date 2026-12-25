@@ -1,0 +1,297 @@
+import type { Bug, BuildPreview, Preview, Project, Run, Transition, User } from './api'
+import {
+  isBuilding,
+  isLegacyWechat,
+  isPlatformKey,
+  isUploaded,
+  platformSpecs,
+} from './buildPlatforms'
+
+export const statusLabels = {
+  pending: '待处理',
+  fixing: '修复中',
+  modified: '已修改',
+  retest: '待复测',
+  closed: '已关闭',
+  more: '待补充',
+  manual: '待人工确认',
+} satisfies Record<Bug['status'], string>
+
+export const flow = ['pending', 'fixing', 'modified', 'retest', 'closed'] as const
+export const priorities = [0, 1, 2, 3] as const
+export const priorityLabels = ['紧急', '高', '普通', '低'] as const
+
+export function statusCount(project: Project, status: Bug['status']) {
+  return project.counts[status] ?? 0
+}
+
+export function sumCounts(projects: Project[], status: Bug['status']) {
+  return projects.reduce((total, project) => total + statusCount(project, status), 0)
+}
+
+export function issueTitle(description: string) {
+  return description.split(/\r?\n/, 1)[0]?.trim() || '未填写描述'
+}
+
+const dateFormatter = new Intl.DateTimeFormat('zh-CN', {
+  month: '2-digit',
+  day: '2-digit',
+  hour: '2-digit',
+  minute: '2-digit',
+  hour12: false,
+})
+const fullDateFormatter = new Intl.DateTimeFormat('zh-CN', {
+  year: 'numeric',
+  month: '2-digit',
+  day: '2-digit',
+  hour: '2-digit',
+  minute: '2-digit',
+  hour12: false,
+})
+export function dateText(value: string, full = false) {
+  const date = new Date(value)
+  return Number.isNaN(date.valueOf())
+    ? '—'
+    : (full ? fullDateFormatter : dateFormatter).format(date)
+}
+
+/** 安装包的大小：1 MiB 以上保留一位小数，其余取整到 KiB。 */
+export function formatSize(bytes: number) {
+  return bytes >= 1048576
+    ? `${(bytes / 1048576).toFixed(1)} MiB`
+    : `${Math.max(1, Math.round(bytes / 1024))} KiB`
+}
+
+export const resultLabels: Record<string, string> = {
+  queued: '等待执行',
+  running: '运行中',
+  starting: '正在启动',
+  building: '构建中',
+  uploading: '出码中',
+  ready: '可复测',
+  released: '已发布',
+  modified: '已修改',
+  waiting: '等待合入',
+  merged: '已合入',
+  failed: '失败',
+  stopped: '已停止',
+  more: '待补充',
+  manual: '待人工确认',
+  interrupted: '运行中断',
+}
+export const stageLabels: Record<string, string> = {
+  prepare: '准备工作区',
+  agent: 'Agent 修复',
+  validate: '运行验证',
+  commit: '本地提交',
+  preview: '隔离预览',
+  wechat: '微信预览',
+  release: '测试版本',
+  build: '构建预览',
+  merge: '合入基线分支',
+  finished: '已结束',
+}
+export function runStatus(run: Run) {
+  return resultLabels[run.result] ?? (run.result || '无结果')
+}
+// 构建运行按端命名：Android 与 iOS 各有自己的预览，看不出端时退回通用叫法。
+export function runStageLabel(run: Run) {
+  if (run.stage !== 'build') return stageLabels[run.stage] ?? run.stage
+  return isPlatformKey(run.platform)
+    ? platformSpecs[run.platform].version
+    : (stageLabels.build ?? '')
+}
+
+export const actionLabels = {
+  release: '发布复测',
+  close: '确认并关闭',
+  reopen: '打回重开',
+  retry: '重新排队',
+  manual: '转人工确认',
+  more: '请求补充',
+  start_preview: '启动预览',
+  stop_preview: '停止预览',
+  refresh_qr: '重新出码',
+} satisfies Record<Transition['action'], string>
+
+/** 按钮与弹窗标题共用的动作文案：作用于某个端时取端注册表的叫法，其余沿用通用文案。 */
+export function actionLabel(
+  action: Transition['action'],
+  platform?: BuildPreview | undefined,
+  multi = false,
+) {
+  if (!platform) return actionLabels[action]
+  // 只登记微信的项目沿用线上的叫法：生成与停止都用通用文案。
+  if (!multi && platform.platform === 'wechat')
+    return action === 'start_preview' ? '生成预览码' : actionLabels[action]
+  const words = multi
+    ? platformSpecs[platform.platform].multi
+    : platformSpecs[platform.platform].single
+  if (action === 'start_preview') {
+    return platform.status === 'ready' || platform.status === 'failed' ? words.retry : words.start
+  }
+  return action === 'stop_preview' ? words.stop : actionLabels[action]
+}
+
+export const wechatTargetLabels = { test: '测试构建', prod: '正式构建' } as const
+
+export interface IssueAction {
+  action: Transition['action']
+  /** 这个动作作用于哪个端；不带端的是单槽预览或整条问题的动作 */
+  platform?: BuildPreview['platform']
+}
+
+// 端预览从排队到停止前的状态；服务端对同样的集合做权限与运行编号校验。
+const platformActive = new Set<NonNullable<BuildPreview['status']>>([
+  'queued',
+  'building',
+  'uploading',
+  'ready',
+])
+
+function platformActions(
+  bug: Bug,
+  user: User,
+  reporter: boolean,
+  platforms: BuildPreview[],
+  buildReady: boolean,
+): IssueAction[] {
+  const actions: IssueAction[] = []
+  const active = (entry: BuildPreview) => entry.status != null && platformActive.has(entry.status)
+  const wechat = platforms.find((entry) => entry.platform === 'wechat')
+  if (wechat && isLegacyWechat(platforms)) {
+    // 只登记微信的项目：动作、条件与顺序都与线上一致，只是每项带上端。
+    const status = wechat.status
+    const current = status != null && platformActive.has(status)
+    const ready = status === 'ready'
+    if (
+      user.admin &&
+      wechat.enabled &&
+      ((bug.status === 'modified' && !current) || (bug.status === 'retest' && ready))
+    )
+      actions.push({ action: 'start_preview', platform: 'wechat' })
+    if (user.admin && current && (bug.status === 'modified' || bug.status === 'retest'))
+      actions.push({ action: 'stop_preview', platform: 'wechat' })
+    if (refreshable(bug, user, reporter, wechat))
+      actions.push({ action: 'refresh_qr', platform: 'wechat' })
+    if (bug.status === 'modified' && user.admin && !current) actions.push({ action: 'release' })
+    if (bug.status === 'retest' && (user.admin || reporter))
+      actions.push({ action: 'close' }, { action: 'reopen' })
+    if ((bug.status === 'pending' || bug.status === 'modified') && user.admin && !current)
+      actions.push({ action: 'more' }, { action: 'manual' })
+    return actions
+  }
+  // 其余构建预览项目按设计稿。这张清单同时供卡片使用：待复测时各端的重建、
+  // 重新出码与停止放在卡片里，「处理问题」只显示关闭与打回。
+  if (bug.status === 'retest' && (user.admin || reporter))
+    actions.push({ action: 'close' }, { action: 'reopen' })
+  if (user.admin && (bug.status === 'modified' || bug.status === 'retest')) {
+    // 没在构建的端可以生成、重试或重建；项目停用或尚未支持的端不再生成。
+    // Android 没登记构建命令时同样不生成：卡片与「处理问题」以同一份清单为准。
+    for (const entry of platforms) {
+      if (
+        entry.enabled &&
+        !entry.reserved &&
+        !isBuilding(entry) &&
+        (buildReady || entry.platform !== 'android')
+      )
+        actions.push({ action: 'start_preview', platform: entry.platform })
+    }
+    // 就绪与构建中的端可以停止：项目停用后仍保留对现有就绪预览的停止。
+    for (const entry of platforms) {
+      if (entry.status === 'ready' || isBuilding(entry))
+        actions.push({ action: 'stop_preview', platform: entry.platform })
+    }
+  }
+  // 重新出码只属于微信：测试构建提报人可用，正式构建只属于管理员；刷码进行中不再提供。
+  if (wechat && refreshable(bug, user, reporter, wechat))
+    actions.push({ action: 'refresh_qr', platform: 'wechat' })
+  // 发布复测、「请求补充」与「转人工确认」要求没有任何端在排队、构建、出码或就绪。
+  if (
+    (bug.status === 'pending' || bug.status === 'modified') &&
+    user.admin &&
+    !platforms.some(active)
+  ) {
+    if (bug.status === 'modified') actions.push({ action: 'release' })
+    actions.push({ action: 'more' }, { action: 'manual' })
+  }
+  // 管理员上传的安装包在待复测时可以换一个：重新打开发布复测，新包随发布替换旧包。
+  // 其他端在排队、构建或出码时不发布，与已修改时的发布复测一致。
+  if (
+    bug.status === 'retest' &&
+    user.admin &&
+    !platforms.some(isBuilding) &&
+    platforms.some((entry) => entry.status === 'ready' && isUploaded(entry))
+  )
+    actions.push({ action: 'release' })
+  return actions
+}
+
+function refreshable(bug: Bug, user: User, reporter: boolean, wechat: BuildPreview) {
+  return (
+    bug.status === 'retest' &&
+    wechat.status === 'ready' &&
+    wechat.enabled &&
+    !wechat.wechat?.qr_refreshing &&
+    (user.admin || (reporter && wechat.wechat?.target === 'test')) &&
+    wechat.wechat?.can_refresh !== false
+  )
+}
+
+export function issueActions(
+  bug: Bug,
+  user: User,
+  preview?: Preview,
+  buildReady = true,
+): IssueAction[] {
+  const reporter = bug.reporter_id === user.id
+  // 重新排队只取决于问题状态和权限，与预览类型无关。
+  if (bug.status === 'more' || bug.status === 'manual')
+    return user.admin || (bug.status === 'more' && reporter) ? [{ action: 'retry' }] : []
+  const platforms = preview?.platforms ?? []
+  const previewActive = preview?.status === 'starting' || preview?.status === 'ready'
+  if (platforms.length) {
+    const actions = platformActions(bug, user, reporter, platforms, buildReady)
+    if (user.admin && bug.status === 'modified' && preview?.enabled && !previewActive)
+      actions.unshift({ action: 'start_preview' })
+    if (user.admin && (bug.status === 'modified' || bug.status === 'retest') && previewActive)
+      actions.push({ action: 'stop_preview' })
+    return actions
+  }
+  const actions: IssueAction[] = []
+  if (bug.status === 'modified' && user.admin) {
+    if (preview?.enabled && !previewActive) actions.push({ action: 'start_preview' })
+    if (previewActive) actions.push({ action: 'stop_preview' })
+    if (!previewActive) actions.push({ action: 'release' })
+  }
+  if (bug.status === 'retest' && (user.admin || reporter))
+    actions.push({ action: 'close' }, { action: 'reopen' })
+  if (bug.status === 'retest' && user.admin && preview?.status === 'ready')
+    actions.push({ action: 'stop_preview' })
+  if ((bug.status === 'pending' || bug.status === 'modified') && user.admin && !previewActive)
+    actions.push({ action: 'more' }, { action: 'manual' })
+  return actions
+}
+
+export function projectLinks(project: Project) {
+  const local = project.lan_url ?? (project.access === 'lan' ? project.url : null)
+  const links = []
+  if (local) {
+    const label = local.startsWith('https://127.0.0.1:') ? '仅本机链接' : '局域网链接'
+    links.push({ label, url: local })
+  }
+  if (project.access === 'both' && project.url !== local) {
+    links.push({ label: '外网链接', url: project.url })
+  }
+  return links
+}
+
+export async function copyText(value: string) {
+  if (!navigator.clipboard) return false
+  try {
+    await navigator.clipboard.writeText(value)
+    return true
+  } catch {
+    return false
+  }
+}

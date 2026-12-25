@@ -1,0 +1,585 @@
+import { RouterLinkStub, enableAutoUnmount, flushPromises, mount } from '@vue/test-utils'
+import { createPinia, setActivePinia } from 'pinia'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { routeLocationKey } from 'vue-router'
+import { api } from '../src/api'
+import type { Bug, BugEvent, BuildPreview, Preview, Run, WechatPreview } from '../src/api'
+import { useWorkspace } from '../src/stores/workspace'
+import IssueView from '../src/views/IssueView.vue'
+import { admin, bug, project, reporter } from './fixtures'
+
+type BuildStatus = NonNullable<BuildPreview['status']>
+
+function screenshot(id: number): BugEvent {
+  return {
+    id,
+    actor: '提报者',
+    attachment_id: id,
+    created_at: '2026-01-10T04:00:00Z',
+    kind: 'attachment',
+    text: '',
+  }
+}
+
+function openIssue(
+  events: BugEvent[] = [],
+  runs: Run[] = [],
+  current: { bug: Bug; preview?: Preview } = { bug },
+) {
+  setActivePinia(createPinia())
+  vi.spyOn(api, 'GET').mockResolvedValue({
+    response: new Response(),
+    data: { ...current, events, runs },
+  })
+  return mount(IssueView, {
+    props: { project },
+    global: {
+      provide: {
+        [routeLocationKey]: {
+          name: 'issue',
+          path: `/p/${project.id}/bugs/${bug.number}`,
+          params: { number: String(bug.number) },
+        },
+      },
+      stubs: { RouterLink: RouterLinkStub },
+    },
+  })
+}
+
+function mergeRun(result: string, error = ''): Run {
+  return {
+    id: 7,
+    project_id: project.id,
+    number: bug.number,
+    stage: 'merge',
+    result,
+    branch: 'bugpilot/bug-client-1',
+    error,
+    analysis: '',
+    summary: '',
+    commits: [],
+    tests: [],
+    started_at: bug.created_at,
+    finished_at: result === 'waiting' ? '' : bug.created_at,
+  }
+}
+
+function toast() {
+  return document.body.querySelector<HTMLElement>('.toast-region .toast')
+}
+
+async function copyDetail(view: ReturnType<typeof openIssue>) {
+  const button = view.get('.toolbar-actions .button')
+  expect(button.text()).toContain('复制详情')
+  await button.trigger('click')
+  await flushPromises()
+}
+
+enableAutoUnmount(afterEach)
+beforeEach(() => {
+  HTMLDialogElement.prototype.showModal = vi.fn(function (this: HTMLDialogElement) {
+    this.open = true
+  })
+  HTMLDialogElement.prototype.close = vi.fn(function (this: HTMLDialogElement) {
+    this.open = false
+    this.dispatchEvent(new Event('close'))
+  })
+})
+afterEach(() => {
+  delete (HTMLDialogElement.prototype as Partial<HTMLDialogElement>).showModal
+  delete (HTMLDialogElement.prototype as Partial<HTMLDialogElement>).close
+  vi.useRealTimers()
+  vi.unstubAllGlobals()
+  vi.restoreAllMocks()
+})
+
+it('详情自动跟进待处理、修复中和已修改，随后停止轮询', async () => {
+  vi.useFakeTimers()
+  const view = openIssue([], [], { bug: { ...bug, status: 'pending' } })
+  await flushPromises()
+  const badge = view.get('[data-od-id="issue-details"] .badge')
+  expect(badge.text()).toBe('待处理')
+
+  vi.mocked(api.GET).mockResolvedValueOnce({
+    response: new Response(),
+    data: { bug: { ...bug, status: 'fixing' }, events: [], runs: [] },
+  })
+  await vi.advanceTimersByTimeAsync(10_000)
+  expect(badge.text()).toBe('修复中')
+
+  vi.mocked(api.GET).mockResolvedValueOnce({
+    response: new Response(),
+    data: { bug: { ...bug, status: 'modified' }, events: [], runs: [] },
+  })
+  await vi.advanceTimersByTimeAsync(5_000)
+  expect(badge.text()).toBe('已修改')
+  await vi.advanceTimersByTimeAsync(30_000)
+  expect(api.GET).toHaveBeenCalledTimes(3)
+})
+
+it('等待合入不是失败，详情会重新读取合入状态', async () => {
+  vi.useFakeTimers()
+  const error = '仓库 client：未提交改动暂时挡住合入'
+  const run = mergeRun('waiting', error)
+  const view = openIssue([], [run])
+  await flushPromises()
+  expect(view.get('.notice[role="status"]').text()).toBe('等待合入：处理本地改动后会自动重试。')
+  expect(view.text().split(error)).toHaveLength(2)
+  expect(view.get('.run-record h3').text()).toBe('等待原因')
+  expect(view.text()).not.toContain('修复未自动合入')
+  vi.mocked(api.GET).mockResolvedValueOnce({
+    response: new Response(),
+    data: { bug, events: [], runs: [{ ...run, result: 'merged', error: '' }] },
+  })
+  await vi.advanceTimersByTimeAsync(10000)
+  expect(view.get('.notice[role="status"]').text()).toBe('修复已合入本地基线分支；未推送、未部署。')
+})
+
+it('合入冲突详情只在运行记录展示一次，并标明未自动合入', async () => {
+  const error = '仓库 client：合并冲突：src/a.ts, src/b.ts'
+  const view = openIssue([], [mergeRun('manual', error)])
+  await flushPromises()
+  const notice = view.get('.notice[role="status"]')
+  expect(notice.text()).toBe('修复未自动合入，请按运行记录人工处理。')
+  expect(notice.text()).not.toContain(error)
+  const record = view.get('.run-record')
+  expect(record.findAll('h3').map((heading) => heading.text())).toEqual(['未自动合入原因'])
+  expect(record.get('p').text()).toBe(error)
+  expect(view.text().split(error)).toHaveLength(2)
+})
+
+it('其他未自动合入和空原因都提示人工处理，不按文字猜测原因', async () => {
+  const error = '仓库 client：当前基线不是领取时基线的后代，拒绝自动合并'
+  const view = openIssue([], [mergeRun('manual', error)])
+  await flushPromises()
+  expect(view.get('.notice[role="status"]').text()).toBe('修复未自动合入，请按运行记录人工处理。')
+  const record = view.get('.run-record')
+  expect(record.findAll('h3').map((heading) => heading.text())).toEqual(['未自动合入原因'])
+  expect(record.get('p').text()).toBe(error)
+  view.unmount()
+
+  const empty = openIssue([], [mergeRun('manual')])
+  await flushPromises()
+  expect(empty.get('.notice[role="status"]').text()).toBe('修复未自动合入，请按运行记录人工处理。')
+  expect(empty.get('.run-record').findAll('h3')).toHaveLength(0)
+  expect(empty.get('.run-record').text()).toContain('这次运行尚未提供进一步结果。')
+})
+
+it('已合入只说明本地基线未推送部署，普通失败仍使用失败原因', async () => {
+  const merged = openIssue([], [mergeRun('merged')])
+  await flushPromises()
+  expect(merged.get('.notice[role="status"]').text()).toBe(
+    '修复已合入本地基线分支；未推送、未部署。',
+  )
+  expect(merged.get('.notice').classes()).not.toContain('notice-warn')
+  expect(merged.get('.run-record').text()).not.toContain('未自动合入')
+  merged.unmount()
+
+  const failed = openIssue([], [{ ...mergeRun('failed', '检查未通过'), stage: 'validate' }])
+  await flushPromises()
+  expect(failed.get('.run-record h3').text()).toBe('失败原因')
+})
+
+it('微信预览的运行记录用中文标出阶段和结果，摘要保留占位标记', async () => {
+  const run: Run = {
+    id: 101,
+    project_id: project.id,
+    number: bug.number,
+    stage: 'wechat',
+    result: 'building',
+    branch: 'bugpilot/bug-P0001-1',
+    error: '',
+    analysis: '',
+    summary: '',
+    commits: [],
+    tests: [],
+    started_at: bug.created_at,
+    finished_at: '',
+  }
+  const view = openIssue([], [run])
+  await flushPromises()
+  const record = view.get('.run-record')
+  expect(record.get('.run-title').text()).toContain('微信预览')
+  expect(record.get('.badge').text()).toContain('构建中')
+  expect(record.text()).not.toMatch(/wechat|building|uploading/)
+  view.unmount()
+  const ready: Run = {
+    ...run,
+    result: 'ready',
+    summary: '测试构建 · 提交 a7c91f2c · 占位二维码：未上传微信，不可扫码',
+    finished_at: bug.created_at,
+  }
+  const done = openIssue([], [ready])
+  await flushPromises()
+  const summary = done.get('.run-record section')
+  expect(done.get('.run-record .badge').text()).toContain('可复测')
+  expect(summary.get('h3').text()).toBe('预览信息')
+  expect(summary.get('p').text()).toContain('占位二维码：未上传微信，不可扫码')
+})
+
+it('微信项目补充评论后仍待补充，确认重新排队才刷新待处理队列', async () => {
+  const more = { ...bug, status: 'more' as const }
+  const pending = { ...bug, status: 'pending' as const }
+  // 只登记微信的项目：微信是 platforms 里的唯一一项。
+  const preview: Preview = {
+    enabled: false,
+    status: 'idle',
+    platforms: [{ platform: 'wechat', enabled: true, status: 'idle' }],
+  }
+  const view = openIssue([], [], { bug: more, preview })
+  const workspace = useWorkspace()
+  workspace.user = admin
+  const loadProjects = vi.spyOn(workspace, 'loadProjects').mockResolvedValue(undefined)
+  const post = vi
+    .spyOn(api, 'POST')
+    .mockResolvedValueOnce({ response: new Response(), data: null })
+    .mockResolvedValueOnce({ response: new Response(), data: pending })
+  await flushPromises()
+
+  const comment = {
+    ...screenshot(1),
+    kind: 'comment',
+    attachment_id: null,
+    text: '版本改成 v1.0.2',
+  }
+  const reply = view.get('[data-od-id="issue-reply"]')
+  vi.mocked(api.GET).mockResolvedValueOnce({
+    response: new Response(),
+    data: { bug: more, events: [comment], runs: [], preview },
+  })
+  await reply.get('textarea').setValue(comment.text)
+  await reply.get('form').trigger('submit')
+  await flushPromises()
+  expect(view.get('[data-od-id="issue-details"]').text()).toContain('待补充')
+  expect(view.text()).toContain(comment.text)
+  expect(post).toHaveBeenCalledOnce()
+  expect(post).toHaveBeenCalledWith(
+    '/api/projects/{pid}/bugs/{number}/comments',
+    expect.objectContaining({ body: { text: comment.text } }),
+  )
+  expect(loadProjects).not.toHaveBeenCalled()
+
+  const actions = view.get('[data-od-id="issue-actions"]')
+  await actions.get('button').trigger('click')
+  await flushPromises()
+  expect(actions.find('form').exists()).toBe(false)
+  const dialog = view.get('dialog')
+  expect(dialog.text()).toContain('补充信息会保留')
+  vi.mocked(api.GET).mockResolvedValueOnce({
+    response: new Response(),
+    data: { bug: pending, events: [comment], runs: [], preview },
+  })
+  await dialog.get('form').trigger('submit')
+  await flushPromises()
+  expect(post).toHaveBeenCalledTimes(2)
+  expect(post).toHaveBeenLastCalledWith(
+    '/api/projects/{pid}/bugs/{number}/transition',
+    expect.objectContaining({ body: { action: 'retry' } }),
+  )
+  expect(view.find('dialog').exists()).toBe(false)
+  expect(view.get('[data-od-id="issue-details"]').text()).toContain('待处理')
+  expect(view.text()).toContain(comment.text)
+  expect(loadProjects).toHaveBeenCalledOnce()
+})
+
+it('旧复测操作返回 409 时提示并加载当前版本，不自动重试操作', async () => {
+  const retest = { ...bug, status: 'retest' as const, test_version: '体验版 1.2.0' }
+  const view = openIssue([], [], { bug: retest, preview: { acceptance_run_id: 41 } })
+  useWorkspace().user = reporter
+  const post = vi.spyOn(api, 'POST').mockResolvedValue({
+    response: new Response(null, { status: 409 }),
+    error: { detail: '复测版本已变化，请重新核对问题详情' },
+  })
+  await flushPromises()
+  vi.mocked(api.GET).mockResolvedValueOnce({
+    response: new Response(),
+    data: { bug: retest, events: [], runs: [], preview: { acceptance_run_id: 42 } },
+  })
+  const actions = view.get('[data-od-id="issue-actions"]')
+  await actions
+    .findAll('button')
+    .find((button) => button.text() === '打回重开')
+    ?.trigger('click')
+  await flushPromises()
+  const dialog = view.get('dialog')
+  await dialog.get('form').trigger('submit')
+  await flushPromises()
+  expect(post).toHaveBeenCalledOnce()
+  expect(post).toHaveBeenCalledWith(
+    '/api/projects/{pid}/bugs/{number}/transition',
+    expect.objectContaining({ body: { action: 'reopen', expected_run_id: 41 } }),
+  )
+  expect(api.GET).toHaveBeenCalledTimes(2)
+  expect(actions.find('form').exists()).toBe(false)
+  expect(toast()?.textContent).toContain('复测版本已变化')
+  expect(dialog.get<HTMLButtonElement>('button[type="submit"]').element.disabled).toBe(true)
+  expect(view.text()).toContain('待复测')
+})
+
+describe('问题详情的复制反馈', () => {
+  it('复制结果用浮层 toast 显示，工具栏下方不再插入提示行', async () => {
+    const writeText = vi.fn().mockResolvedValue(undefined)
+    vi.stubGlobal('navigator', { clipboard: { writeText } })
+    const view = openIssue()
+    await flushPromises()
+    await copyDetail(view)
+    expect(writeText).toHaveBeenCalledOnce()
+    const region = document.body.querySelector('.toast-region')
+    expect(region?.getAttribute('role')).toBe('status')
+    expect(region?.getAttribute('aria-live')).toBe('polite')
+    expect(toast()?.textContent).toBe('已复制详情。')
+    expect(toast()?.classList).not.toContain('toast-error')
+    // 提示浮在 body 下的独立图层里，页面结构不变：工具栏后紧跟内容区。
+    expect(view.element.textContent).not.toContain('已复制详情。')
+    expect(view.get('.issue-detail-toolbar').element.nextElementSibling?.classList).toContain(
+      'detail-grid',
+    )
+  })
+
+  it('有截图时提示可直接粘贴图文', async () => {
+    const write = vi.fn().mockResolvedValue(undefined)
+    const writeText = vi.fn().mockResolvedValue(undefined)
+    vi.stubGlobal('navigator', { clipboard: { writeText, write } })
+    vi.stubGlobal(
+      'ClipboardItem',
+      class {
+        items: Record<string, Blob>
+        constructor(items: Record<string, Blob>) {
+          this.items = items
+        }
+      },
+    )
+    vi.stubGlobal(
+      'fetch',
+      vi.fn().mockResolvedValue({
+        ok: true,
+        blob: () =>
+          Promise.resolve(new Blob([new Uint8Array([137, 80, 78, 71])], { type: 'image/png' })),
+      }),
+    )
+    const view = openIssue([screenshot(7)])
+    await flushPromises()
+    await copyDetail(view)
+    // 读取截图要经过 fetch、Blob 和 FileReader，比纯文本复制多几轮事件循环。
+    await vi.waitFor(() => expect(write).toHaveBeenCalledOnce())
+    expect(toast()?.textContent).toBe('已复制详情和截图。')
+    expect(toast()?.classList).not.toContain('toast-error')
+  })
+
+  it('有截图但只能复制文字时，提示不包含截图', async () => {
+    const writeText = vi.fn().mockResolvedValue(undefined)
+    vi.stubGlobal('navigator', { clipboard: { writeText } })
+    const view = openIssue([screenshot(7)])
+    await flushPromises()
+    await copyDetail(view)
+    expect(writeText).toHaveBeenCalledOnce()
+    expect(toast()?.textContent).toBe('已复制详情文字（截图未包含）。')
+  })
+
+  it('剪贴板不可用时以错误灯色提示', async () => {
+    vi.stubGlobal('navigator', {
+      clipboard: { writeText: vi.fn().mockRejectedValue(new Error('denied')) },
+    })
+    const view = openIssue()
+    await flushPromises()
+    await copyDetail(view)
+    expect(toast()?.classList).toContain('toast-error')
+    expect(toast()?.textContent).toContain('无法访问剪贴板，请手动复制。')
+  })
+
+  it('toast 2.8 秒后自动消失，再次复制时重新计时', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+    vi.stubGlobal('navigator', {
+      clipboard: { writeText: vi.fn().mockResolvedValue(undefined) },
+    })
+    const view = openIssue()
+    await flushPromises()
+    await copyDetail(view)
+    expect(toast()).not.toBeNull()
+    await vi.advanceTimersByTimeAsync(2000)
+    expect(toast()).not.toBeNull()
+    await copyDetail(view)
+    await vi.advanceTimersByTimeAsync(2000)
+    expect(toast()).not.toBeNull()
+    await vi.advanceTimersByTimeAsync(1000)
+    expect(toast()).toBeNull()
+  })
+
+  it('离开问题页后浮层一并移除', async () => {
+    vi.stubGlobal('navigator', {
+      clipboard: { writeText: vi.fn().mockResolvedValue(undefined) },
+    })
+    const view = openIssue()
+    await flushPromises()
+    await copyDetail(view)
+    expect(toast()).not.toBeNull()
+    view.unmount()
+    expect(document.body.querySelector('.toast-region')).toBeNull()
+  })
+})
+
+describe('详情轮询与测试版本', () => {
+  const wechat: WechatPreview = { origin: 'manual', target: 'test', placeholder: true }
+  const wechatEntry = (status: BuildStatus, extra: Partial<BuildPreview> = {}): BuildPreview => ({
+    platform: 'wechat',
+    enabled: true,
+    status,
+    run_id: 101,
+    error: '',
+    wechat,
+    ...extra,
+  })
+  const androidEntry = (status: BuildStatus, extra: Partial<BuildPreview> = {}): BuildPreview => ({
+    platform: 'android',
+    enabled: true,
+    status,
+    run_id: 15,
+    error: '',
+    android: { step: 'pack' },
+    ...extra,
+  })
+  const platformPreview = (platforms: BuildPreview[], extra: Partial<Preview> = {}): Preview => ({
+    enabled: false,
+    status: 'idle',
+    acceptance_run_id: null,
+    platforms,
+    ...extra,
+  })
+  const building = platformPreview([wechatEntry('building')])
+  function visibility(state: 'visible' | 'hidden') {
+    Object.defineProperty(document, 'visibilityState', { value: state, configurable: true })
+  }
+  beforeEach(() => visibility('visible'))
+  afterEach(() => visibility('visible'))
+
+  it('微信项目只呈现微信预览卡片；构建中 5 秒一次，不可见时暂停，回到页面立即刷新', async () => {
+    vi.useFakeTimers()
+    const view = openIssue([], [], { bug, preview: building })
+    await flushPromises()
+    expect(view.get('[data-od-id="issue-wechat-preview"]').text()).toContain(
+      '占位二维码：未上传微信，不可扫码',
+    )
+    expect(view.get('[data-od-id="issue-wechat-preview"]').text()).toContain('构建中')
+    expect(view.find('[data-od-id="issue-preview"]').exists()).toBe(false)
+    expect(view.find('[data-od-id="issue-build-preview"]').exists()).toBe(false)
+    expect(api.GET).toHaveBeenCalledTimes(1)
+    await vi.advanceTimersByTimeAsync(4000)
+    expect(api.GET).toHaveBeenCalledTimes(1)
+    await vi.advanceTimersByTimeAsync(1000)
+    expect(api.GET).toHaveBeenCalledTimes(2)
+    visibility('hidden')
+    await vi.advanceTimersByTimeAsync(20000)
+    expect(api.GET).toHaveBeenCalledTimes(2)
+    visibility('visible')
+    document.dispatchEvent(new Event('visibilitychange'))
+    await flushPromises()
+    expect(api.GET).toHaveBeenCalledTimes(3)
+    await vi.advanceTimersByTimeAsync(5000)
+    expect(api.GET).toHaveBeenCalledTimes(4)
+    // 就绪且不在刷码：停止轮询。
+    vi.mocked(api.GET).mockResolvedValue({
+      response: new Response(),
+      data: {
+        ...{ bug, events: [], runs: [] },
+        preview: platformPreview([wechatEntry('ready')], { acceptance_run_id: 101 }),
+      },
+    })
+    await vi.advanceTimersByTimeAsync(5000)
+    expect(api.GET).toHaveBeenCalledTimes(5)
+    await vi.advanceTimersByTimeAsync(30000)
+    expect(api.GET).toHaveBeenCalledTimes(5)
+    expect(view.text()).toContain('可复测')
+  })
+
+  it('微信排队与刷码中保持 5 秒轮询', async () => {
+    vi.useFakeTimers()
+    const view = openIssue([], [], { bug, preview: platformPreview([wechatEntry('queued')]) })
+    await flushPromises()
+    expect(view.text()).toContain('等待执行器开始构建')
+    await vi.advanceTimersByTimeAsync(4000)
+    expect(api.GET).toHaveBeenCalledTimes(1)
+    await vi.advanceTimersByTimeAsync(1000)
+    expect(api.GET).toHaveBeenCalledTimes(2)
+    vi.mocked(api.GET).mockResolvedValue({
+      response: new Response(),
+      data: {
+        bug: { ...bug, status: 'retest', test_version: '微信预览 #101' },
+        events: [],
+        runs: [],
+        preview: platformPreview(
+          [
+            wechatEntry('ready', {
+              wechat: { ...wechat, robot: 30, qr_refreshing: true },
+            }),
+          ],
+          { acceptance_run_id: 101 },
+        ),
+      },
+    })
+    await vi.advanceTimersByTimeAsync(5000)
+    expect(api.GET).toHaveBeenCalledTimes(3)
+    expect(view.text()).toContain('正在重新出码')
+    await vi.advanceTimersByTimeAsync(5000)
+    expect(api.GET).toHaveBeenCalledTimes(4)
+    expect(view.text()).toContain('微信预览 #101')
+  })
+
+  it('多端项目里任一端在构建就保持 5 秒轮询，全部停下后停止', async () => {
+    vi.useFakeTimers()
+    const view = openIssue([], [], {
+      bug,
+      preview: platformPreview([wechatEntry('ready'), androidEntry('building')]),
+    })
+    useWorkspace().user = admin
+    await flushPromises()
+    expect(view.find('[data-od-id="issue-wechat-preview"]').exists()).toBe(false)
+    // 默认选中的是已就绪的微信，切到构建中的 Android 才看得到进度。
+    await view.get('[data-od-id="issue-build-preview"] [role="tab"]:nth-child(2)').trigger('click')
+    expect(view.get('[data-od-id="issue-build-preview"]').text()).toContain('正在打包签名')
+    await vi.advanceTimersByTimeAsync(5000)
+    expect(api.GET).toHaveBeenCalledTimes(2)
+    vi.mocked(api.GET).mockResolvedValue({
+      response: new Response(),
+      data: {
+        ...{ bug, events: [], runs: [] },
+        preview: platformPreview([
+          wechatEntry('ready'),
+          androidEntry('failed', { error: '签名证书不存在' }),
+        ]),
+      },
+    })
+    await vi.advanceTimersByTimeAsync(5000)
+    expect(api.GET).toHaveBeenCalledTimes(3)
+    expect(view.get('[data-od-id="issue-build-preview"]').text()).toContain('签名证书不存在')
+    await vi.advanceTimersByTimeAsync(30000)
+    expect(api.GET).toHaveBeenCalledTimes(3)
+  })
+
+  it('「测试版本」列出全部就绪的端，发布复测时沿用问题上的文字', async () => {
+    const retest = { ...bug, status: 'retest' as const, test_version: 'Android 预览 #15' }
+    const view = openIssue([], [], {
+      bug: retest,
+      preview: platformPreview([wechatEntry('ready'), androidEntry('ready')], {
+        acceptance_run_id: 15,
+        acceptance_platform: 'android',
+      }),
+    })
+    await flushPromises()
+    expect(
+      view.findAll('[data-od-id="issue-details"] .notice code').map((code) => code.text()),
+    ).toEqual(['微信预览 #101', 'Android 预览 #15'])
+    view.unmount()
+
+    const released = openIssue([], [], {
+      bug: { ...retest, test_version: '1.2.0-rc.2' },
+      preview: platformPreview([androidEntry('idle')], {
+        acceptance_run_id: 30,
+        acceptance_platform: 'release',
+      }),
+    })
+    await flushPromises()
+    expect(
+      released.findAll('[data-od-id="issue-details"] .notice code').map((code) => code.text()),
+    ).toEqual(['1.2.0-rc.2'])
+  })
+})

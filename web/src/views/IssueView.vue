@@ -1,0 +1,434 @@
+<script setup lang="ts">
+import { ArrowLeft, Copy, RefreshCw } from 'lucide-vue-next'
+import { computed, inject, nextTick, shallowRef, useTemplateRef, watch } from 'vue'
+import { RouterLink, routerKey, useRoute } from 'vue-router'
+import { ApiError, api, checked } from '../api'
+import type { BuildPreview, Project, Transition } from '../api'
+import { isBuilding, testVersionLabels } from '../buildPlatforms'
+import AsyncState from '../components/AsyncState.vue'
+import IssueActions from '../components/IssueActions.vue'
+import IssueBuildPreview from '../components/IssueBuildPreview.vue'
+import IssuePreview from '../components/IssuePreview.vue'
+import IssueWechatPreview from '../components/IssueWechatPreview.vue'
+import IssueReply from '../components/IssueReply.vue'
+import IssueTimeline from '../components/IssueTimeline.vue'
+import RunRecord from '../components/RunRecord.vue'
+import StatusBadge from '../components/StatusBadge.vue'
+import ToastMessage from '../components/ToastMessage.vue'
+import { useMutation } from '../composables/useMutation'
+import { useQuery } from '../composables/useQuery'
+import { useToast } from '../composables/useToast'
+import { useVisibleRefresh } from '../composables/useVisibleRefresh'
+import { copyIssueDetail } from '../issueCopy'
+import { dateText, priorityLabels } from '../presentation'
+import { useWorkspace } from '../stores/workspace'
+
+const props = defineProps<{ project: Project }>()
+const route = useRoute()
+const fromWorkspace = computed(() => route.query?.from === 'issues')
+const listTarget = computed(() =>
+  fromWorkspace.value
+    ? { name: 'issues', query: { status: route.query.status } }
+    : { name: 'project', params: { pid: props.project.id } },
+)
+const workspace = useWorkspace()
+const number = computed(() => Number(route.params.number))
+const detail = useQuery(number, (issueNumber, signal) =>
+  checked(
+    api.GET('/api/projects/{pid}/bugs/{number}', {
+      params: { path: { pid: props.project.id, number: issueNumber } },
+      signal,
+    }),
+  ),
+)
+const transition = useMutation()
+const detailTitle = shallowRef<HTMLHeadingElement>()
+const attachments = computed(
+  () => detail.data.value?.events.filter((event) => event.attachment_id != null).length ?? 0,
+)
+const runs = computed(() => [...(detail.data.value?.runs ?? [])].sort((a, b) => b.id - a.id))
+const latestMerge = computed(() => runs.value.find((run) => run.stage === 'merge'))
+// 只登记微信的项目沿用线上微信卡；其余登记了端的项目用统一的构建预览卡。
+const wechatEntry = computed(() => {
+  const [first, second] = detail.data.value?.preview?.platforms ?? []
+  return !second && first?.platform === 'wechat' ? first : undefined
+})
+const buildPlatforms = computed(() =>
+  wechatEntry.value ? [] : (detail.data.value?.preview?.platforms ?? []),
+)
+// 构建命令的登记状态只对管理员返回；成员拿不到，卡片按不能构建处理。
+const buildReady = computed(
+  () => workspace.user?.admin === true && props.project.android?.build_ready === true,
+)
+// 「测试版本」列出全部就绪的端；发布复测或单槽预览提供验收时沿用问题上的文字。
+const testVersions = computed(() =>
+  detail.data.value
+    ? testVersionLabels(detail.data.value.preview, detail.data.value.bug.test_version)
+    : [],
+)
+// 扫码进入：安装包二维码指向本页并带 ?apk=<运行编号>。当前就绪的 Android 安装包正是这一份时
+// 自动下载一次，随后去掉这个参数，刷新不会重复下载。
+const router = inject(routerKey, null)
+const scannedApk = computed(() => {
+  const value = route.query?.apk
+  return typeof value === 'string' && /^\d+$/.test(value) ? Number(value) : null
+})
+let scanDownloaded = false
+watch(number, () => {
+  scanDownloaded = false
+})
+watch([scannedApk, () => detail.data.value?.preview], ([runId, preview]) => {
+  const entry = preview?.platforms?.find((item) => item.platform === 'android')
+  if (runId == null || scanDownloaded || entry?.status !== 'ready') return
+  const rawUrl = entry.android?.download_url
+  if (entry.run_id !== runId || !rawUrl) return
+  let safeUrl = ''
+  try {
+    const parsed = new URL(rawUrl, window.location.origin)
+    if (parsed.origin === window.location.origin && parsed.pathname.startsWith('/api/projects/'))
+      safeUrl = `${parsed.pathname}${parsed.search}`
+  } catch {
+    return
+  }
+  if (!safeUrl) return
+  scanDownloaded = true
+  const anchor = document.createElement('a')
+  anchor.href = safeUrl
+  anchor.download = ''
+  document.body.append(anchor)
+  anchor.click()
+  anchor.remove()
+  void router?.replace({ query: { ...route.query, apk: undefined } })
+})
+const actions = useTemplateRef<InstanceType<typeof IssueActions>>('actions')
+// 统一卡里的按钮走「处理问题」的同一个确认弹窗。
+function onBuildAction(payload: {
+  action: Transition['action']
+  platform?: BuildPreview['platform']
+  event: Event
+}) {
+  actions.value?.choose(payload.action, payload.event, payload.platform)
+}
+const pollingMs = computed(() => {
+  const preview = detail.data.value?.preview
+  const status = preview?.status
+  const merge = latestMerge.value?.result
+  const bugStatus = detail.data.value?.bug.status
+  const intervals: number[] = []
+  if (bugStatus === 'pending') intervals.push(10000)
+  if (bugStatus === 'fixing') intervals.push(5000)
+  if (status === 'starting') intervals.push(2000)
+  const refreshing = (preview?.platforms ?? []).some(
+    (entry) => entry.platform === 'wechat' && entry.wechat?.qr_refreshing,
+  )
+  if ((preview?.platforms ?? []).some(isBuilding) || refreshing) intervals.push(5000)
+  if (merge === 'queued' || merge === 'running') intervals.push(2000)
+  else if (merge === 'waiting') intervals.push(10000)
+  return intervals.length ? Math.min(...intervals) : 0
+})
+useVisibleRefresh(pollingMs, () => {
+  if (!detail.pending.value && !transition.pending.value) detail.reload()
+})
+const flashingHead = shallowRef(false)
+let flashTimer: ReturnType<typeof setTimeout> | undefined
+watch(
+  () => detail.data.value?.bug.status,
+  (next, before) => {
+    if (!next || !before || next === before) return
+    flashingHead.value = true
+    if (flashTimer) clearTimeout(flashTimer)
+    flashTimer = setTimeout(() => {
+      flashingHead.value = false
+    }, 900)
+  },
+)
+function change(body: Transition) {
+  void transition.run(async () => {
+    const bug = await checked(
+      api.POST('/api/projects/{pid}/bugs/{number}/transition', {
+        params: { path: { pid: props.project.id, number: number.value } },
+        body,
+        signal: AbortSignal.timeout(25_000),
+      }),
+    ).catch((cause: unknown) => {
+      if (body.expected_run_id !== undefined && cause instanceof ApiError && cause.status === 409) {
+        detail.reload()
+        showToast(cause.message, 'error')
+      }
+      throw cause
+    })
+    if (detail.data.value) detail.data.value = { ...detail.data.value, bug }
+    detail.reload()
+    void workspace.loadProjects()
+    await nextTick()
+    detailTitle.value?.focus({ preventScroll: true })
+  })
+}
+const copying = shallowRef(false)
+// 复制结果用浮层 toast 提示：不占文档流，工具栏下方的内容不会跳动。
+const { message: toastMessage, tone: toastTone, show: showToast } = useToast()
+async function copyDetail() {
+  const data = detail.data.value
+  if (!data || copying.value) return
+  copying.value = true
+  try {
+    const outcome = await copyIssueDetail(data.bug, data.events)
+    const hasScreenshots = data.events.some((event) => event.attachment_id != null)
+    showToast(
+      {
+        rich: '已复制详情和截图。',
+        plain: hasScreenshots ? '已复制详情文字（截图未包含）。' : '已复制详情。',
+        failed: '无法访问剪贴板，请手动复制。',
+      }[outcome],
+      outcome === 'failed' ? 'error' : 'info',
+    )
+  } finally {
+    copying.value = false
+  }
+}
+</script>
+
+<template>
+  <div class="stack">
+    <div class="issue-detail-toolbar">
+      <RouterLink class="button button-minimal" :to="listTarget">
+        <ArrowLeft :size="16" /> {{ fromWorkspace ? '返回筛选结果' : '返回问题列表' }}
+      </RouterLink>
+      <div class="toolbar-actions">
+        <button
+          class="button button-secondary"
+          type="button"
+          :disabled="!detail.data.value || copying"
+          @click="copyDetail"
+        >
+          <Copy :size="15" /> {{ copying ? '复制中…' : '复制详情' }}
+        </button>
+        <button
+          class="button button-secondary"
+          type="button"
+          :disabled="detail.pending.value"
+          @click="detail.reload"
+        >
+          <RefreshCw :size="15" /> 刷新
+        </button>
+      </div>
+    </div>
+    <div v-if="!detail.data.value || detail.error.value" class="panel">
+      <AsyncState
+        :pending="detail.pending.value && !detail.data.value"
+        :error="detail.error.value"
+        label="正在加载问题详情…"
+        @retry="detail.reload"
+      />
+    </div>
+    <template v-if="detail.data.value">
+      <div class="detail-grid">
+        <div class="stack">
+          <section class="panel" aria-labelledby="detail-title" data-od-id="issue-details">
+            <div class="panel-head" :class="{ 'is-flash': flashingHead }">
+              <div>
+                <p class="section-caption mono">问题 #{{ detail.data.value.bug.number }}</p>
+                <h2 id="detail-title" ref="detailTitle" tabindex="-1">问题详情</h2>
+              </div>
+              <StatusBadge :status="detail.data.value.bug.status" />
+            </div>
+            <div class="inset stack">
+              <div v-if="testVersions.length" class="notice notice-warn">
+                <span
+                  ><strong>测试版本</strong>
+                  <code v-for="item in testVersions" :key="item" class="mono">{{
+                    item
+                  }}</code></span
+                >
+              </div>
+              <div
+                v-if="latestMerge"
+                class="notice"
+                :class="{ 'notice-warn': latestMerge.result !== 'merged' }"
+                role="status"
+              >
+                <span v-if="['queued', 'running'].includes(latestMerge.result)">
+                  正在合入本地基线分支，请稍候…
+                </span>
+                <span v-else-if="latestMerge.result === 'waiting'">
+                  等待合入：处理本地改动后会自动重试。
+                </span>
+                <span v-else-if="latestMerge.result === 'merged'">
+                  修复已合入本地基线分支；未推送、未部署。
+                </span>
+                <span v-else>修复未自动合入，请按运行记录人工处理。</span>
+              </div>
+              <div class="detail-copy">
+                <h3>描述</h3>
+                <p class="pre-wrap">{{ detail.data.value.bug.description }}</p>
+              </div>
+              <div v-if="detail.data.value.bug.steps" class="detail-copy">
+                <h3>复现步骤</h3>
+                <p class="pre-wrap">{{ detail.data.value.bug.steps }}</p>
+              </div>
+              <div v-if="detail.data.value.bug.expected" class="detail-copy">
+                <h3>期望结果</h3>
+                <p class="pre-wrap">{{ detail.data.value.bug.expected }}</p>
+              </div>
+            </div>
+          </section>
+          <IssuePreview
+            v-if="detail.data.value.preview?.enabled"
+            :preview="detail.data.value.preview"
+          />
+          <IssueWechatPreview
+            v-if="wechatEntry"
+            :key="`wechat-${number}`"
+            :platform="wechatEntry"
+            :commit="detail.data.value.preview?.commit ?? ''"
+            :number="number"
+            :admin="workspace.user?.admin === true"
+          />
+          <IssueBuildPreview
+            v-else-if="buildPlatforms.length && workspace.user"
+            :key="number"
+            :pid="project.id"
+            :number="number"
+            :bug="detail.data.value.bug"
+            :user="workspace.user"
+            :preview="detail.data.value.preview ?? { enabled: false, status: 'idle' }"
+            :runs="runs"
+            :build-ready="buildReady"
+            @action="onBuildAction"
+          />
+          <IssueActions
+            v-if="workspace.user"
+            ref="actions"
+            :bug="detail.data.value.bug"
+            :user="workspace.user"
+            :preview="detail.data.value.preview"
+            :pending="transition.pending.value"
+            :refreshing="detail.pending.value"
+            :error="transition.error.value"
+            :build-ready="buildReady"
+            @transition="change"
+          />
+          <IssueTimeline :events="detail.data.value.events" />
+          <IssueReply
+            :pid="project.id"
+            :number="number"
+            :attachment-count="attachments"
+            @changed="detail.reload"
+          />
+        </div>
+        <aside class="stack detail-aside" aria-label="问题属性和运行">
+          <section class="panel" aria-label="问题属性">
+            <div class="panel-head"><h2>问题属性</h2></div>
+            <dl class="detail-meta">
+              <div>
+                <dt>优先级</dt>
+                <dd>
+                  <span class="priority" :class="`priority-${detail.data.value.bug.priority}`"
+                    >P{{ detail.data.value.bug.priority }}</span
+                  >
+                  · {{ priorityLabels[detail.data.value.bug.priority] }}
+                </dd>
+              </div>
+              <div>
+                <dt>提报人</dt>
+                <dd>{{ detail.data.value.bug.reporter }}</dd>
+              </div>
+              <div v-if="detail.data.value.bug.module">
+                <dt>模块</dt>
+                <dd>{{ detail.data.value.bug.module }}</dd>
+              </div>
+              <div v-if="detail.data.value.bug.version">
+                <dt>遇到问题的版本</dt>
+                <dd class="mono">{{ detail.data.value.bug.version }}</dd>
+              </div>
+              <div v-if="detail.data.value.bug.device">
+                <dt>设备 / 环境</dt>
+                <dd>{{ detail.data.value.bug.device }}</dd>
+              </div>
+              <div>
+                <dt>提交于</dt>
+                <dd>
+                  <time class="mono" :datetime="detail.data.value.bug.created_at">{{
+                    dateText(detail.data.value.bug.created_at, true)
+                  }}</time>
+                </dd>
+              </div>
+              <div>
+                <dt>更新于</dt>
+                <dd>
+                  <time class="mono" :datetime="detail.data.value.bug.updated_at">{{
+                    dateText(detail.data.value.bug.updated_at, true)
+                  }}</time>
+                </dd>
+              </div>
+            </dl>
+          </section>
+          <section class="panel" aria-label="问题相关运行" data-od-id="issue-runs">
+            <div class="panel-head">
+              <div>
+                <h2>修复运行</h2>
+                <p class="quiet small">保留每一轮的记录</p>
+              </div>
+              <span class="badge mono">{{ runs.length }}</span>
+            </div>
+            <template v-if="runs.length"
+              ><RunRecord v-for="entry in runs" :key="entry.id" :run="entry"
+            /></template>
+            <p v-else class="inset quiet small">还没有修复运行。</p>
+          </section>
+        </aside>
+      </div>
+    </template>
+    <ToastMessage :message="toastMessage" :tone="toastTone" />
+  </div>
+</template>
+
+<style scoped lang="scss">
+.issue-detail-toolbar {
+  display: flex;
+  justify-content: space-between;
+  gap: 9px;
+}
+.toolbar-actions {
+  display: flex;
+  gap: 9px;
+}
+.detail-grid {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(285px, 0.59fr);
+  align-items: start;
+  gap: 15px;
+}
+.detail-copy h3 {
+  margin-bottom: 5px;
+}
+// 「测试版本」里有多个端时，各端的标签之间留出间隔。
+.notice code + code {
+  margin-left: 10px;
+}
+.detail-meta {
+  display: grid;
+  gap: 9px;
+  margin: 0;
+  padding: 15px 17px;
+  font-size: 13px;
+}
+.detail-meta > div {
+  display: grid;
+  grid-template-columns: minmax(68px, auto) minmax(0, 1fr);
+  gap: 8px;
+}
+.detail-meta dt {
+  color: var(--muted);
+}
+.detail-meta dd {
+  margin: 0;
+  overflow-wrap: anywhere;
+  text-align: end;
+}
+@media (max-width: 1060px) {
+  .detail-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+</style>

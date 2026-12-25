@@ -1,0 +1,1524 @@
+"""Trusted single-slot Web preview runner and shared entry point for all preview kinds.
+
+BugPilot and opted-in static projects share the Web slot. WeChat and Android previews
+are registered per platform (`previews.wechat`, `previews.android`) and coexist on an
+issue; this module decides what the issue's retest state and acceptance are."""
+
+from dataclasses import dataclass
+from contextlib import contextmanager
+import fcntl
+import http.client
+import io
+import ipaddress
+import json
+import os
+from pathlib import Path
+import re
+import secrets
+import shutil
+import signal
+import socket
+import sqlite3
+import ssl
+import stat
+import subprocess
+import sys
+import tarfile
+import time
+from urllib.parse import quote
+
+from . import db, isolation, notify, repair
+from .models import BuildPreview, Preview
+from .previews import android, shared, static, wechat
+
+NODE_VERSION = "24.20.0"
+NODE_MIN = (24, 20, 0)
+NODE_MAX = (25, 0, 0)
+_NODE_SEMVER = re.compile(r"v?(\d+)\.(\d+)\.(\d+)\Z")
+_PREVIEW = shared.MARKER
+_STATIC_QUEUE_LABEL = "本机静态预览"
+PreviewError = shared.PreviewError
+_REQUIRED = (
+    "src/bugpilot/__main__.py",
+    "web/package.json",
+    "web/package-lock.json",
+    "requirements.txt",
+    ".node-version",
+)
+
+
+@dataclass(frozen=True)
+class Request:
+    run_id: int
+    project_id: str
+    number: int
+    repo: repair.Repo
+    fix: str
+    kind: str = "web"
+
+
+def _parent() -> Path:
+    return shared.previews_root()
+
+
+def _root() -> Path:
+    return _parent() / "active"
+
+
+def _private(path: Path, mode=0o700) -> None:
+    shared.private_dir(path, mode)
+
+
+def _json_write(path: Path, value: dict) -> None:
+    shared.json_write(path, value)
+
+
+def state(root: Path | None = None) -> dict:
+    path = (root or _root()) / "control/state.json"
+    try:
+        with path.open("rb") as handle:
+            value = json.load(handle)
+    except (FileNotFoundError, ValueError, OSError):
+        return {}
+    return value if isinstance(value, dict) else {}
+
+
+def _save(root: Path, **changes) -> dict:
+    value = {**state(root), **changes, "updated_at": db.now()}
+    _json_write(root / "control/state.json", value)
+    return value
+
+
+def _pid_exists(pid) -> bool:
+    if not isinstance(pid, int) or pid <= 0:
+        return False
+    try:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+
+
+def _command(pid: int) -> str:
+    if not _pid_exists(pid):
+        return ""
+    try:
+        proc = subprocess.run(
+            ["/bin/ps", "-p", str(pid), "-o", "uid=", "-o", "command="],
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=True,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return ""
+    line = proc.stdout.strip()
+    return line if line.startswith(f"{os.getuid()} ") else ""
+
+
+def _supervisor_alive(value: dict) -> bool:
+    pid = value.get("supervisor_pid")
+    command = _command(pid) if isinstance(pid, int) else ""
+    return "preview-worker" in command and str(value.get("run_id")) in command
+
+
+def _reset(root: Path) -> None:
+    if root.exists():
+        if root.is_symlink() or not (root / _PREVIEW).is_file():
+            raise PreviewError("拒绝清理不属于 BugPilot 预览的路径")
+        shutil.rmtree(root)
+    for path in (
+        root,
+        root / "control",
+        root / "source",
+        root / "home",
+        root / "tmp",
+        root / "cache",
+        root / "logs",
+    ):
+        _private(path)
+    (root / _PREVIEW).touch(mode=0o600)
+
+
+def _cleanup(root: Path) -> None:
+    for name in ("source", "dist", "home", "tmp", "cache", "session"):
+        path = root / name
+        if path.exists() and not path.is_symlink():
+            shutil.rmtree(path)
+    for name in ("credentials.json", "request.json", "build.sb", "app.sb", "Caddyfile"):
+        try:
+            (root / "control" / name).unlink()
+        except FileNotFoundError:
+            pass
+    if (root / "control/state.json").is_file():
+        _save(root, codes={})
+
+
+def is_bugpilot_source(path: Path) -> bool:
+    try:
+        package = json.loads((path / "web/package.json").read_text())
+        return (
+            isinstance(package, dict)
+            and package.get("name") == "bugpilot-web"
+            and (path / "src/bugpilot/__main__.py").is_file()
+            and (path / "web/package-lock.json").is_file()
+        )
+    except (OSError, ValueError):
+        return False
+
+
+def _latest_repair(conn, pid: str, number: int):
+    return conn.execute(
+        "SELECT * FROM runs WHERE project_id=? AND number=? AND result='modified' "
+        "ORDER BY id DESC LIMIT 1",
+        (pid, number),
+    ).fetchone()
+
+
+def _fix_oid(commits: list, repo: str = "") -> str:
+    """The single repair OID recorded for a run, or "" when absent or ambiguous."""
+    return repair.commit_oid(commits[0], repo) if len(commits) == 1 else ""
+
+
+@contextmanager
+def _write(conn=None):
+    if conn is not None:
+        yield conn
+    else:
+        with db.connect(write=True) as owned:
+            yield owned
+
+
+def enqueue(pid: str, number: int, conn=None) -> int:
+    """Persist a preview run; authorization stays in the web integration."""
+    external = conn
+    parent = _parent()
+    _private(parent)
+    with (parent / "lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        active = state()
+        if active.get("status") in {"starting", "ready"}:
+            same = active.get("project_id") == pid and active.get("number") == number
+            alive = _supervisor_alive(active)
+            if same and (alive or not active.get("supervisor_pid")):
+                return int(active["run_id"])
+            if alive:
+                raise PreviewError("已有预览正在运行，请先完成或停止该预览")
+            pids = [
+                active.get(key)
+                for key in ("supervisor_pid", "app_pid", "caddy_pid", "child_pid")
+            ]
+            if any(_pid_exists(pid) for pid in pids):
+                raise PreviewError("已有预览进程仍需人工核查，不能覆盖现场")
+            if not active.get("supervisor_pid"):
+                raise PreviewError("已有预览等待启动或已中断，请先停止该预览")
+            if active.get("run_id"):
+                mark_failed(
+                    int(active["run_id"]),
+                    "上次预览已中断，请重新启动",
+                    conn=external,
+                )
+        with _write(conn) as conn:
+            existing = conn.execute(
+                "SELECT * FROM runs WHERE stage='preview' AND result IN ('starting','ready') "
+                "ORDER BY id DESC LIMIT 1"
+            ).fetchone()
+            if existing:
+                if existing["project_id"] == pid and existing["number"] == number:
+                    return int(existing["id"])
+                raise PreviewError("已有预览正在等待或运行，请先完成或停止该预览")
+            bug = conn.execute(
+                "SELECT * FROM bugs WHERE project_id=? AND number=?", (pid, number)
+            ).fetchone()
+            if not bug or bug["status"] != "modified":
+                raise PreviewError("只有已修改的 Bug 可以启动预览")
+            project = conn.execute(
+                "SELECT * FROM projects WHERE id=?", (pid,)
+            ).fetchone()
+            repos = json.loads(project["repos"]) if project else []
+            if len(repos) == 1 and is_bugpilot_source(Path(repos[0]["path"])):
+                kind = "web"
+            elif static.eligible(conn, pid, repos):
+                kind = static.KIND
+            else:
+                raise PreviewError(
+                    "当前预览仅支持 BugPilot 自身或已启用本机静态配方的单仓库工单"
+                )
+            run = _latest_repair(conn, pid, number)
+            commits = json.loads(run["commits"]) if run else []
+            fix = _fix_oid(commits, repos[0]["name"])
+            if not run or not fix:
+                raise PreviewError("找不到唯一的修复提交")
+            cursor = conn.execute(
+                "INSERT INTO runs(project_id,number,stage,result,started_at,heartbeat,branch,commits,summary) "
+                "VALUES(?,?,'preview','starting',?,?,?,?,?)",
+                (
+                    pid,
+                    number,
+                    db.now(),
+                    int(time.time()),
+                    run["branch"],
+                    json.dumps([fix]),
+                    _STATIC_QUEUE_LABEL if kind == static.KIND else "",
+                ),
+            )
+            run_id = int(cursor.lastrowid)
+        try:
+            _reset(_root())
+            _save(
+                _root(),
+                run_id=run_id,
+                project_id=pid,
+                number=number,
+                kind=kind,
+                status="starting",
+                supervisor_pid=0,
+                app_pid=0,
+                caddy_pid=0,
+                child_pid=0,
+                codes={},
+            )
+        except (OSError, PreviewError) as exc:
+            mark_failed(
+                run_id,
+                f"无法建立预览控制目录：{exc}",
+                conn=external,
+                notify_failure=False,
+            )
+            raise
+        return run_id
+
+
+def request(run_id: int) -> Request:
+    with db.connect() as conn:
+        row = conn.execute(
+            "SELECT r.*,p.repos FROM runs r JOIN projects p ON p.id=r.project_id "
+            "WHERE r.id=? AND r.stage='preview'",
+            (run_id,),
+        ).fetchone()
+        if not row or row["result"] != "starting":
+            raise PreviewError("预览运行不存在或已被处理")
+        repos = json.loads(row["repos"])
+        commits = json.loads(row["commits"])
+        fix = _fix_oid(commits, repos[0]["name"]) if len(repos) == 1 else ""
+        if not fix:
+            raise PreviewError("预览需要 BugPilot 单仓库的唯一修复提交")
+        item = repos[0]
+        source = Path(item["path"]).resolve()
+        if source.is_relative_to(_root().resolve()):
+            raise PreviewError("业务仓库不能位于预览受管目录内")
+        repo = repair.Repo(
+            name=item["name"],
+            source=source,
+            worktree=Path("/nonexistent"),
+            branch=item["branch"],
+            stack=item.get("stack", ""),
+            checks=item.get("checks", []),
+            guides=item.get("guides", []),
+            work_branch=row["branch"],
+        )
+        kind = static.KIND if row["summary"] == _STATIC_QUEUE_LABEL else "web"
+        return Request(run_id, row["project_id"], row["number"], repo, fix, kind)
+
+
+def _check_snapshot_ref(req: Request, home: Path) -> None:
+    _private(home)
+    repair._baseline(req.repo, home)
+    ref = req.repo.work_branch
+    if not ref.startswith("refs/heads/"):
+        ref = f"refs/heads/{ref}"
+    if not ref.startswith("refs/heads/bugpilot/"):
+        raise PreviewError("修复分支不在 bugpilot/ 前缀内")
+    actual = (
+        repair._git(
+            req.repo.source,
+            home,
+            "rev-parse",
+            "--verify",
+            "--end-of-options",
+            f"{ref}^{{commit}}",
+        )
+        .decode()
+        .strip()
+    )
+    if actual != req.fix:
+        raise PreviewError("修复分支已变化，不能预览与验收不同的提交")
+
+
+def snapshot(req: Request, destination: Path, home: Path) -> None:
+    _check_snapshot_ref(req, home)
+    archive = repair._git(req.repo.source, home, "archive", "--format=tar", req.fix)
+    if len(archive) > 128 * 1024 * 1024:
+        raise PreviewError("预览快照超过 128 MiB 上限")
+    if req.kind == static.KIND:
+        shared.extract(
+            archive, destination, files=2000, file_size=32 << 20, total=128 << 20
+        )
+        return
+    count = 0
+    with tarfile.open(fileobj=io.BytesIO(archive), mode="r:") as bundle:
+        for member in bundle:
+            name = member.name.rstrip("/")
+            if not repair._posix_path(name):
+                raise PreviewError("预览快照包含不安全路径")
+            target = destination.joinpath(*name.split("/"))
+            if member.isdir():
+                _private(target)
+                continue
+            if not member.isfile() or member.size > 32 * 1024 * 1024:
+                raise PreviewError("预览快照只允许不超过 32 MiB 的普通文件")
+            count += 1
+            if count > 2000:
+                raise PreviewError("预览快照文件数量超过上限")
+            _private(target.parent)
+            source = bundle.extractfile(member)
+            assert source is not None
+            with target.open("xb") as out:
+                shutil.copyfileobj(source, out, 1024 * 1024)
+            target.chmod(0o700 if member.mode & 0o100 else 0o600)
+    for name in _REQUIRED:
+        if not (destination / name).is_file():
+            raise PreviewError(f"修复提交不是可预览的 BugPilot 源码：缺少 {name}")
+    if not is_bugpilot_source(destination):
+        raise PreviewError("修复提交不是 BugPilot 自身源码")
+    if not _node_supported((destination / ".node-version").read_text().strip()):
+        raise PreviewError(f"预览只支持 Node.js >={NODE_VERSION} (<25)")
+    installed = Path(sys.prefix).parent / "requirements.txt"
+    if (
+        not installed.is_file()
+        or installed.read_bytes() != (destination / "requirements.txt").read_bytes()
+    ):
+        raise PreviewError("预览暂不支持 Python 依赖变化，请人工准备环境")
+
+
+def _insert(conn, table: str, row: sqlite3.Row | dict) -> None:
+    values = dict(row)
+    keys = ",".join(values)
+    marks = ",".join("?" for _ in values)
+    conn.execute(f"INSERT INTO {table}({keys}) VALUES({marks})", tuple(values.values()))
+
+
+def clone_database(
+    source_home: Path,
+    home: Path,
+    control: Path,
+    pid: str,
+    run_id: int,
+    snapshot_root: Path,
+) -> None:
+    """Copy only project data; production sessions, codes and settings never land here."""
+    _private(home)
+    _private(home / "attachments")
+    source = sqlite3.connect(
+        f"file:{quote(str(source_home / 'bugpilot.sqlite3'), safe='/')}?mode=ro",
+        uri=True,
+    )
+    source.row_factory = sqlite3.Row
+    source.execute("PRAGMA query_only=ON")
+    _private(control)
+    credentials = {}
+    dest = None
+    try:
+        dest = sqlite3.connect(home / "bugpilot.sqlite3")
+        dest.row_factory = sqlite3.Row
+        dest.executescript(db.SCHEMA)
+        dest.execute("PRAGMA foreign_keys=ON")
+        users = source.execute(
+            "SELECT * FROM users WHERE admin=1 OR id IN (SELECT user_id FROM members WHERE project_id=?) "
+            "OR id IN (SELECT reporter_id FROM bugs WHERE project_id=?) ORDER BY id",
+            (pid, pid),
+        )
+        for row in users:
+            value = dict(row)
+            code = secrets.token_urlsafe(24)
+            value.update(code_hash=db.digest(code), code="", email="")
+            credentials[str(value["id"])] = code
+            _insert(dest, "users", value)
+        project = source.execute("SELECT * FROM projects WHERE id=?", (pid,)).fetchone()
+        if not project:
+            raise PreviewError("项目不存在")
+        value = dict(project)
+        repos = json.loads(value["repos"])
+        for repo in repos:
+            repo["path"] = str(snapshot_root)
+            repo["blockers"] = [*repo.get("blockers", []), "隔离预览已禁用 Agent"]
+        value.update(
+            root=str(snapshot_root),
+            access="lan",
+            enabled=0,
+            auto_merge=0,
+            fault="隔离预览环境，自动修复已禁用",
+            repos=json.dumps(repos, ensure_ascii=False),
+        )
+        _insert(dest, "projects", value)
+        for table in ("members", "bugs", "attachments"):
+            for row in source.execute(
+                f"SELECT * FROM {table} WHERE project_id=? ORDER BY rowid", (pid,)
+            ):
+                _insert(dest, table, row)
+        # WeChat and build runs never reach a copy: no config, detail or artifact follows them.
+        for row in source.execute(
+            "SELECT * FROM runs WHERE project_id=? AND stage NOT IN ('wechat','build') "
+            "ORDER BY rowid",
+            (pid,),
+        ):
+            _insert(dest, "runs", row)
+        for row in source.execute(
+            "SELECT * FROM events WHERE project_id=? ORDER BY id", (pid,)
+        ):
+            _insert(dest, "events", row)
+        dest.commit()
+        dest.close()
+        (home / "bugpilot.sqlite3").chmod(0o600)
+        for row in source.execute(
+            "SELECT filename FROM attachments WHERE project_id=?", (pid,)
+        ):
+            name = row["filename"]
+            if Path(name).name != name:
+                raise PreviewError("附件记录包含不安全路径")
+            origin = source_home / "attachments" / name
+            info = origin.lstat()
+            if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+                raise PreviewError("附件不是独立普通文件")
+            target = home / "attachments" / name
+            with origin.open("rb") as src, target.open("xb") as out:
+                shutil.copyfileobj(src, out, 1024 * 1024)
+            target.chmod(0o600)
+        _json_write(
+            control / "credentials.json", {"run_id": run_id, "codes": credentials}
+        )
+    finally:
+        if dest is not None:
+            dest.close()
+        source.close()
+
+
+def sandbox_profile(
+    main_home: Path, runtime: Path, writable: list[Path], *, outbound: bool
+) -> str:
+    """Allow the installed runtime but never the production DB, logs or credentials."""
+    main_home = main_home.resolve()
+    runtime = runtime.resolve()
+    secrets_paths = [Path(path).resolve() for path in isolation.agent_secrets()]
+    deny = " ".join(
+        f"(subpath {json.dumps(str(path))})" for path in dict.fromkeys(secrets_paths)
+    )
+    allow = [runtime, *writable]
+    reads = " ".join(
+        f"(subpath {json.dumps(str(path.resolve()))})" for path in dict.fromkeys(allow)
+    )
+    writes = " ".join(
+        f"(subpath {json.dumps(str(path.resolve()))})"
+        for path in dict.fromkeys(
+            [
+                *writable,
+                isolation._user_temp(),
+                Path("/private/var/tmp"),
+                Path("/private/tmp"),
+                Path("/dev"),
+            ]
+        )
+    )
+    metadata = " ".join(
+        f"(literal {json.dumps(str(parent))})"
+        for path in allow
+        for parent in path.resolve().parents
+    )
+    network = "" if outbound else "(deny network-outbound)\n"
+    return f"""(version 1)
+(allow default)
+(deny file-read* {deny})
+(allow file-read* {reads})
+(allow file-read-metadata {metadata})
+{network}(deny file-write*)
+(allow file-write* {writes})
+"""
+
+
+def caddy_config(ip: str, public_port: int, backend_port: int) -> str:
+    address = ipaddress.ip_address(ip)
+    if address.version != 4 or not any(
+        address in network for network in db.PRIVATE_LAN
+    ):
+        raise PreviewError("预览需要有效的 RFC 1918 局域网 IPv4")
+    for port in (public_port, backend_port):
+        if not 1 <= port <= 65535:
+            raise PreviewError("预览端口无效")
+    return (
+        "{\n\tadmin off\n\tskip_install_trust\n\tauto_https disable_redirects\n"
+        "\tservers {\n\t\tprotocols h1 h2\n\t}\n}\n"
+        f"https://{ip}:{public_port}, https://127.0.0.1:{public_port} {{\n"
+        f"\tbind 127.0.0.1 {ip}\n\ttls internal\n"
+        "\t@lan remote_ip private_ranges 127.0.0.0/8 ::1\n"
+        f"\thandle @lan {{\n\t\treverse_proxy 127.0.0.1:{backend_port}\n\t}}\n"
+        "\thandle {\n\t\trespond 403\n\t}\n}\n"
+    )
+
+
+def _parse_node_version(raw: str) -> tuple[int, int, int] | None:
+    match = _NODE_SEMVER.fullmatch(raw.strip())
+    return tuple(int(part) for part in match.groups()) if match else None
+
+
+def _node_supported(raw: str) -> bool:
+    version = _parse_node_version(raw)
+    return version is not None and NODE_MIN <= version < NODE_MAX
+
+
+def _version_sort_key(path: Path) -> tuple[int, tuple[int, int, int]]:
+    version = _parse_node_version(path.name) or (0, 0, 0)
+    return (1 if version == NODE_MIN else 0, version)
+
+
+def _npm_for(node: Path) -> Path | None:
+    candidates = []
+    for base in (node.parent.parent, node.resolve().parent.parent):
+        candidates.append(base / "lib/node_modules/npm/bin/npm-cli.js")
+        candidates.append(base / "libexec/lib/node_modules/npm/bin/npm-cli.js")
+    sibling_npm = node.parent / "npm"
+    if sibling_npm.exists():
+        resolved = sibling_npm.resolve()
+        if resolved.name == "npm-cli.js":
+            candidates.append(resolved)
+    for item in candidates:
+        if item.is_file():
+            return item.resolve()
+    return None
+
+
+def _node_candidates() -> list[Path]:
+    home = Path.home()
+    explicit_n = os.environ.get("N_PREFIX")
+    candidates: list[Path] = []
+    prefixes = [Path(explicit_n)] if explicit_n else []
+    prefixes.append(home / ".n")
+    for prefix in dict.fromkeys(prefixes):
+        versions = prefix / "n/versions/node"
+        if versions.is_dir():
+            for entry in sorted(
+                versions.iterdir(), key=_version_sort_key, reverse=True
+            ):
+                if entry.is_dir() and _node_supported(entry.name):
+                    candidates.append(entry / "bin/node")
+        candidates.append(prefix / "bin/node")
+    for base, tail in (
+        (home / ".nvm/versions/node", "bin/node"),
+        (home / ".local/share/fnm/node-versions", "installation/bin/node"),
+        (
+            home / "Library/Application Support/fnm/node-versions",
+            "installation/bin/node",
+        ),
+        (home / ".volta/tools/image/node", "bin/node"),
+        (home / ".local/share/mise/installs/node", "bin/node"),
+        (home / ".asdf/installs/nodejs", "bin/node"),
+    ):
+        if base.is_dir():
+            for entry in sorted(base.iterdir(), key=_version_sort_key, reverse=True):
+                if entry.is_dir() and _node_supported(entry.name):
+                    candidates.append(entry / tail)
+    if not explicit_n:
+        if on_path := shutil.which("node"):
+            candidates.append(Path(on_path))
+        for system in (
+            Path("/opt/homebrew/opt/node@24/bin/node"),
+            Path("/usr/local/opt/node@24/bin/node"),
+            Path("/opt/homebrew/bin/node"),
+            Path("/usr/local/bin/node"),
+        ):
+            candidates.append(system)
+    return list(dict.fromkeys(candidates))
+
+
+def node_tools() -> tuple[Path, Path]:
+    for node in _node_candidates():
+        if not (node.is_file() and os.access(node, os.X_OK)):
+            continue
+        npm = _npm_for(node)
+        if npm is None:
+            continue
+        try:
+            proc = subprocess.run(
+                [node, "--version"],
+                capture_output=True,
+                text=True,
+                env={"PATH": "/usr/bin:/bin", "HOME": str(Path.home())},
+                timeout=5,
+                check=False,
+            )
+        except (OSError, subprocess.SubprocessError):
+            continue
+        if proc.returncode == 0 and _node_supported(proc.stdout):
+            return node.resolve(), npm
+    raise PreviewError(
+        f"缺少已安装的 Node.js >={NODE_VERSION} (<25)；不会自动安装运行时"
+    )
+
+
+def _free_port(ip: str | None = None) -> int:
+    for _ in range(30):
+        first = socket.socket()
+        second = socket.socket()
+        try:
+            first.bind((ip or "127.0.0.1", 0))
+            port = first.getsockname()[1]
+            if ip:
+                second.bind(("127.0.0.1", port))
+            return port
+        except OSError:
+            continue
+        finally:
+            first.close()
+            second.close()
+    raise PreviewError("无法分配预览端口")
+
+
+def _health(
+    port: int, token: str, commit: str, cert: Path | None = None, host="127.0.0.1"
+) -> bool:
+    try:
+        if cert:
+            context = ssl.create_default_context(cafile=str(cert))
+            conn = http.client.HTTPSConnection(host, port, context=context, timeout=3)
+        else:
+            conn = http.client.HTTPConnection(host, port, timeout=3)
+        conn.request("GET", "/healthz")
+        response = conn.getresponse()
+        value = json.loads(response.read(4096))
+        conn.close()
+        return (
+            response.status == 200
+            and value.get("service") == "bugpilot"
+            and value.get("preview_id") == token
+            and value.get("preview_commit") == commit
+        )
+    except (OSError, ValueError, http.client.HTTPException):
+        return False
+
+
+def _mark(
+    run_id: int,
+    result: str,
+    *,
+    url="",
+    error="",
+    conn=None,
+    notify_failure: bool = True,
+) -> None:
+    external = conn is not None
+    should_wake = False
+    with _write(conn) as conn:
+        row = conn.execute(
+            "SELECT * FROM runs WHERE id=? AND stage='preview'", (run_id,)
+        ).fetchone()
+        if not row or row["result"] not in {"starting", "ready"}:
+            return
+        local = row["summary"] == _STATIC_QUEUE_LABEL
+        conn.execute(
+            "UPDATE runs SET result=?,summary=?,error=?,heartbeat=?,finished_at=? WHERE id=?",
+            (
+                result,
+                row["summary"] if local else url or row["summary"],
+                error,
+                int(time.time()),
+                db.now() if result != "ready" else "",
+                run_id,
+            ),
+        )
+        bug = conn.execute(
+            "SELECT status,test_version FROM bugs WHERE project_id=? AND number=?",
+            (row["project_id"], row["number"]),
+        ).fetchone()
+        previous = (bug["status"], bug["test_version"]) if bug else None
+        if result == "ready":
+            settle(conn, row["project_id"], row["number"])
+            if (
+                row["result"] != "ready"
+                and previous
+                and previous[0] in {"modified", "retest"}
+            ):
+                ready_text = "本机静态预览已就绪" if local else f"隔离预览已就绪：{url}"
+                db.event(
+                    conn,
+                    row["project_id"],
+                    row["number"],
+                    "preview",
+                    "Preview",
+                    ready_text,
+                )
+                if notify.enqueue(
+                    conn,
+                    "preview.web_ready",
+                    row["project_id"],
+                    row["number"],
+                    detail=ready_text,
+                ):
+                    should_wake = True
+        else:
+            settle(conn, row["project_id"], row["number"])
+            current = conn.execute(
+                "SELECT status,test_version FROM bugs WHERE project_id=? AND number=?",
+                (row["project_id"], row["number"]),
+            ).fetchone()
+            changed = previous != (
+                (current["status"], current["test_version"]) if current else None
+            )
+            prefix = "本机静态预览" if local else "隔离预览"
+            if changed:
+                db.event(
+                    conn,
+                    row["project_id"],
+                    row["number"],
+                    "preview",
+                    "Preview",
+                    error or f"{prefix}已停止",
+                )
+            if result == "failed":
+                fail_text = f"{prefix}失败：{error}" if error else f"{prefix}启动失败"
+                if not changed:
+                    db.event(
+                        conn,
+                        row["project_id"],
+                        row["number"],
+                        "preview",
+                        "Preview",
+                        fail_text,
+                    )
+                if notify_failure and notify.enqueue(
+                    conn,
+                    "preview.web_failed",
+                    row["project_id"],
+                    row["number"],
+                    detail=fail_text,
+                ):
+                    should_wake = True
+    if should_wake and not external:
+        notify.wake()
+
+
+def mark_failed(
+    run_id: int, error: str, conn=None, *, notify_failure: bool = True
+) -> None:
+    _mark(
+        run_id,
+        "failed",
+        error=error[:2000],
+        conn=conn,
+        notify_failure=notify_failure,
+    )
+
+
+def run_version(stage: str, run_id: int, platform: str = "") -> str:
+    """The test version a ready run stands for; whoever makes a run ready names it so."""
+    if stage == "preview":
+        return f"Preview run #{run_id}"
+    if stage == "wechat":
+        return f"微信预览 #{run_id}"
+    return android.label(platform, run_id)
+
+
+def _candidates(conn, pid: str, number: int) -> list[sqlite3.Row]:
+    """Ready previews of every kind and released test versions, newest first."""
+    return conn.execute(
+        "SELECT r.*, b.platform FROM runs r LEFT JOIN build_runs b ON b.run_id=r.id "
+        "WHERE r.project_id=? AND r.number=? AND ("
+        "(r.stage IN ('preview','wechat','build') AND r.result='ready') OR "
+        "(r.stage='release' AND r.result='released')) ORDER BY r.id DESC",
+        (pid, number),
+    ).fetchall()
+
+
+def _stands_for(row, fix: str, branch: str) -> bool:
+    """Whether a run was made from the issue's latest repair commit."""
+    return (
+        bool(fix)
+        and row["branch"] == branch
+        and _fix_oid(json.loads(row["commits"])) == fix
+    )
+
+
+def settle(conn, pid: str, number: int) -> None:
+    """Bring an issue's retest state in line with the newest ready preview or release
+    that stands for its latest repair commit. Releases count only while they still name
+    the issue's test version; with no acceptance the issue returns to modified."""
+    bug = conn.execute(
+        "SELECT status, test_version FROM bugs WHERE project_id=? AND number=?",
+        (pid, number),
+    ).fetchone()
+    if not bug or bug["status"] not in ("modified", "retest"):
+        return
+    run = _latest_repair(conn, pid, number)
+    fix = _fix_oid(json.loads(run["commits"])) if run else ""
+    if not run or not fix:
+        return
+    selected = None
+    for row in _candidates(conn, pid, number):
+        if not _stands_for(row, fix, run["branch"]):
+            continue
+        # accepted() uses this same ordering and release check to bind close and merge.
+        if row["stage"] == "release" and row["summary"] != bug["test_version"]:
+            continue
+        selected = row
+        break
+    if selected is not None:
+        version = (
+            bug["test_version"]
+            if selected["stage"] == "release"
+            else run_version(selected["stage"], selected["id"], selected["platform"])
+        )
+        conn.execute(
+            "UPDATE bugs SET status='retest', test_version=? WHERE project_id=? AND number=? "
+            "AND (status<>'retest' OR test_version<>?)",
+            (version, pid, number, version),
+        )
+    else:
+        conn.execute(
+            "UPDATE bugs SET status='modified', test_version='' "
+            "WHERE project_id=? AND number=?",
+            (pid, number),
+        )
+
+
+def accepted(conn, pid: str, number: int):
+    """The acceptance a close may merge: the newest ready preview of any platform, or
+    the released test version, that still stands for the latest repair commit."""
+    bug = conn.execute(
+        "SELECT test_version FROM bugs WHERE project_id=? AND number=?", (pid, number)
+    ).fetchone()
+    run = _latest_repair(conn, pid, number)
+    fix = _fix_oid(json.loads(run["commits"])) if run else ""
+    if not bug or not run or not fix:
+        return None
+    for row in _candidates(conn, pid, number):
+        # A release counts only while it still names the issue's test version.
+        if row["stage"] == "release" and row["summary"] != bug["test_version"]:
+            continue
+        if _stands_for(row, fix, run["branch"]):
+            return row
+    return None
+
+
+def bind_release(conn, pid: str, number: int, version: str) -> list[str]:
+    """Record which repair commit a manual test version stands for; [] when none fits.
+
+    Only a single-repository project with exactly one latest repair commit can be
+    merged later, so only then is the binding written."""
+    project = conn.execute("SELECT repos FROM projects WHERE id=?", (pid,)).fetchone()
+    repos = json.loads(project["repos"]) if project else []
+    run = _latest_repair(conn, pid, number)
+    commits = json.loads(run["commits"]) if run else []
+    fix = _fix_oid(commits, repos[0]["name"]) if len(repos) == 1 else ""
+    if not fix:
+        return []
+    now = db.now()
+    conn.execute(
+        "INSERT INTO runs(project_id,number,stage,result,started_at,heartbeat,finished_at,summary,branch,commits) "
+        "VALUES(?,?,'release','released',?,?,?,?,?,?)",
+        (
+            pid,
+            number,
+            now,
+            int(time.time()),
+            now,
+            version,
+            run["branch"],
+            json.dumps([fix]),
+        ),
+    )
+    return [fix]
+
+
+def _platform_views(conn, pid: str, number: int, wechat_view) -> list[BuildPreview]:
+    """The registered platforms in display order. A project that switched a platform
+    off keeps its ready preview here for viewing, stopping, closing and reopening."""
+    entries = []
+    if wechat_view is not None:
+        row = conn.execute(
+            "SELECT id, result, error FROM runs WHERE project_id=? AND number=? "
+            "AND stage='wechat' ORDER BY id DESC LIMIT 1",
+            (pid, number),
+        ).fetchone()
+        entries.append(
+            BuildPreview(
+                platform="wechat",
+                enabled=wechat.enabled(conn, pid),
+                auto=wechat_view.auto_preview,
+                status=row["result"] if row else "idle",
+                run_id=row["id"] if row else None,
+                error=row["error"] if row else "",
+                wechat=wechat_view,
+            )
+        )
+    entries.extend(android.views(conn, pid, number))
+    return entries
+
+
+def _acceptance_platform(row, kind: str) -> str:
+    """Who provides the current acceptance: a release, a platform, or the Web slot."""
+    if row["stage"] == "preview":
+        return kind
+    if row["stage"] == "wechat":
+        return "wechat"
+    if row["stage"] == "build":
+        return row["platform"]
+    return "release"
+
+
+def view(conn, pid: str, number: int, user_id: int, *, admin: bool) -> Preview:
+    bug = conn.execute(
+        "SELECT reporter_id, status FROM bugs WHERE project_id=? AND number=?",
+        (pid, number),
+    ).fetchone()
+    project = conn.execute(
+        "SELECT repos, auto_merge FROM projects WHERE id=?", (pid,)
+    ).fetchone()
+    repos = json.loads(project["repos"]) if project else []
+    run = _latest_repair(conn, pid, number)
+    commits = json.loads(run["commits"]) if run else []
+    fix = _fix_oid(commits, repos[0]["name"]) if len(repos) == 1 else ""
+    row = conn.execute(
+        "SELECT * FROM runs WHERE project_id=? AND number=? AND stage='preview' ORDER BY id DESC LIMIT 1",
+        (pid, number),
+    ).fetchone()
+    static_run = row and row["summary"] == _STATIC_QUEUE_LABEL
+    static_active = static_run and row["result"] in {"starting", "ready"}
+    # 已在运行的本机预览必须仍可停止，即使项目后来启用了其他预览。
+    wechat_view = None if static_active else wechat.view(conn, pid, number, admin=admin)
+    if static_active or static.eligible(conn, pid, repos):
+        kind = static.KIND
+        enabled = run is not None
+    else:
+        kind = "web"
+        enabled = (
+            len(repos) == 1
+            and is_bugpilot_source(Path(repos[0]["path"]))
+            and run is not None
+        )
+    auto_merge = bool(
+        project
+        and project["auto_merge"]
+        and not os.getenv("BUGPILOT_PREVIEW_ID")
+        and fix
+    )
+    acceptance = (
+        accepted(conn, pid, number) if bug and bug["status"] == "retest" else None
+    )
+    value = Preview(
+        kind=kind,
+        enabled=enabled,
+        repair_run_id=int(run["id"]) if run else None,
+        acceptance_run_id=acceptance["id"] if acceptance is not None else None,
+        acceptance_platform=(
+            _acceptance_platform(acceptance, kind) if acceptance is not None else None
+        ),
+        branch=run["branch"] if run else "",
+        commit=fix,
+        target_branch=repos[0]["branch"] if len(repos) == 1 else "",
+        auto_merge=auto_merge,
+        merge_on_close=auto_merge and acceptance is not None,
+        platforms=[]
+        if static_active
+        else _platform_views(conn, pid, number, wechat_view),
+    )
+    if not row:
+        return value
+    value.status = (
+        row["result"]
+        if row["result"] in {"starting", "ready", "failed", "stopped"}
+        else "idle"
+    )
+    value.run_id = row["id"]
+    value.error = row["error"]
+    if kind == static.KIND or static_run:
+        if (
+            admin
+            and static_run
+            and row["result"] == "ready"
+            and fix
+            and _fix_oid(json.loads(row["commits"])) == fix
+        ):
+            current = state()
+            url = current.get("url")
+            if (
+                current.get("run_id") == row["id"]
+                and current.get("kind") == static.KIND
+                and current.get("status") == "ready"
+                and current.get("commit") == fix
+                and isinstance(url, str)
+                and re.fullmatch(r"http://127\.0\.0\.1:\d{1,5}", url)
+                and _supervisor_alive(current)
+            ):
+                value.url = url
+        return value
+    value.url = row["summary"] if row["result"] == "ready" else ""
+    if row["result"] == "ready" and (admin or (bug and bug["reporter_id"] == user_id)):
+        current = state()
+        codes = current.get("codes", {})
+        if current.get("run_id") == row["id"]:
+            value.login_code = codes.get(str(user_id), "")
+    return value
+
+
+class Supervisor:
+    def __init__(self, req: Request):
+        self.req = req
+        self.root = _root()
+        self.token = secrets.token_urlsafe(24)
+        self.app = None
+        self.caddy = None
+        self.child = None
+        self.stopping = False
+
+    def _signal(self, signum, frame):
+        self.stopping = True
+        for process in (self.child, self.app, self.caddy):
+            if process and process.poll() is None:
+                try:
+                    os.killpg(process.pid, signal.SIGTERM)
+                except (OSError, ProcessLookupError):
+                    try:
+                        process.terminate()
+                    except OSError:
+                        pass
+
+    def _command(self, argv, cwd, env, log, timeout=900):
+        with log.open("ab") as out:
+            self.child = subprocess.Popen(
+                argv,
+                cwd=cwd,
+                env=env,
+                stdin=subprocess.DEVNULL,
+                stdout=out,
+                stderr=subprocess.STDOUT,
+                start_new_session=True,
+            )
+            _save(self.root, child_pid=self.child.pid)
+            try:
+                code = self.child.wait(timeout=timeout)
+            except subprocess.TimeoutExpired:
+                os.killpg(self.child.pid, signal.SIGKILL)
+                self.child.wait()
+                raise PreviewError("预览构建超时")
+            finally:
+                self.child = None
+                _save(self.root, child_pid=0)
+        if code and not self.stopping:
+            raise PreviewError(
+                f"预览构建命令失败（exit {code}）：{' '.join(map(str, argv[:3]))}"
+            )
+
+    def _static_repositories(self, conn) -> list[str]:
+        req = self.req
+        project = conn.execute(
+            "SELECT repos FROM projects WHERE id=?", (req.project_id,)
+        ).fetchone()
+        repos = json.loads(project["repos"]) if project else []
+        run = _latest_repair(conn, req.project_id, req.number)
+        queued = conn.execute(
+            "SELECT result,summary FROM runs WHERE id=? AND stage='preview'",
+            (req.run_id,),
+        ).fetchone()
+        if (
+            not static.eligible(conn, req.project_id, repos)
+            or Path(repos[0]["path"]).resolve() != req.repo.source
+            or not run
+            or run["branch"] != req.repo.work_branch
+            or _fix_oid(json.loads(run["commits"]), req.repo.name) != req.fix
+            or not queued
+            or queued["result"] != "starting"
+            or queued["summary"] != _STATIC_QUEUE_LABEL
+        ):
+            raise PreviewError("本机静态预览的登记或修复提交已变化，请重新启动")
+        return wechat._registered(conn)
+
+    def _run_static(self, git_home: Path) -> None:
+        with db.connect() as conn:
+            registered = self._static_repositories(conn)
+        source = self.root / "source"
+        dist = self.root / "dist"
+        snapshot(self.req, source, git_home)
+        try:
+            static.build(
+                source,
+                dist,
+                self.root / "session",
+                self.root / "logs/build.log",
+                registered,
+                cancel=lambda: self.stopping,
+                on_start=lambda pid: _save(self.root, child_pid=pid),
+            )
+        except shared.Cancelled as exc:
+            if self.stopping:
+                return
+            raise PreviewError(f"本机静态预览{exc}") from None
+        except isolation.IsolationError as exc:
+            raise PreviewError(str(exc)) from None
+        finally:
+            _save(self.root, child_pid=0)
+        if self.stopping:
+            return
+        # 构建结束后再核对分支；不把已经被替换的修复发布为就绪预览。
+        _check_snapshot_ref(self.req, git_home)
+        with db.connect() as conn:
+            self._static_repositories(conn)
+        port = _free_port()
+        url = f"http://127.0.0.1:{port}"
+        control = self.root / "control"
+        config = control / "Caddyfile"
+        config.write_text(static.caddy_config(dist, port, self.token, self.req.fix))
+        caddy = shutil.which("caddy")
+        if not caddy:
+            raise PreviewError("找不到已安装的 Caddy")
+        with (self.root / "logs/caddy.log").open("ab") as out:
+            self.caddy = subprocess.Popen(
+                [caddy, "run", "--config", str(config), "--adapter", "caddyfile"],
+                cwd=control,
+                env={
+                    "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+                    "HOME": str(control),
+                    "XDG_DATA_HOME": str(self.root / "cache/caddy"),
+                    "XDG_CONFIG_HOME": str(control / "caddy-config"),
+                },
+                stdin=subprocess.DEVNULL,
+                stdout=out,
+                stderr=subprocess.STDOUT,
+                start_new_session=True,
+            )
+        _save(self.root, caddy_pid=self.caddy.pid, public_port=port)
+        for _ in range(120):
+            if self.stopping:
+                return
+            if self.caddy.poll() is not None:
+                raise PreviewError("本机静态预览服务提前退出")
+            if _health(port, self.token, self.req.fix):
+                break
+            time.sleep(0.5)
+        else:
+            raise PreviewError("本机静态预览健康检查超时")
+        with db.connect(write=True) as conn:
+            if self.stopping:
+                return
+            self._static_repositories(conn)
+            _mark(self.req.run_id, "ready", url=url, conn=conn)
+        _save(self.root, status="ready", url=url, error="")
+        while not self.stopping and self.caddy.poll() is None:
+            time.sleep(1)
+        if not self.stopping:
+            raise PreviewError("本机静态预览服务意外退出")
+
+    def run(self) -> None:
+        signal.signal(signal.SIGTERM, self._signal)
+        signal.signal(signal.SIGINT, self._signal)
+        result = "failed"
+        try:
+            if self.req.repo.source.is_relative_to(self.root.resolve()):
+                raise PreviewError("拒绝清理位于源码路径内的预览目录")
+            _reset(self.root)
+            _save(
+                self.root,
+                run_id=self.req.run_id,
+                project_id=self.req.project_id,
+                number=self.req.number,
+                kind=self.req.kind,
+                status="starting",
+                supervisor_pid=os.getpid(),
+                token=self.token,
+                commit=self.req.fix,
+                branch=self.req.repo.work_branch,
+                app_pid=0,
+                caddy_pid=0,
+                child_pid=0,
+                codes={},
+            )
+            git_home = self.root / "control/git-home"
+            _private(git_home)
+            if self.req.kind == static.KIND:
+                self._run_static(git_home)
+                result = "stopped"
+                return
+            snapshot(self.req, self.root / "source", git_home)
+            clone_database(
+                db.home(),
+                self.root / "home",
+                self.root / "control",
+                self.req.project_id,
+                self.req.run_id,
+                self.root / "source",
+            )
+            credentials = json.loads(
+                (self.root / "control/credentials.json").read_text()
+            )["codes"]
+            _save(self.root, codes=credentials)
+            (self.root / "control/credentials.json").unlink()
+            node, npm = node_tools()
+            session = self.root / "session"
+            for name in ("home", "tmp"):
+                _private(session / name)
+            profile = isolation.bash_profile(
+                self.root / "source",
+                [],
+                session,
+                cwd=self.root / "source/web",
+            )
+            env = {
+                **isolation.bash_env(session),
+                "PATH": f"{node.parent}:{isolation._agent_path()}",
+                "CI": "true",
+            }
+            writable = [
+                self.root / "source",
+                self.root / "home",
+                self.root / "tmp",
+                self.root / "cache",
+            ]
+            sandbox = [isolation.SANDBOX, "-p", profile]
+            log = self.root / "logs/build.log"
+            for arguments in (
+                (node, npm, "ci", "--no-audit", "--no-fund"),
+                (node, npm, "run", "build"),
+            ):
+                if self.stopping:
+                    result = "stopped"
+                    return
+                self._command(
+                    [*sandbox, *arguments],
+                    self.root / "source/web",
+                    env,
+                    log,
+                )
+            if self.stopping:
+                result = "stopped"
+                return
+            ip = db.lan_ip()
+            if not ip:
+                raise PreviewError("没有可用的局域网 IPv4，无法提供 LAN 预览")
+            backend = _free_port()
+            public = _free_port(ip)
+            config = caddy_config(ip, public, backend)
+            (self.root / "control/Caddyfile").write_text(config)
+            url = f"https://{ip}:{public}"
+            token = self.token
+            app_profile = sandbox_profile(
+                db.home(), Path(sys.prefix), writable, outbound=False
+            )
+            (self.root / "control/app.sb").write_text(app_profile)
+            app_env = {
+                "HOME": str(self.root / "home"),
+                "PATH": "/usr/bin:/bin",
+                "TMPDIR": str(self.root / "tmp"),
+                "PYTHONPATH": str(self.root / "source/src"),
+                "PYTHONNOUSERSITE": "1",
+                "BUGPILOT_HOME": str(self.root / "home"),
+                "BUGPILOT_WEB": str(self.root / "source/web/dist"),
+                "BUGPILOT_LAN_URL": url,
+                "BUGPILOT_SESSION_COOKIE": f"bugpilot_preview_{self.req.run_id}",
+                "BUGPILOT_PREVIEW_ID": token,
+                "BUGPILOT_PREVIEW_COMMIT": self.req.fix,
+            }
+            with (self.root / "logs/app.log").open("ab") as out:
+                self.app = subprocess.Popen(
+                    [
+                        isolation.SANDBOX,
+                        "-p",
+                        app_profile,
+                        sys.executable,
+                        "-P",
+                        "-m",
+                        "bugpilot",
+                        "serve",
+                        "--entry",
+                        "lan",
+                        "--port",
+                        str(backend),
+                    ],
+                    cwd=self.root / "source",
+                    env=app_env,
+                    stdin=subprocess.DEVNULL,
+                    stdout=out,
+                    stderr=subprocess.STDOUT,
+                )
+            _save(
+                self.root,
+                app_pid=self.app.pid,
+                backend_port=backend,
+                public_port=public,
+                url=url,
+            )
+            caddy = shutil.which("caddy")
+            if not caddy:
+                raise PreviewError("找不到已安装的 Caddy")
+            caddy_env = {
+                "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+                "HOME": str(self.root / "control"),
+                "XDG_DATA_HOME": str(db.home() / "caddy/data"),
+                "XDG_CONFIG_HOME": str(self.root / "control/caddy-config"),
+                "XDG_CACHE_HOME": str(self.root / "cache/caddy"),
+            }
+            with (self.root / "logs/caddy.log").open("ab") as out:
+                subprocess.run(
+                    [
+                        caddy,
+                        "validate",
+                        "--config",
+                        str(self.root / "control/Caddyfile"),
+                        "--adapter",
+                        "caddyfile",
+                    ],
+                    env=caddy_env,
+                    stdout=out,
+                    stderr=subprocess.STDOUT,
+                    timeout=30,
+                    check=True,
+                )
+                self.caddy = subprocess.Popen(
+                    [
+                        caddy,
+                        "run",
+                        "--config",
+                        str(self.root / "control/Caddyfile"),
+                        "--adapter",
+                        "caddyfile",
+                    ],
+                    cwd=self.root / "control",
+                    env=caddy_env,
+                    stdin=subprocess.DEVNULL,
+                    stdout=out,
+                    stderr=subprocess.STDOUT,
+                )
+            _save(self.root, caddy_pid=self.caddy.pid)
+            cert = db.home() / "caddy/data/caddy/pki/authorities/local/root.crt"
+            for _ in range(120):
+                if self.app.poll() is not None or self.caddy.poll() is not None:
+                    raise PreviewError("预览应用或 Caddy 提前退出")
+                if (
+                    _health(backend, token, self.req.fix)
+                    and _health(public, token, self.req.fix, cert)
+                    and _health(public, token, self.req.fix, cert, host=ip)
+                ):
+                    break
+                time.sleep(0.5)
+            else:
+                raise PreviewError("预览健康检查超时")
+            _mark(self.req.run_id, "ready", url=url)
+            _save(self.root, status="ready", url=url, error="")
+            result = "ready"
+            while (
+                not self.stopping
+                and self.app.poll() is None
+                and self.caddy.poll() is None
+            ):
+                time.sleep(1)
+            if not self.stopping:
+                raise PreviewError("预览进程意外退出")
+            result = "stopped"
+        except (
+            OSError,
+            sqlite3.Error,
+            subprocess.SubprocessError,
+            repair.RepairError,
+            PreviewError,
+            ValueError,
+        ) as exc:
+            result = "failed"
+            try:
+                _save(self.root, status="failed", error=str(exc)[:2000])
+            except OSError:
+                pass
+            mark_failed(self.req.run_id, str(exc))
+        finally:
+            for process in (self.child, self.app, self.caddy):
+                if process and process.poll() is None:
+                    try:
+                        os.killpg(process.pid, signal.SIGTERM)
+                    except OSError:
+                        process.terminate()
+            for process in (self.child, self.app, self.caddy):
+                if process:
+                    try:
+                        process.wait(timeout=10)
+                    except subprocess.TimeoutExpired:
+                        process.kill()
+            if result == "stopped":
+                _mark(self.req.run_id, "stopped")
+            try:
+                _save(
+                    self.root,
+                    status="stopped" if result == "stopped" else result,
+                    app_pid=0,
+                    caddy_pid=0,
+                    child_pid=0,
+                )
+            except OSError:
+                pass
+            _cleanup(self.root)
+
+
+def run(run_id: int) -> None:
+    parent = _parent()
+    _private(parent)
+    with (parent / "supervisor.lock").open("a") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return
+        Supervisor(request(run_id)).run()
+
+
+def wake(run_id: int) -> subprocess.Popen:
+    log = db.home() / "logs" / "preview-supervisor.log"
+    _private(log.parent)
+    with log.open("ab") as out:
+        return subprocess.Popen(
+            [sys.executable, "-P", "-m", "bugpilot", "preview-worker", str(run_id)],
+            stdin=subprocess.DEVNULL,
+            stdout=out,
+            stderr=subprocess.STDOUT,
+            start_new_session=True,
+        )
+
+
+def stop() -> None:
+    current = state()
+    run_id = current.get("run_id")
+    if not run_id:
+        return
+    pid = current.get("supervisor_pid")
+    if _pid_exists(pid):
+        alive = _supervisor_alive(current)
+        if not alive and current.get("status") in {"starting", "ready"}:
+            raise PreviewError("预览进程标识已变化，请人工核查")
+        if alive:
+            os.killpg(pid, signal.SIGTERM)
+            for _ in range(100):
+                if not _supervisor_alive(current):
+                    break
+                time.sleep(0.1)
+            if _supervisor_alive(current):
+                os.killpg(pid, signal.SIGKILL)
+    current = state() or current
+    for key in ("child_pid", "app_pid", "caddy_pid"):
+        child = current.get(key)
+        if not _pid_exists(child):
+            continue
+        if str(_root()) not in _command(child):
+            raise PreviewError(f"预览子进程 {child} 身份无法确认，请人工核查")
+        try:
+            os.killpg(child, signal.SIGTERM)
+        except OSError:
+            os.kill(child, signal.SIGTERM)
+    for _ in range(50):
+        if not any(
+            _pid_exists(current.get(key))
+            for key in ("child_pid", "app_pid", "caddy_pid")
+        ):
+            break
+        time.sleep(0.1)
+    for key in ("child_pid", "app_pid", "caddy_pid"):
+        child = current.get(key)
+        if _pid_exists(child):
+            os.kill(child, signal.SIGKILL)
+    if current.get("status") in {"starting", "ready"}:
+        _mark(int(run_id), "stopped")
+    _save(_root(), status="stopped", app_pid=0, caddy_pid=0, child_pid=0)
+    _cleanup(_root())

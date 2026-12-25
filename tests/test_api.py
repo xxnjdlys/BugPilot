@@ -1,0 +1,918 @@
+import io
+import json
+import os
+import tempfile
+import time
+import unittest
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+from unittest.mock import patch
+
+import jwt
+from cryptography.hazmat.primitives.asymmetric import rsa
+from fastapi.testclient import TestClient
+from PIL import Image
+
+from bugpilot import db
+from bugpilot.api import create_app
+from bugpilot.models import Cloudflare
+
+
+class ApiTest(unittest.TestCase):
+    def setUp(self):
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.enterContext(patch.dict(os.environ, BUGPILOT_HOME=str(self.root)))
+        self.app = create_app()
+        self.admin = self.client()
+        self.secret = db.admin_code()
+        self.login(self.admin, self.secret)
+        with db.connect(write=True) as conn:
+            for pid in ("A", "B"):
+                repo = dict(
+                    path="/test/" + pid,
+                    name=pid,
+                    branch="main",
+                    stack="Python",
+                    checks=["python -m unittest"],
+                    blockers=[],
+                    guides=[],
+                    managers=[],
+                )
+                conn.execute(
+                    "INSERT INTO projects(id,name,access,root,repos) VALUES(?,?,'lan',?,?)",
+                    (pid, pid, repo["path"], json.dumps([repo])),
+                )
+        self.user = self.client()
+        self.code = self.invite("A", "reporter@example.org")
+        self.uid = self.login(self.user, self.code)["id"]
+        self.bugs = "/api/projects/A/bugs"
+
+    def client(self):
+        return self.enterContext(TestClient(self.app, base_url="http://127.0.0.1"))
+
+    def login(self, client, code):
+        result = client.post("/api/login", json={"code": code})
+        self.assertEqual(result.status_code, 200, result.text)
+        return result.json()
+
+    def invite(self, pid, email=""):
+        data = self.admin.post(
+            f"/api/projects/{pid}/members", json={"name": "测试员", "email": email}
+        )
+        return data.json()["code"]
+
+    def member_uid(self):
+        rows = self.admin.get("/api/projects/A/members").json()
+        return next(m["id"] for m in rows if m["id"] != self.uid)
+
+    def test_admin_can_show_member_code_but_members_cannot(self):
+        code = self.invite("A", "show@example.org")
+        uid = self.member_uid()
+        data = self.admin.get(f"/api/projects/A/members/{uid}/code")
+        self.assertEqual(data.status_code, 200, data.text)
+        self.assertEqual(data.json()["code"], code)
+        self.assertEqual(
+            self.user.get(f"/api/projects/A/members/{uid}/code").status_code, 403
+        )
+        self.assertEqual(
+            self.admin.get(f"/api/projects/A/members/{uid + 999}/code").status_code, 404
+        )
+
+    def test_show_code_reflects_reset_and_flags_rows_without_plaintext(self):
+        self.invite("A", "reset@example.org")
+        uid = self.member_uid()
+        new_code = self.admin.post(f"/api/projects/A/members/{uid}/code").json()["code"]
+        self.assertEqual(
+            self.admin.get(f"/api/projects/A/members/{uid}/code").json()["code"],
+            new_code,
+        )
+        with db.connect(write=True) as conn:
+            conn.execute("UPDATE users SET code='' WHERE id=?", (uid,))
+        self.assertEqual(
+            self.admin.get(f"/api/projects/A/members/{uid}/code").json()["code"], ""
+        )
+
+    def upload(self, url):
+        image = io.BytesIO()
+        Image.new("RGB", (20, 10), "blue").save(image, format="PNG")
+        return self.user.post(
+            url, files={"file": ("../other.png", image.getvalue())}
+        ).json()["id"]
+
+    def test_both_links_and_access_sync_are_limited_to_the_saved_project_scope(self):
+        cf = Cloudflare(
+            team="sample",
+            aud="b" * 64,
+            hostname="bugpilot-123456abcdef.test.workers.dev",
+            admin_email="admin@example.org",
+        )
+        path = "/api/projects/A"
+        self.enterContext(patch.dict(os.environ, BUGPILOT_LAN_IP="192.168.1.42"))
+        sync = self.enterContext(patch("bugpilot.site.allow_member"))
+        with db.connect(write=True) as conn:
+            db.save_setting(conn, "cloudflare", cf.model_dump_json())
+            db.save_setting(conn, "site_host", cf.hostname)
+        local = "https://192.168.1.42:8443/p/A"
+        self.assertEqual(self.admin.get(path).json()["url"], local)
+        self.invite("A", "local@example.org")
+        both = self.admin.patch(path, json={"access": "both"}).json()
+        self.assertEqual(both["lan_url"], local)
+        self.assertEqual(both["url"], f"https://{cf.hostname}/p/A")
+        self.assertIsNone(self.user.get(path).json().get("lan_url"))
+        self.invite("A")
+        self.assertEqual(
+            self.user.post(
+                path + "/members", json={"name": "test", "email": "test@example.org"}
+            ).status_code,
+            403,
+        )
+        sync.assert_not_called()
+
+        def ensure_committed(config, address):
+            with db.connect(write=True) as conn:
+                self.assertIsNotNone(
+                    conn.execute(
+                        "SELECT 1 FROM users WHERE email=?", (address,)
+                    ).fetchone()
+                )
+
+        sync.side_effect = ensure_committed
+        result = self.admin.post(
+            path + "/members", json={"name": "test", "email": "Reader@Example.org"}
+        ).json()
+        self.assertEqual(result["access_sync"], "synced")
+        self.assertTrue(result["code"])
+        sync.assert_called_once_with(cf, "reader@example.org")
+        self.assertEqual(
+            self.admin.patch(path, json={"access": "lan"}).json()["url"], local
+        )
+        self.invite("A", "local2@example.org")
+        self.assertEqual(sync.call_count, 1)
+
+    def test_access_sync_failure_or_manual_setup_keeps_the_invitation(self):
+        cf = Cloudflare(
+            team="sample",
+            aud="b" * 64,
+            hostname="bugs.example.org",
+            admin_email="admin@example.org",
+        )
+        with db.connect(write=True) as conn:
+            db.save_setting(conn, "cloudflare", cf.model_dump_json())
+            conn.execute("UPDATE projects SET access='both' WHERE id='A'")
+        sync = self.enterContext(
+            patch(
+                "bugpilot.site.allow_member",
+                side_effect=RuntimeError("private-fixture"),
+            )
+        )
+        path = "/api/projects/A/members"
+        body = {"name": "test", "email": "test@example.org"}
+        self.assertEqual(
+            self.admin.post(path, json=body).json()["access_sync"], "manual"
+        )
+        sync.assert_not_called()
+        with db.connect(write=True) as conn:
+            db.save_setting(conn, "site_host", cf.hostname)
+        result = self.admin.post(path, json=body)
+        self.assertEqual(result.status_code, 200)
+        self.assertNotIn("private-fixture", result.text)
+        self.assertEqual(result.json()["access_sync"], "failed")
+        self.assertEqual(
+            self.login(self.client(), result.json()["code"])["name"], "test"
+        )
+
+    def test_session_membership_and_uploads_are_isolated(self):
+        self.assertEqual(self.client().get(self.bugs).status_code, 401)
+        self.assertEqual(
+            self.user.post(self.bugs, json={"description": " "}).status_code, 422
+        )
+        self.assertEqual(
+            self.user.post(
+                self.bugs, json={"description": "x", "status": "modified"}
+            ).status_code,
+            422,
+        )
+        self.assertEqual(self.user.get("/api/projects/B").status_code, 404)
+        self.assertEqual(self.user.get("/api/repos").status_code, 403)
+        self.assertEqual(self.user.get("/api/projects").json()[0]["repos"], [])
+        self.assertEqual(self.user.get("/api/projects/A/members").status_code, 403)
+        self.assertEqual(
+            self.user.patch("/api/projects/A", json={"enabled": False}).status_code, 403
+        )
+        self.assertEqual(
+            self.admin.patch(
+                "/api/projects/A", json={"repo_paths": ["/test/A", "/tmp/new"]}
+            ).status_code,
+            409,
+        )
+        with patch("bugpilot.detect.branches", return_value=["main"]):
+            self.assertEqual(
+                self.admin.patch(
+                    "/api/projects/A",
+                    json={
+                        "repo_paths": ["/test/A", "/test/B"],
+                        "model_data_paths": ["/test/B"],
+                        "shared_repos": {"/test/B": ["B"]},
+                    },
+                ).status_code,
+                200,
+            )
+        self.assertEqual(len(self.admin.get("/api/projects/A").json()["repos"]), 2)
+        self.assertEqual(
+            self.user.post(self.bugs, json={"description": "输入法遮挡"}).json()[
+                "number"
+            ],
+            1,
+        )
+        self.assertEqual(
+            self.admin.post(
+                "/api/projects/B/bugs", json={"description": "崩溃"}
+            ).json()["number"],
+            1,
+        )
+        self.assertEqual(
+            self.user.post(self.bugs + "/1/comments", json={"text": "iOS"}).status_code,
+            200,
+        )
+        path = self.bugs + "/1/attachments"
+        self.assertEqual(
+            self.user.post(path, files={"file": ("x.png", b"<svg/>")}).status_code, 422
+        )
+        aid = self.upload(path)
+        file = f"/api/attachments/{aid}"
+        self.assertEqual(self.user.get(file).headers["content-type"], "image/png")
+        outside = self.client()
+        self.login(outside, self.invite("B"))
+        self.assertEqual(outside.get(file).status_code, 404)
+        self.assertEqual(outside.get(self.bugs + "/1").status_code, 404)
+        self.assertEqual(
+            [e["kind"] for e in self.user.get(self.bugs + "/1").json()["events"]],
+            ["created", "comment", "attachment"],
+        )
+        self.assertEqual(
+            self.admin.delete(f"/api/projects/A/members/{self.uid}").status_code, 200
+        )
+        self.assertEqual(self.user.get(file).status_code, 401)
+        self.assertEqual(
+            self.user.post("/api/login", json={"code": self.code}).status_code, 401
+        )
+
+    def modified_issue(self):
+        result = self.user.post(self.bugs, json={"description": "复测时检查列表刷新"})
+        self.assertEqual(result.status_code, 200, result.text)
+        number = result.json()["number"]
+        self.record_fix(number, 1)
+        return number, f"{self.bugs}/{number}"
+
+    def record_fix(self, number, round_number):
+        with db.connect(write=True) as conn:
+            conn.execute(
+                "UPDATE bugs SET status='modified' WHERE project_id='A' AND number=?",
+                (number,),
+            )
+            conn.execute(
+                "INSERT INTO runs(project_id,number,stage,result,started_at,heartbeat,branch,commits) "
+                "VALUES('A',?,'agent','modified',?,1,?,?)",
+                (
+                    number,
+                    db.now(),
+                    f"bugpilot/bug-A-{round_number}",
+                    json.dumps(["a" * 40]),
+                ),
+            )
+
+    def test_same_name_retest_rejects_old_close_and_reopen(self):
+        number, detail = self.modified_issue()
+        url = detail + "/transition"
+        release = {"action": "release", "version": "1.4.2-beta.1"}
+        first = self.admin.post(url, json=release)
+        self.assertEqual(first.status_code, 200, first.text)
+        first_view = self.user.get(detail).json()["preview"]
+        first_id = first_view["acceptance_run_id"]
+        self.assertIsInstance(first_id, int)
+        self.assertFalse(first_view["merge_on_close"])
+        # 旧客户端不传运行编号，保持原有打回行为。
+        self.assertEqual(
+            self.user.post(url, json={"action": "reopen"}).status_code, 200
+        )
+        self.record_fix(number, 2)
+        second = self.admin.post(url, json=release)
+        self.assertEqual(second.status_code, 200, second.text)
+        self.assertEqual(first.json()["test_version"], second.json()["test_version"])
+        with db.connect(write=True) as conn:
+            conn.execute("UPDATE projects SET auto_merge=1 WHERE id='A'")
+        current = self.user.get(detail).json()
+        current_id = current["preview"]["acceptance_run_id"]
+        self.assertGreater(current_id, first_id)
+        self.assertTrue(current["preview"]["merge_on_close"])
+        with patch("bugpilot.worker.wake_requests") as wake:
+            for action, run_id in (
+                ("close", first_id),
+                ("reopen", first_id),
+                ("close", None),
+            ):
+                with self.subTest(action=action, run_id=run_id):
+                    stale = self.user.post(
+                        url, json={"action": action, "expected_run_id": run_id}
+                    )
+                    self.assertEqual(stale.status_code, 409, stale.text)
+                    self.assertIn("复测版本已变化", stale.json()["detail"])
+                    self.assertEqual(self.user.get(detail).json(), current)
+            wake.assert_not_called()
+            closed = self.user.post(
+                url, json={"action": "close", "expected_run_id": current_id}
+            )
+            self.assertEqual(closed.status_code, 200, closed.text)
+            self.assertEqual(closed.json()["status"], "closed")
+            wake.assert_called_once()
+        self.assertIsNone(self.user.get(detail).json()["preview"]["acceptance_run_id"])
+
+    def test_replaced_web_preview_rejects_old_close_reopen_and_stop(self):
+        number, detail = self.modified_issue()
+        url = detail + "/transition"
+
+        def ready_preview():
+            with db.connect(write=True) as conn:
+                run_id = conn.execute(
+                    "INSERT INTO runs(project_id,number,stage,result,started_at,heartbeat,branch,commits) "
+                    "VALUES('A',?,'preview','ready',?,1,'bugpilot/bug-A-1',?)",
+                    (number, db.now(), json.dumps(["a" * 40])),
+                ).lastrowid
+                conn.execute(
+                    "UPDATE bugs SET status='retest',test_version=? WHERE project_id='A' AND number=?",
+                    (f"Preview run #{run_id}", number),
+                )
+            return run_id
+
+        with patch("bugpilot.preview.stop") as stop:
+            first_id = ready_preview()
+            first = self.user.get(detail).json()["preview"]
+            self.assertEqual(first["acceptance_run_id"], first_id)
+            stopped = self.admin.post(
+                url, json={"action": "stop_preview", "expected_run_id": first_id}
+            )
+            self.assertEqual(stopped.status_code, 200, stopped.text)
+            stop.assert_called_once()
+            stop.reset_mock()
+            current_id = ready_preview()
+            current = self.user.get(detail).json()
+            self.assertEqual(current["preview"]["acceptance_run_id"], current_id)
+            for action, client in (
+                ("close", self.user),
+                ("reopen", self.user),
+                ("stop_preview", self.admin),
+            ):
+                with self.subTest(action=action):
+                    stale = client.post(
+                        url, json={"action": action, "expected_run_id": first_id}
+                    )
+                    self.assertEqual(stale.status_code, 409, stale.text)
+                    self.assertIn("已变化", stale.json()["detail"])
+                    self.assertEqual(self.user.get(detail).json(), current)
+            stop.assert_not_called()
+            reopened = self.user.post(
+                url, json={"action": "reopen", "expected_run_id": current_id}
+            )
+            self.assertEqual(reopened.status_code, 200, reopened.text)
+            self.assertEqual(reopened.json()["status"], "pending")
+            stop.assert_called_once()
+
+    def test_unbound_retest_can_close_with_explicit_null(self):
+        issue = self.user.post(self.bugs, json={"description": "历史测试版本"}).json()
+        detail = f"{self.bugs}/{issue['number']}"
+        url = detail + "/transition"
+        with db.connect(write=True) as conn:
+            conn.execute(
+                "UPDATE bugs SET status='retest',test_version='manual-build' WHERE project_id='A' AND number=?",
+                (issue["number"],),
+            )
+        self.assertIsNone(self.user.get(detail).json()["preview"]["acceptance_run_id"])
+        invalid = self.user.post(url, json={"action": "close", "expected_run_id": True})
+        self.assertEqual(invalid.status_code, 422, invalid.text)
+        closed = self.user.post(url, json={"action": "close", "expected_run_id": None})
+        self.assertEqual(closed.status_code, 200, closed.text)
+        self.assertEqual(closed.json()["status"], "closed")
+
+    def test_reset_member_code_keeps_identity_and_revokes_old_code(self):
+        path = f"/api/projects/A/members/{self.uid}/code"
+        number = self.user.post(self.bugs, json={"description": "旧码提交"}).json()[
+            "number"
+        ]
+        transition = f"{self.bugs}/{number}/transition"
+        self.assertEqual(
+            self.admin.post(transition, json={"action": "more"}).status_code, 200
+        )
+        other = self.client()
+        other_id = self.login(other, self.invite("A"))["id"]
+        self.assertEqual(self.user.post(path).status_code, 403)
+        self.assertEqual(
+            self.admin.post(f"/api/projects/B/members/{self.uid}/code").status_code,
+            404,
+        )
+        fresh = self.admin.post(path)
+        self.assertEqual(fresh.status_code, 200, fresh.text)
+        code = fresh.json()["code"]
+        self.assertNotEqual(code, self.code)
+        self.assertEqual(self.user.get(self.bugs).status_code, 401)
+        self.assertEqual(
+            self.client().post("/api/login", json={"code": self.code}).status_code,
+            401,
+        )
+        self.assertEqual(other.get("/api/projects/A").status_code, 200)
+        renewed = self.client()
+        self.assertEqual(self.login(renewed, code)["id"], self.uid)
+        self.assertEqual(
+            other.post(transition, json={"action": "retry"}).status_code, 403
+        )
+        self.assertEqual(
+            renewed.post(transition, json={"action": "retry"}).json()["status"],
+            "pending",
+        )
+        self.assertCountEqual(
+            [m["id"] for m in self.admin.get("/api/projects/A/members").json()],
+            [self.uid, other_id],
+        )
+
+    def test_delete_project_removes_history_and_revokes_only_its_members(self):
+        report = self.user.post(self.bugs, json={"description": "登录后白屏"}).json()
+        aid = self.upload(f"{self.bugs}/{report['number']}/attachments")
+        shared_code = self.invite("A")
+        shared = self.client()
+        self.login(shared, shared_code)
+        stamp = db.now()
+        with db.connect(write=True) as conn:
+            conn.execute("INSERT INTO members VALUES('B',?)", (self.uid,))
+            file = (
+                db.home()
+                / "attachments"
+                / conn.execute(
+                    "SELECT filename FROM attachments WHERE id=?", (aid,)
+                ).fetchone()[0]
+            )
+            conn.execute(
+                "INSERT INTO runs(project_id,number,stage,result,started_at,heartbeat,finished_at,branch) "
+                "VALUES('A',?,'commit','manual',?,1,?,'bugpilot/bug-A-1')",
+                (report["number"], stamp, stamp),
+            )
+            conn.execute(
+                "INSERT INTO run_requests(project_id,created_at) VALUES('A',?)",
+                (stamp,),
+            )
+        qr = db.home() / "qr" / "A.png"
+        qr.parent.mkdir(mode=0o700, exist_ok=True)
+        qr.write_bytes(b"png")
+        self.user.post("/api/projects/B/bugs", json={"description": "崩溃"})
+        # A removed member stays as the reporter of another project's bug.
+        self.admin.delete(f"/api/projects/B/members/{self.uid}")
+        self.login(self.user, self.code)
+        self.assertEqual(self.user.delete("/api/projects/A").status_code, 403)
+        self.assertEqual(self.admin.delete("/api/projects/C").status_code, 404)
+        with db.connect(write=True) as conn:
+            conn.execute(
+                "INSERT INTO runs(project_id,number,stage,started_at,heartbeat,branch) "
+                "VALUES('A',?,'codex',?,?,'bugpilot/bug-A-2')",
+                (report["number"], stamp, int(time.time())),
+            )
+        busy = self.admin.delete("/api/projects/A")
+        self.assertEqual(busy.status_code, 409)
+        self.assertIn("请结束后再删除项目", busy.json()["detail"])
+        self.assertEqual(self.admin.get("/api/projects/A").status_code, 200)
+        with db.connect(write=True) as conn:
+            conn.execute("UPDATE runs SET result='manual' WHERE result='running'")
+
+        self.assertEqual(self.admin.delete("/api/projects/A").status_code, 200)
+        self.assertEqual(
+            [p["id"] for p in self.admin.get("/api/projects").json()], ["B"]
+        )
+        self.assertEqual(self.admin.get("/api/projects/A").status_code, 404)
+        self.assertFalse(file.exists())
+        self.assertFalse(qr.exists())
+        with db.connect() as conn:
+            for table in (
+                "bugs",
+                "events",
+                "runs",
+                "attachments",
+                "members",
+                "run_requests",
+            ):
+                self.assertEqual(
+                    conn.execute(
+                        f"SELECT count(*) FROM {table} WHERE project_id='A'"
+                    ).fetchone()[0],
+                    0,
+                )
+            self.assertEqual(
+                conn.execute(
+                    "SELECT reporter_id FROM bugs WHERE project_id='B'"
+                ).fetchone()[0],
+                self.uid,
+            )
+            self.assertEqual(
+                conn.execute("SELECT count(*) FROM sessions").fetchone()[0], 1
+            )
+            self.assertEqual(
+                conn.execute("SELECT count(*) FROM users WHERE admin=0").fetchone()[0],
+                1,
+            )
+
+        self.assertEqual(self.user.get("/api/projects").status_code, 401)
+        self.assertEqual(shared.get("/api/projects").status_code, 401)
+        for code in (self.code, shared_code):
+            self.assertEqual(
+                self.client().post("/api/login", json={"code": code}).status_code, 401
+            )
+
+    def test_csrf_logout_and_code_rotation(self):
+        self.assertEqual(
+            self.user.post(
+                self.bugs,
+                json={"description": "x"},
+                headers={"origin": "https://outside.example"},
+            ).status_code,
+            403,
+        )
+        self.assertEqual(
+            self.user.get(
+                self.bugs, headers={"host": "external.example.org"}
+            ).status_code,
+            403,
+        )
+        self.assertEqual(self.user.post("/api/logout").status_code, 200)
+        self.assertIsNone(self.user.get("/api/me").json())
+        self.assertEqual(self.user.get("/api/projects").status_code, 401)
+        new = db.admin_code(rotate=True)
+        self.assertEqual(self.admin.get("/api/me").status_code, 401)
+        self.assertEqual(
+            self.admin.post("/api/login", json={"code": self.secret}).status_code, 401
+        )
+        self.assertTrue(self.login(self.admin, new)["admin"])
+        with db.connect() as conn:
+            self.assertEqual(conn.execute("PRAGMA journal_mode").fetchone()[0], "wal")
+        # 邀请码按管理员要求明文存储以便随时查看（见 docs/ARCHITECTURE.md 邀请码说明），轮换后立即可读。
+        self.assertEqual(db.admin_identity()[1], new)
+
+    def test_repo_changes_bind_consent_branch_and_auto_merge(self):
+        url = "/api/projects/A"
+        body = {"repo_paths": ["/test/A", "/test/B"]}
+        with db.connect(write=True) as conn:
+            conn.execute(
+                "UPDATE projects SET auto_merge=1,main_branch='release' WHERE id='A'"
+            )
+            conn.execute("UPDATE projects SET enabled=0 WHERE id='B'")
+        self.assertEqual(self.admin.patch(url, json=body).status_code, 409)
+        body["model_data_paths"] = ["/test/B"]
+        self.assertEqual(self.admin.patch(url, json=body).status_code, 409)
+        body["shared_repos"] = {"/test/B": ["wrong"]}
+        self.assertEqual(self.admin.patch(url, json=body).status_code, 409)
+        body["shared_repos"] = {"/test/B": ["B"]}
+        with patch("bugpilot.detect.branches", return_value=["main"]):
+            self.assertEqual(self.admin.patch(url, json=body).status_code, 409)
+        with patch("bugpilot.detect.branches", return_value=["main", "release"]):
+            result = self.admin.patch(url, json=body)
+            self.assertEqual(result.status_code, 200, result.text)
+            self.assertEqual(
+                [r["branch"] for r in result.json()["repos"]], ["release", "release"]
+            )
+            self.assertFalse(result.json()["auto_merge"])
+            self.assertEqual(
+                self.admin.patch(url, json={"auto_merge": True}).status_code, 409
+            )
+            self.assertFalse(
+                self.admin.patch(url, json={"repo_paths": ["/test/A"]}).json()[
+                    "auto_merge"
+                ]
+            )
+        self.assertFalse(self.admin.get("/api/projects/B").json()["enabled"])
+
+    def test_first_run_hint_is_local_only_and_legacy_admin_is_not_a_new_install(self):
+        with patch.dict(os.environ, BUGPILOT_HOME=str(self.root / "empty")):
+            app = create_app()
+
+            def needs_setup(host="127.0.0.1", client="127.0.0.1", headers=None):
+                with TestClient(
+                    app, base_url="http://" + host, client=(client, 50000)
+                ) as http:
+                    response = http.get("/api/me", headers=headers or {})
+                    self.assertEqual(response.status_code, 200)
+                    self.assertIsNone(response.json())
+                    self.assertIn("no-store", response.headers["cache-control"])
+                    return response.headers.get("X-BugPilot-First-Run")
+
+            self.assertEqual(needs_setup(), "1")
+            self.assertEqual(needs_setup(headers={"X-Forwarded-For": "127.0.0.1"}), "1")
+            self.assertIsNone(
+                needs_setup(headers={"X-Forwarded-For": "127.0.0.1, 192.168.1.55"})
+            )
+            self.assertIsNone(
+                needs_setup(headers={"X-Forwarded-Host": "192.168.1.20:8443"})
+            )
+            from bugpilot.security import session_cookie
+
+            with TestClient(
+                app, base_url="http://127.0.0.1", client=("127.0.0.1", 50000)
+            ) as http:
+                http.cookies.set(session_cookie(), "expired")
+                stale = http.get("/api/me")
+                self.assertEqual(stale.status_code, 200)
+                self.assertIsNone(stale.json())
+                self.assertEqual(stale.headers.get("X-BugPilot-First-Run"), "1")
+                db.admin_code()
+                self.assertEqual(http.get("/api/me").status_code, 401)
+                with db.connect(write=True) as conn:
+                    conn.execute("DELETE FROM users WHERE admin=1")
+            self.assertIsNone(needs_setup("192.168.1.10"))
+            self.assertIsNone(needs_setup(client="192.168.1.20"))
+            with patch.object(app.state, "preview_id", "preview"):
+                self.assertIsNone(needs_setup())
+            db.admin_code()
+            self.assertIsNone(needs_setup())
+            with db.connect(write=True) as conn:
+                conn.execute("UPDATE users SET code='' WHERE admin=1")
+            self.assertFalse(db.admin_initialized())
+            self.assertIsNone(needs_setup())
+            with self.assertRaisesRegex(ValueError, "管理员已存在"):
+                db.admin_code()
+
+    def test_disabling_preview_and_adding_repo_in_same_patch_succeeds(self):
+        with db.connect(write=True) as conn:
+            conn.execute(
+                "INSERT INTO build_configs(project_id,platform,enabled,auto_build,"
+                "package_name,cert_sha256,command,updated_at) "
+                "VALUES('A','android',1,0,'com.example.a','aa','[]',?)",
+                (db.now(),),
+            )
+        with patch("bugpilot.detect.branches", return_value=["main"]):
+            # Still enabled -> rejected
+            self.assertEqual(
+                self.admin.patch(
+                    "/api/projects/A",
+                    json={
+                        "repo_paths": ["/test/A", "/test/B"],
+                        "model_data_paths": ["/test/B"],
+                        "shared_repos": {"/test/B": ["B"]},
+                    },
+                ).status_code,
+                409,
+            )
+            # Disabling Android preview and adding repo in the same save -> succeeds
+            resp = self.admin.patch(
+                "/api/projects/A",
+                json={
+                    "android_enabled": False,
+                    "repo_paths": ["/test/A", "/test/B"],
+                    "model_data_paths": ["/test/B"],
+                    "shared_repos": {"/test/B": ["B"]},
+                },
+            )
+            self.assertEqual(resp.status_code, 200, resp.text)
+            self.assertEqual(len(resp.json()["repos"]), 2)
+            self.assertFalse(resp.json()["android"]["enabled"])
+
+    def test_simultaneous_first_start_and_rejected_database_link(self):
+        with patch.dict(os.environ, BUGPILOT_HOME=str(self.root / "parallel")):
+            with ThreadPoolExecutor(max_workers=8) as pool:
+                list(pool.map(lambda _: db.setup(), range(16)))
+            with db.connect() as conn:
+                self.assertEqual(conn.execute("PRAGMA quick_check").fetchone()[0], "ok")
+        with patch.dict(os.environ, BUGPILOT_HOME=str(self.root / "unsafe")):
+            db.home().mkdir(mode=0o700)
+            target = self.root / "outside.txt"
+            target.write_text("untouched")
+            (db.home() / "bugpilot.sqlite3").symlink_to(target)
+            with self.assertRaises(ValueError):
+                db.setup()
+            self.assertEqual(target.read_text(), "untouched")
+
+    def test_concurrent_numbering_and_review_permissions(self):
+        with ThreadPoolExecutor(max_workers=6) as pool:
+            reports = list(
+                pool.map(
+                    lambda i: self.user.post(
+                        self.bugs, json={"description": str(i)}
+                    ).json(),
+                    range(10),
+                )
+            )
+        self.assertEqual(sorted(r["number"] for r in reports), list(range(1, 11)))
+        path = self.bugs + "/1/transition"
+        other = self.client()
+        self.login(other, self.invite("A"))
+        self.assertEqual(
+            self.admin.post(
+                path, json={"action": "release", "version": "1"}
+            ).status_code,
+            409,
+        )
+        self.assertEqual(
+            self.admin.post(path, json={"action": "more"}).json()["status"], "more"
+        )
+        self.assertEqual(other.post(path, json={"action": "retry"}).status_code, 403)
+        self.assertEqual(
+            self.user.post(path, json={"action": "retry"}).json()["status"], "pending"
+        )
+        self.assertEqual(
+            self.admin.post(path, json={"action": "manual"}).json()["status"], "manual"
+        )
+        self.assertEqual(
+            self.user.post(path, json={"action": "retry"}).status_code, 403
+        )
+        with db.connect(write=True) as conn:
+            conn.execute("UPDATE bugs SET status='modified' WHERE number=1")
+        self.assertEqual(
+            self.user.post(path, json={"action": "release"}).status_code, 403
+        )
+        self.assertEqual(
+            self.admin.post(path, json={"action": "release"}).status_code, 422
+        )
+        self.assertEqual(
+            self.admin.post(path, json={"action": "release", "version": "1.1"}).json()[
+                "status"
+            ],
+            "retest",
+        )
+        self.assertEqual(other.post(path, json={"action": "close"}).status_code, 403)
+        reopened = self.user.post(
+            path, json={"action": "reopen", "text": "仍存在"}
+        ).json()
+        self.assertEqual(
+            (reopened["status"], reopened["number"], reopened["test_version"]),
+            ("pending", 1, ""),
+        )
+
+    def test_preview_cookie_and_health_do_not_replace_main_session(self):
+        with patch.dict(
+            os.environ,
+            {
+                "BUGPILOT_SESSION_COOKIE": "bugpilot_preview_test",
+                "BUGPILOT_PREVIEW_ID": "preview-token",
+                "BUGPILOT_PREVIEW_COMMIT": "a" * 40,
+                "BUGPILOT_LAN_URL": "https://192.168.1.8:9443",
+            },
+        ):
+            app = create_app()
+            client = self.enterContext(
+                TestClient(app, base_url="https://192.168.1.8:9443")
+            )
+            login = client.post("/api/login", json={"code": self.secret})
+            self.assertEqual(login.status_code, 200, login.text)
+            self.assertTrue(login.json()["preview"])
+            self.assertIsNotNone(client.cookies.get("bugpilot_preview_test"))
+            self.assertIsNone(client.cookies.get("bugpilot"))
+            self.assertTrue(client.get("/api/me").json()["preview"])
+            health = client.get("/healthz").json()
+            self.assertEqual(health["preview_id"], "preview-token")
+            self.assertEqual(health["preview_commit"], "a" * 40)
+            self.assertEqual(db.lan_url(), "https://192.168.1.8:9443")
+        main = self.admin.get("/api/me")
+        self.assertEqual(main.status_code, 200, main.text)
+        self.assertFalse(main.json()["preview"])
+
+    def test_external_rs256_audience_identity_and_lan_boundary(self):
+        cf = Cloudflare(
+            team="test",
+            aud="a" * 64,
+            hostname="bugs.example.org",
+            admin_email="admin@example.org",
+        )
+        outside = self.enterContext(
+            TestClient(create_app("external"), base_url="https://" + cf.hostname)
+        )
+        self.assertEqual(outside.get("/api/me").status_code, 403)
+        self.assertEqual(
+            self.admin.patch("/api/projects/A", json={"access": "both"}).status_code,
+            409,
+        )
+        with db.connect(write=True) as conn:
+            db.save_setting(conn, "cloudflare", cf.model_dump_json())
+        self.assertEqual(
+            self.admin.patch("/api/projects/A", json={"access": "both"}).status_code,
+            200,
+        )
+        self.assertEqual(
+            self.admin.patch(
+                "/api/projects/A", json={"repo_paths": ["/test/A", "/test/B"]}
+            ).status_code,
+            409,
+        )
+        self.assertEqual(
+            self.admin.patch(
+                "/api/projects/B", json={"repo_paths": ["/test/B", "/test/A"]}
+            ).status_code,
+            409,
+        )
+        private_key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+        key_client = self.enterContext(patch("bugpilot.security.keys"))
+        key_client.return_value.get_signing_key_from_jwt.return_value.key = (
+            private_key.public_key()
+        )
+        claims = dict(
+            email="reporter@example.org",
+            sub="test-id",
+            iss="https://test.cloudflareaccess.com",
+            iat=int(time.time()),
+            exp=int(time.time()) + 300,
+            aud=cf.aud,
+        )
+
+        def identity(**override):
+            token = jwt.encode(
+                claims | override,
+                private_key,
+                algorithm="RS256",
+                headers={"kid": "test"},
+            )
+            outside.headers["cf-access-jwt-assertion"] = token
+
+        for bad in (
+            {"aud": "wrong"},
+            {"iss": "https://other"},
+            {"exp": 1},
+            {"email": "someone@example.org"},
+        ):
+            identity(**bad)
+            self.assertEqual(
+                outside.post("/api/login", json={"code": self.code}).status_code, 403
+            )
+        identity()
+        self.login(outside, self.code)
+        self.assertEqual(
+            outside.post(self.bugs, json={"description": "外网报告"}).json()["status"],
+            "pending",
+        )
+        aid = self.upload(self.bugs + "/1/attachments")
+        file = f"/api/attachments/{aid}"
+        self.assertEqual(outside.get(file).status_code, 200)
+        identity(email="admin@example.org")
+        self.assertEqual(outside.get(file).status_code, 403)
+        self.login(outside, self.secret)
+        self.assertEqual([p["id"] for p in outside.get("/api/projects").json()], ["A"])
+        self.assertEqual(outside.get("/api/projects/B").status_code, 404)
+        self.assertEqual(
+            outside.patch("/api/projects/B", json={"access": "both"}).status_code, 404
+        )
+        self.admin.patch("/api/projects/A", json={"access": "lan"})
+        self.assertEqual(outside.get(file).status_code, 404)
+        self.assertEqual(outside.get(self.bugs).status_code, 404)
+        self.assertEqual(self.user.get(file).status_code, 200)
+
+    def test_agent_verified_repository_stays_enabled_and_hides_reasons_from_members(
+        self,
+    ):
+        with db.connect(write=True) as conn:
+            repo = {
+                **json.loads(
+                    conn.execute("SELECT repos FROM projects WHERE id='A'").fetchone()[
+                        0
+                    ]
+                )[0],
+                "verify": "agent",
+                "checks": [],
+                "unverified": ["工作树缺少可本地使用的 node_modules"],
+            }
+            conn.execute(
+                "UPDATE projects SET repos=? WHERE id='A'", (json.dumps([repo]),)
+            )
+        project = self.admin.get("/api/projects/A").json()
+        self.assertEqual(
+            (project["enabled"], project["blockers"], project["repos"][0]["verify"]),
+            (True, [], "agent"),
+        )
+        self.assertEqual(
+            project["unverified"], ["A: 工作树缺少可本地使用的 node_modules"]
+        )
+        member = self.user.get("/api/projects/A").json()
+        self.assertEqual(
+            (member["enabled"], member["repos"], member["unverified"]),
+            (True, [], ["此项目由 Agent 自行验证，BugPilot 不做独立验证"]),
+        )
+        self.assertEqual(
+            self.admin.patch("/api/projects/A", json={"enabled": True}).status_code, 200
+        )
+
+    def test_default_agent_repository_stays_visible_to_members_without_reasons(self):
+        with db.connect(write=True) as conn:
+            repo = {
+                **json.loads(
+                    conn.execute("SELECT repos FROM projects WHERE id='A'").fetchone()[
+                        0
+                    ]
+                )[0],
+                "verify": "agent",
+                "checks": [],
+                "unverified": [],
+            }
+            conn.execute(
+                "UPDATE projects SET repos=? WHERE id='A'", (json.dumps([repo]),)
+            )
+        project = self.admin.get("/api/projects/A").json()
+        self.assertEqual(
+            (project["enabled"], project["blockers"], project["unverified"]),
+            (True, [], []),
+        )
+        self.assertEqual(project["repos"][0]["verify"], "agent")
+        member = self.user.get("/api/projects/A").json()
+        self.assertEqual(
+            (member["enabled"], member["repos"], member["unverified"]),
+            (True, [], ["此项目由 Agent 自行验证，BugPilot 不做独立验证"]),
+        )

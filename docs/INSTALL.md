@@ -1,0 +1,310 @@
+# 在 macOS 安装 BugPilot
+
+每台 Mac 的每个登录用户安装一次，多个项目共用。安装器不登记项目，不更改系统证书信任、其他 Caddy 实例或公网设置。使用编程助手时从 [AI 接入指南](../get-started.md) 开始。手动操作可先完成本节和[管理员登录](#管理员登录)，再回到 [README 登记项目](../README.md#手工快速上手)。
+
+## 准备和安装
+
+### 检查环境
+
+在 Apple Silicon 或 Intel Mac 的普通用户桌面会话中操作，不用 `sudo`。运行 `uname -s` 应看到 `Darwin`，`id -u` 应非零。下面两项都应成功。纯 SSH 无桌面会话、缺少系统沙箱或其他平台请停止安装。
+
+```sh
+/bin/launchctl print "gui/$(id -u)" >/dev/null
+test -x /usr/bin/sandbox-exec
+```
+
+| 用途 | 需要通过的检查 | 缺失时 |
+| --- | --- | --- |
+| 仓库管理 | `xcode-select -p`、`git --version` | 用户在本机运行 `xcode-select --install`，安装完成后重试 |
+| 安装器和服务 | `python3.13 --version` 为 3.13.x，`caddy version` 为 2.x | 可用 `brew install python@3.13`、`brew install caddy`。已有 pyenv 时可用 `pyenv install 3.13.13`，初始化后在当前 shell 执行 `pyenv shell 3.13.13` |
+| 源码构建、Pi | `node -v` 满足 `>=24.20.0 <25`，`npm -v` 可用 | 复用兼容环境或按下文用 n 选择版本 |
+| 自动修复 | `fd --version`、`pi --version` | `brew install fd`，Pi 安装见下文。缺少模型登录不影响服务安装 |
+
+安装器不会代装工具。使用 `brew` 前先确认 `brew --version` 可用，否则按 Homebrew 官方说明准备或选用已有工具。无需为已满足的依赖更换管理器。安装和构建请在业务仓库外进行。
+
+**使用 n 时**，先设置 `export N_PREFIX="$HOME/.n"`。若缺 n，可用 `brew install n`。缓存里缺所需版本才运行 `n download 24.20.0`，再用 `n exec 24.20.0 node -v` 确认。后续 `npm` 命令也用 `n exec 24.20.0 npm …`，保留全局默认版本。若 Pi 尚未安装，使用 `n exec 24.20.0 npm install --global --prefix "$HOME/.n" @earendil-works/pi-coding-agent`，再运行 `n exec 24.20.0 "$HOME/.n/bin/pi" --version`。其他兼容环境可用 `npm install -g @earendil-works/pi-coding-agent`。
+
+### 选择安装来源
+
+- **预构建发行包**已含前端。将可信版本的 `bugpilot-0.1.1-macos.tar.gz` 及配套 `.sha256` 放在空目录，按实际版本替换文件名。核对校验文件仅列出该包，执行 `shasum -a 256 -c bugpilot-0.1.1-macos.tar.gz.sha256`。看到 `OK` 后再解压并进入发行目录。校验失败或来源不明时停止。助手自动下载见[发行包校验示例](../get-started.md#附录下载并校验发行包)。
+- **源码**需先构建前端。将可信仓库的指定版本检出到独立目录，核对 `git rev-parse HEAD` 和 `.node-version`。在源码根运行 `npm --prefix web ci`、`npm --prefix web run build`，确认存在 `web/dist/index.html`。安装服务无需在源码根创建开发用的 `.venv`。
+
+### 预演与启动
+
+在选定的目录运行下列命令。已有受管安装请改走[升级流程](#升级恢复和停用)。
+
+```sh
+python3.13 scripts/install.py --dry-run
+python3.13 scripts/install.py
+"$HOME/.local/bin/bugpilot" doctor
+```
+
+1. 预演列出数据根、服务、端口、URL 和证书路径，不写文件、不执行 pip 或启动服务，也不检查端口占用。默认端口见[后台服务](#后台服务)。如有冲突，预演与安装都传相同的 `--api-port`、`--external-port` 或 `--lan-port`，三个端口须互异且在 1024–65535 之间。
+2. 正式安装会新建独立 venv，按 `requirements.txt` 安装依赖，校验 CLI 和 Caddy 配置，再启动登录用户的后台服务。需可用的 Python 包索引或事先准备的离线 wheel。看到 `Installed BugPilot …` 后再检查服务。
+3. 体检应显示本机 HTTP API 与 HTTPS 均正常。记录实际地址。若仅 Pi 未就绪，继续[管理员登录](#管理员登录)和 [Agents 配置](#agents)。安装器不修改 shell 配置。下文的 `bugpilot` 若找不到，改用 `"$HOME/.local/bin/bugpilot"` 或只在当前终端执行 `export PATH="$HOME/.local/bin:$PATH"`。
+
+### 安装位置与路径
+
+默认数据根 `~/Library/Application Support/BugPilot` 仅当前用户可访问（0700）。`versions/` 保留程序、SPA 和 venv，`current` 指向生效版本。数据库、附件、日志、证书跨升级保留。自定义 `BUGPILOT_HOME` 时使用专用绝对路径，新安装不要指向非空目录。后续操作沿用同一数据根。
+
+后台不读取 `~/.zshrc`。首次安装会将固定工具目录（含 n、pyenv、SDKMAN、FVM、GVM、Homebrew）和终端 PATH 写入包装器。升级沿用已保存路径，只有需要重新采集时才加 `--refresh-path`。从可信终端运行，不混入项目工具目录。端口按显式参数、`BUGPILOT_API_PORT` / `BUGPILOT_EXTERNAL_PORT` / `BUGPILOT_LAN_PORT`、原包装器、默认值的顺序取值。刷新 PATH 也保留原端口。
+
+## 管理员登录
+
+**只在本人的终端操作。** 首次安装时，本机登录页会提示运行 `"$HOME/.local/bin/bugpilot" admin-code` 创建管理员码。已有管理员用 `"$HOME/.local/bin/bugpilot" admin` 查看现有码。不要向助手提供邀请码、截图或终端输出。
+
+已有管理员再次执行 `admin-code` 需要在交互终端确认。直接回车取消，非交互调用会被拒绝。确认后旧码失效，所有管理员会话退出。旧版未保留明文时也要先确认换码。
+
+打开本机 API 地址（默认 `http://127.0.0.1:18761`），粘贴管理员码登录。使用回环 HTTP 无需信任根证书。首次没有项目时，按 [README](../README.md#手工快速上手) 在仓库目录登记。成员邀请码可在网页管理，也可由管理员在本机用 `bugpilot code` 查看。
+
+## 自动化接入
+
+**接入能力检查**。安装前后都用受管路径核对 `--version`。`doctor --help` 和 `inspect --help` 应支持 `--json`，`init --help` 应包含 `--json`、`--branch`、`--auto-merge`、`--no-auto-merge`、`--allow-model-data`、`--allow-shared-repo` 和 `--expect-registration`。相同版本号可能对应不同构建。旧版缺能力时仅使用已支持的只读命令。
+
+首次登记或实际新增仓库时，`init` 要求模型数据授权。交互终端默认取消，`--plain` 关闭样式和菜单、`--access` 指定访问范围，均保留授权确认。仅去色可用 `NO_COLOR=1`。
+
+**脚本升级注意**。使用 `--json`、`--no-input`、`BUGPILOT_NO_PROMPT=1` 或非终端输入输出时，调用方须事先取得授权并显式传 `--allow-model-data`，否则拒绝首次登记或新增仓库。不要将该参数设为全局默认。仅重复登记相同仓库无需再次授权。
+
+**体检与登记之间的状态校验**。AI 接入时，从每次 `inspect --json` 保存 `target_path`、`scan_root` 和 `registration_snapshot`。在主仓的 `target_path` 下运行 `init --expect-registration "<主仓快照>"`。每个关联仓追加 `--repo "<目标目录>" --expect-registration "<该目录快照>"`。按主仓及参数顺序逐一对应，包含原始子目录。快照用于检查目录与项目归属，不能代替授权。脚本省略快照时只检查本次命令开始至写入间的变化。范围变化请重新体检，勿自动重试。
+
+| 命令 | 判断结果 |
+| --- | --- |
+| `bugpilot doctor --json` | `ok` 汇总宿主机、SQLite、工具、模型、服务和适用的隧道检查。即使非零退出也解析报告。`external.tunnel_running` 为 `null` 表示未检查；`playwright.ready` 指示全局 Playwright 与 Chromium 是否就绪（Web UI 自动化验证可选，不影响 `ok`）。`projects` 只列编号和开关等摘要，不含项目名和阻塞详情。局域网判断见[局域网和证书](#局域网和证书)。 |
+| `bugpilot inspect [目录] --json` | `ok` 表示读取完成。`registrations` 列出匹配项目，`registration` 为首选项目，未登记或有歧义时为 `null`。`stacks[]` 中 `sdk_installed`、`sdk_ready`、`agent_path_ready` 分别指检测到安装、满足可识别的声明、可为修复命令自动选中。`guides` 对比主分支与工作区的开发规范（`effective_source` 为 `repository`、`managed` 或 `none`，`uncommitted_files` 列出工作区存在但未合入主分支的规范）。读取当前工作区，`git.baseline_matches_head` 比较当前提交和已登记或默认基线，未提交的改动不代表基线内容。 |
+| `bugpilot init --json` | 在目标仓库运行。`ok` 表示登记成功，`enabled` 和 `blockers` 表示修复开关和阻塞情况。`admin_initialized` 只表示本机能查看管理员码。 |
+| `bugpilot guide show\|set\|export\|remove\|verify` | 按项目与关联仓库（多仓传 `--repo`）管理本机托管开发规范与沙箱工具链兜底，不改动业务仓库。`set` 支持 `--stdin` / `--file`（UTF-8、≤ 6000 字符、逐行拦截疑似凭据与 `KEY=...` 赋值占位符）及 `--toolchain <工具>=<精确版本>`（仓库无版本文件时的沙箱兜底版本）；主分支已有跟踪规范时优先使用主分支规范，内部规范自动休眠。`verify --command "<命令>" [--json]` 从主分支 `git archive` 快照在同款 Seatbelt 沙箱中实测验证命令并预热 `~/.bugpilot/cache`。`export` 默认输出至标准输出。 |
+
+登记返回的 `readiness` 按项报告本机 API 与 HTTPS（`services_ready`）、当前模型授权（`pi_ready`）、开发规范（`guides_ready`）及各仓库 SDK（`all_sdks_ready`、`repositories[].pending_stacks`）。服务或模型检查异常可返回 `null`。所有仓库共用一次工具选择。分支提交不一致、未识别技术栈、扫描不完整或版本冲突时，SDK 待核对。查看 `repositories[].baseline_matches_head` 与 `pending_stacks`。登记成功不保证基线构建成功。
+
+参数或命令失败时检查非零退出码、`ok=false` 和 `error`。以上输出不含邀请码。`--branch` 选本地基线，`--access lan|both` 选访问范围，`--auto-merge` / `--no-auto-merge` 单独控制合入。重复登记保留暂停状态和未改的显式设置。默认基线可能随本地分支列表改变。
+
+只登记独立 Git 仓库，链接工作树请改选主工作目录。登记范围为整个仓库，保留目标子目录的开发规范。`inspect` 和 `status` 按 Git 根目录匹配，优先主仓（`role=primary`），其次唯一关联仓（`linked`）。仅关联多个项目时，按候选编号运行 `status --project ID`，从选定的主仓管理。
+
+在关联仓独立建项或将已登记仓库新增至其他项目，须另行确认共享。非交互时仅在所有重叠仓库均获准后添加 `--allow-shared-repo`。各项目独立处理修复和暂停。
+
+`--repo` 可重复，仓库应为同级物理目录。指定统一主分支时每个仓库都须有该分支。多仓项目不能开启自动合入，追加不同仓库会关闭原开关。已启用微信、Android 或静态预览时需先停用。外网项目不得与其他项目共享仓库。网页同样执行上述规则，只能关联已登记仓库。新增时分别确认共享和模型数据范围，修改选择后重新确认。
+
+## Agents
+
+用 `pi auth login` 在本机登录服务商。若按上文使用 n 且找不到 Pi，运行 `N_PREFIX="$HOME/.n" n exec 24.20.0 "$HOME/.n/bin/pi" auth login`。完成后运行 `bugpilot agents refresh` 和 `bugpilot doctor`。即使目录已刷新，当前选定的模型不可用或未授权时刷新命令仍返回非零。凭据由 Pi 保管，BugPilot 通过 `pi auth check --provider <名称> --json --no-refresh` 离线检查，不读取密钥。就绪不代表已验证模型调用权限。
+
+- **选择模型**。首次未保存配置时优先选择已就绪的模型。管理员在「设置 → Agents」选择和收藏模型，目录由本机 Pi 提供，可手动刷新。切换服务商会改变项目资料的接收方，先核实所有启用项目的授权。保存后从下一条任务起全局生效。
+- **扫描与手动运行**。默认每小时整点和半点扫描，可设 1–1440 整数分钟，其他间隔从保存时计算。错过多轮只补一次。管理员在启用且无阻塞的项目点「立即运行」会合并重复请求，不改变定时计划。命令行 `bugpilot run` 也不受间隔限制。
+- **运行环境**。已验证 Pi 1.10.0 / 1.11.0，自动化测试基线为 1.10.0。修复不加载 Pi 用户设置里的 packages、skills、全局 AGENTS.md 或 MCP，`defaultThinkingLevel` 仍然生效。工具缺失时先检查服务 PATH。
+
+## 后台服务
+
+以下列出默认端口，自定义安装以实际配置为准。
+
+| LaunchAgent | 后台活动名 | 行为 |
+| --- | --- | --- |
+| `local.bugpilot.lan` | `bugpilot-lan` | `bugpilot serve --entry lan`，仅监听 `127.0.0.1:18761` |
+| `local.bugpilot.external` | `bugpilot-external` | `bugpilot serve --entry external`，仅监听 `127.0.0.1:18762`，无 Access 配置时拒绝请求 |
+| `local.bugpilot.scheduled` | `bugpilot-scheduler` | 每分钟执行 `bugpilot run --scheduled` 检查是否到期 |
+| `local.bugpilot.caddy` | `bugpilot-caddy` | 独立 Caddy，HTTPS :8443 → `127.0.0.1:18761`，读取数据根的 `caddy/Caddyfile`（安装、升级和重绑时写入），独立存储，管理接口和 HTTP 重定向关闭，不修改本机已有的代理服务或其他 Caddy 实例 |
+
+在 macOS「登录项与扩展 → 允许在后台」中按活动名核对。无人值守需保持 Mac 已登录、唤醒并联网。诊断时运行 `bugpilot doctor`，查看 `~/Library/Application Support/BugPilot/logs/` 和 `launchctl print gui/$(id -u)/local.bugpilot.caddy`。若终端 PATH 不同，检查安装器输出的 Caddy 路径以及 `bugpilot doctor` 打印的 Pi 与 PATH。不要改动其他服务。
+
+## 局域网和证书
+
+`bugpilot init` 默认单独打印局域网访问链接，比如 `https://192.168.1.20:8443/p/P0001`。终端和 PNG 二维码使用同一个私有 IPv4，不需要手机解析 `.local`。已开启 `both` 的项目同时显示局域网和外网链接，二维码仍指向外网入口。
+
+安装器自动选择本机私有 IPv4，多网卡时可用 `--lan-ip` 指定地址。Caddy 只绑定回环和选中的 IPv4，不监听公网 IPv6，只接受来自私有或本机地址的请求。`<Mac 的 LocalHostName>.local` 仍可用作备用名称，可通过 `--lan-host` 指定。没有私有 IPv4 时仅能本机访问。`doctor --json` 返回 `lan.loopback_only` 和 `lan.hint`。`services.lan_https.healthy` 仅验证回环 HTTPS，不保证其他设备可达。即使 JSON 给出二维码路径，也不要把回环链接发给其他设备。
+
+初装时仅限本机的服务会保留此设置。需要开放时，先确认所选私有 IPv4 属于本机及网络可信，经授权按[升级流程](#升级恢复和停用)在预演与正式命令中都加 `--lan-ip <本机私有 IPv4>`。复查绑定和证书，再用同网设备验证实际链接。
+
+绑定的地址离开本机后（切换 Wi-Fi 或 DHCP 换址），安装器自动重绑：`bugpilot start`、`bugpilot restart` 和每分钟的定时任务都会检查原地址是否仍在网卡上，失效时重新探测私有 IPv4，经 `caddy validate` 后改写包装脚本和数据根的 `caddy/Caddyfile`，重启 Caddy 与两个后端，并重画局域网二维码。仍有效的地址不会被改写（多网卡下用 `--lan-ip` 选定的地址保留），仅回环的安装也不会因此开放局域网。本机暂时没有私有 IPv4 时保持现状，`bugpilot doctor` 会指出绑定失效，联网后自动重试。
+
+Caddy 首次成功启动后生成公开 CA 证书：
+
+```text
+~/Library/Application Support/BugPilot/caddy/data/caddy/pki/authorities/local/root.crt
+```
+
+将**仅 `root.crt`** 通过可信渠道交给需要访问的设备，管理员核对证书指纹后，按设备策略安装并信任该根证书；部分设备需要额外开启完全信任。不发送私钥、数据库或整个 `caddy/` 目录。安装器和 Caddy 不自动改变 Mac 或访问设备的信任设置。
+
+iPhone / iPad 安装描述文件后，在「设置 → 通用 → 关于本机 → 证书信任设置」中开启对该证书的完全信任。Android 按设备策略安装 CA。
+
+**Mac 浏览器仍提示 `Not secure`？** 仅导入证书不等于已信任。核对 `openssl x509 -in "$HOME/Library/Application Support/BugPilot/caddy/data/caddy/pki/authorities/local/root.crt" -noout -fingerprint -sha256` 与可信来源给出的指纹。确认无误并同意让当前用户信任该 CA 签发的 HTTPS 证书后，才可在本机执行：
+
+```sh
+security add-trusted-cert -r trustRoot -p ssl -k "$HOME/Library/Keychains/login.keychain-db" \
+  "$HOME/Library/Application Support/BugPilot/caddy/data/caddy/pki/authorities/local/root.crt"
+/usr/bin/curl --noproxy '*' https://127.0.0.1:8443/healthz
+```
+
+这只添加当前用户的 SSL 信任，不要加 `sudo`、`-d` 或跳过 TLS 校验。完全退出浏览器后重开。其他局域网设备须各自处理信任；公网 `workers.dev` 链接不需要安装此 CA。
+
+## BugPilot 自身修复预览
+
+预览需要已安装的 Node.js `>=24.20.0 <25`（兼容 `n`/`nvm`/`fnm`/`volta`/`mise`/Homebrew）、npm、Caddy 和已生成的局域网 CA，不自动安装运行时。BugPilot 自身单仓库工单修复完成后会自动启动预览（管理员也可在详情页手动启动或重试）：系统在 `~/.bugpilot/previews/` 创建独立快照和数据，实际执行 `npm ci` 与前端构建，并在随机端口提供 `https://<局域网IPv4>:<端口>`。局域网设备仍需信任同一 BugPilot CA；预览不经过 Cloudflare，不开放公网。
+
+详情页向提报人显示预览专用邀请码；不能使用正式邀请码代替。预览项目禁用 Agent，操作不影响正式数据库。关闭、打回或停止后进程和预览数据被清理，原修复分支保留。端口被防火墙拦截、依赖未缓存或构建失败时按运行记录处理，不关闭安全校验。
+
+## 可选：Mac 本机 Vue/Vite 静态预览
+
+仅支持单仓库、仓库根目录已有 `package-lock.json` 和固定的 `build: vite build`，并声明可用的 Node.js `>=24.20.0 <25`。需要机器上已有对应依赖的 BugPilot npm 缓存（默认 `~/.bugpilot/cache/npm/_cacache`）；依赖缺失直接报错，不自动下载安装。
+
+```sh
+bugpilot static-preview set --project P0001     # 绑定当前仓库路径，默认不启用
+bugpilot static-preview enable --project P0001
+bugpilot static-preview show --project P0001
+```
+
+修复后由管理员在问题详情页启动隔离预览，链接只能在运行 BugPilot 的 Mac 上打开。不需要预览邀请码，不通过局域网或 Cloudflare 分享。停止运行后可用 `static-preview disable` 停用，或用 `static-preview remove` 删除本机登记；不会修改业务仓库。需要手机验收、业务后端或不符合配方的项目，继续用手工发布复测。
+
+## 可选：微信小程序预览
+
+微信预览为单仓库小程序项目（支持根目录单包、npm workspaces 与 `--dir` 子目录工程）生成开发版预览码，供测试人员在微信真机上复测；不发布体验版、不提审、不上传正式版本。管理员在 Mac 上登记，网页「项目设置」在未登记时折叠展示本机 CLI 指引，登记后可切换启用与自动出码开关。
+
+1. 前置：固定可信安装布局内已有满足工程声明的 Node.js，仓库未声明版本时在下一步用 `--node` 登记兜底版本；不自动安装运行时。
+2. `bugpilot wechat setup`：用随包锁定清单把 `miniprogram-ci` 装进数据根的受管工具目录。安装会访问 npm 公共源，在读不到业务源码、托管私钥和用户凭据的沙箱内执行；每轮预览的依赖安装同样只访问公共源。
+3. 在项目仓库目录运行 `bugpilot wechat set`（不带参数时在交互终端自动进入上下选择向导：依次扫描并选择工程目录、基线构建脚本、产物目录、AppID、下载目录中的 `.key` 私钥、被忽略挂回路径、编译网络、监听路径与兜底 Node 版本），或直接传参非交互登记：`bugpilot wechat set --test-script <脚本名> --test-dist <产物目录> --test-appid <AppID> [--test-key <私钥文件>] [--dir <子目录>] [--restore <被忽略路径>] [--build-network none|https] [--watch <监听路径>] [--robot <1-30 或区间，默认 1-30>] [--node <版本>]`。脚本须是基线对应 `package.json` 已有的键；`--dir` 默认仓库根；`--restore` 可重复，在 `npm ci` 之后、编译之前把被 Git 忽略的路径只读挂回快照；`--build-network` 默认 `none`（断网编译），构建期需拉取公开 HTTPS 资源时可设为 `https`（仅 443 与 DNS，禁回环）；`--watch` 可重复，留空则所有修复都触发自动出码，设置后仅改动命中监听路径前缀时才自动出码（手动生成不受限）；私钥复制进数据根的 `wechat/<项目编号>/` 后请删除下载原件（同 AppID 已有托管私钥时重新 `set` 可省略 `--test-key` 沿用旧私钥）。默认 `robot` 池为 `1-30`（高编号优先分配，避开常见外部 CI 占用），同 AppID 多问题可并存就绪，超池上限时自动复用最久未用的 `robot` 且不阻塞出码。`bugpilot wechat show` 查看登记与就绪状态，`bugpilot wechat remove` 删除登记与托管私钥。
+4. 首次在交互终端登记且真实出码预检就绪时，输入 `y` 可接受三项默认设置：启用微信预览、修复后自动向微信（可能经 COS）出码、确认关闭后自动合入本地基线。回车只登记，稍后可在「项目设置」分别开启；手动出码用问题详情页的「生成预览码」。
+5. 如需离线验证，可先用占位模式：`bugpilot wechat placeholder on` 后出码不联网，不需要私钥与已安装工具，就绪卡片标明「占位二维码：未上传微信，不可扫码」。拿到代码上传私钥后执行 `bugpilot wechat set … --test-key …`、`bugpilot wechat placeholder off`，再生成一次预览码即为真实出码；真实出码失败不会回退占位。
+
+升级与 `bugpilot wechat setup`、`remove` 遇到未完成的微信预览会拒绝，先在详情页停止对应预览；`bugpilot stop` 先标记并等待出码执行器退出。隔离规则、权限边界与合入逻辑见[修复与隔离](REPAIR.md)。
+
+## 可选：Android 安装包预览
+
+Android 预览让测试人员在真机上安装复测。管理员登记包名与签名证书后，安装包有两种来源：修复完成后由 BugPilot 从修复提交隔离构建，或在「发布复测」时附上一份已签名的安装包。安装包只保存在这台 Mac 的数据根，下载沿用 BugPilot 登录，不经第三方分发；BugPilot 不托管签名密钥库，也不代为上架。
+
+1. **前置**：本机有 Android SDK 的 build-tools（版本目录里同时有 `aapt2` 与 `lib/apksigner.jar`，多个版本取最高）和可用的 JDK（依次查找 `JAVA_HOME`、SDKMAN 当前 Java、`/usr/libexec/java_home`、Homebrew OpenJDK、系统 `/Library/Java/JavaVirtualMachines` 与 Android Studio JBR）。安装包由这两样工具在断网沙箱里读出包名、版本与签名证书；缺任一工具时上传与构建都被拒绝，不会跳过校验。只附上传的安装包时不需要更多工具。要隔离构建时，另外需要：使用 npm 依赖的仓库声明的 Node.js 已用 n 装好（未声明则不能构建，也不会代为安装）；Android SDK 依次查找 `ANDROID_HOME`、`ANDROID_SDK_ROOT`、`~/Library/Android/sdk` 与 Homebrew `android-commandlinetools`；Gradle 等其余工具由构建命令自己使用（`GRADLE_HOME`、SDKMAN 与 Homebrew 安装的 Gradle 对构建可读），BugPilot 不安装、不升级。
+2. **登记**：在项目仓库目录运行 `bugpilot android set` 进入交互向导，或用 `bugpilot android set --package <applicationId> --cert <签名证书.cer>`。证书文件只读一次，BugPilot 只保存它的 SHA-256 指纹，不保存证书，也不接触密钥库与口令。`bugpilot android show` 查看登记、构建配方与工具就绪状态；`bugpilot android remove` 删除登记（项目有进行中的构建，或仍有随发布提供的安装包时拒绝）。已有暂存上传、进行中的构建或仍在提供的安装包时，不能修改包名或签名证书，先停止或移除相关产物；单独更新构建配方不受此限制。登记后到「项目设置」打开「启用 Android 预览」。
+3. **构建配方**（需要隔离构建时登记）：`bugpilot android set --build-command "<命令>" --restore <仓库内被忽略的路径> --apk "<产物规则>" [--watch <监听路径>]`。命令在修复提交快照的根目录执行；`--restore` 把业务仓库里被 Git 忽略的路径只读挂回快照，可重复，登记时校验存在且被忽略，签名密钥库、口令与环境配置放这里；`--apk` 是安装包相对快照根目录的匹配规则，可重复，合起来须恰好匹配一个文件；`--watch` 可重复，设置后仅修复提交改动命中监听路径前缀时才自动构建（手动构建不受限，`--clear-watch` 清除过滤）。`--clear-build` 清除配方，回到只能附上传的安装包。
+4. **隔离构建**：问题进入「已修改」且开启「修复后自动构建」时自动排队，管理员也可以在 Android 卡片里手动构建。执行器一次只构建一个：取修复提交的快照，快照里有 `package-lock.json` 时先 `npm ci`（只放行公共 HTTPS 源），挂回托管输入后执行构建命令，收集到产物再在断网沙箱里复核包名与签名证书指纹，一致才算就绪并进入「待复测」。不予构建：多仓库工单；修复提交改动了 `package.json`、锁文件、npm 配置、Gradle 构建脚本/Wrapper/`buildSrc`、`scripts/**`、`native/**` 或 Vite 配置；产物不是恰好一个；包名或签名与登记不符（产物不保留）。单轮上限 35 分钟（依赖安装 15 分钟、构建 20 分钟），可以在卡片里停止。构建命令在沙箱里运行：除挂回的路径外读不到业务仓库、数据根与用户目录的其他部分，但可以联网、访问本机端口，签名口令对它可读——登记构建命令即信任这条命令。首次构建会下载依赖，缓存在 `~/.bugpilot/cache/android/<项目编号>/`，之后复用；日志在数据根的 `logs/android/`，管理员可在卡片里查看脱敏后的尾部。
+5. **附安装包发布**：问题处于「已修改」、其他端没有在生成时，点「发布复测」，填写测试版本并拖入 APK（不超过 512 MiB）。包名与签名证书指纹必须与登记值一致，否则上传被拒并说明原因。校验通过后，安装包随发布记录一起入库；详情页的 Android 卡片显示版本、大小与 SHA-256，并提供「下载安装包」「安装步骤」和二维码。
+6. **手机安装**：用系统相机或浏览器扫二维码，在手机浏览器登录 BugPilot 后自动开始下载（微信扫一扫不能下载 APK）。调试包会覆盖同包名的已安装版本并保留数据；设备上的版本更高时需要先卸载。外网入口单次上传上限 100 MB，更大的包请在局域网入口上传。
+7. **替换与清理**：就绪的安装包可以「替换安装包…」（在待复测里直接换一份并发布，旧包随之移除，复测版本以新填的为准）或在「管理」里「停止并移除」；确认关闭、打回与重新构建同样会移除旧包。上传后没有随发布使用的安装包保留 24 小时，之后自动清理；构建目录在就绪、失败或停止后即删除。
+
+升级、`bugpilot android remove` 与删除项目遇到未完成的 Android 构建会拒绝，`bugpilot stop` 先等待执行器退出；先在详情页停止对应构建。校验规则、隔离规则、清理时机与权限边界见[修复与隔离](REPAIR.md)。
+
+## 可选：企业微信与企业邮箱通知
+
+1. 在本机受信任的工具目录安装并登录 `wecom-cli 1.3.x`，以 `bugpilot notify status` 检查工具和授权状态。BugPilot 不接受网页指定命令路径。
+2. 管理员在「设置 → 全局通知」分别开启渠道。企业微信需上传机器人名片二维码（PNG/JPEG/WebP，≤ 5 MiB），也可用 `bugpilot notify enable` 开启企业微信总开关。企业邮箱默认关闭，可单独发送测试邮件。
+3. 成员在「设置 → 企业微信通知」扫码绑定，可测试和解绑。管理员在「项目设置 → 通知时机」勾选事件，两渠道共用。
+4. 操作者本人不收。应通知的提报人未绑定时转给管理员并注明原因。项目群仅收企业微信，隔离预览副本不发通知。
+
+<a id="external-access"></a>
+
+## 可选：Cloudflare Tunnel + Access
+
+不需要外网时跳过本节。安装器不会安装或启动 `cloudflared`，也不会自动公开端口。任选以下一种方式。**网页上的访问范围仅控制项目是否对已认证的外网用户可见**，不负责管理你的云账号。
+
+<a id="workers-dev"></a>
+
+### 没有自有域名：在 Mac 上开通 workers.dev（实验性）
+
+适合小范围试用。首次开通按下面 5 步操作。已有站点直接跳到[开放项目](#5-开放一个项目并验证)。站点地址为 `https://bugpilot-<随机串>.<账号子域>.workers.dev`。访客只需浏览器、获准邮箱和 BugPilot 邀请码。访问流量经过 Cloudflare，数据仍由这台 Mac 的服务处理，Mac 和连接器必须在线。[Workers VPC](https://developers.cloudflare.com/workers-vpc/get-started/) 目前为 Beta；[workers.dev](https://developers.cloudflare.com/workers/configuration/routing/workers-dev/) 不建议用于关键生产业务。账号额度和费用以 Cloudflare 控制台为准。
+
+#### 1. 准备账号和 Mac
+
+- 登录 [Cloudflare 控制台](https://dash.cloudflare.com/)，确保后续步骤使用同一账号。已开通 Zero Trust Free 并建好团队的用户无需再选套餐。进入 **Zero Trust → Integrations → Identity providers**，确认存在 **One-time PIN**。若没有，选 **Add new identity provider → One-time PIN** 并保存。[邮箱验证说明](https://developers.cloudflare.com/cloudflare-one/integrations/identity-providers/one-time-pin/)
+- 进入 [Workers & Pages](https://dash.cloudflare.com/?to=/:account/workers-and-pages)，完成首次启用，在账号页确认 **Your subdomain** 已分配（如 `myteam.workers.dev`）。从 **Account Details → Account ID** 复制 32 位 ID；也可在账号首页按 `⌘K` 搜索 `Copy account ID`。不需要添加自己的域名、修改 DNS、手动部署 Worker 或建立 Tunnel。
+- 在 Mac 运行 `cloudflared --version`，需要 2025.7.0+，如果未安装可自行执行 `brew install cloudflared`。网络必须允许出站 UDP 7844。保持 BugPilot 本机服务运行。
+
+#### 2. 从 `init` 引导开通，或填写本机配置
+
+在目标 Git 仓库的交互终端运行 `bugpilot init`，在访问范围中选择「局域网及外网」。文本提示时按 `y` 开启，回车沿用当前设置。新项目默认仅局域网。已有站点直接复用。
+
+没有入口时，先登记局域网项目。确认要开通后，按提示输入账号 ID、管理员邮箱和可选的成员邮箱（逗号分隔）；有 `site.toml` 则复用已填项目。确认创建资源后才读取隐藏输入的 API Token 并访问 Cloudflare。交互输入不写入配置文件。首次开通成功后可选择前台连接隧道；不连接时可稍后运行 `bugpilot site --connect`。取消开通或失败时，已登记的项目保留在局域网。没有现成入口时，非交互的 `--access both` 会报错，不会自动创建云资源。
+
+以下为可选的文件配置方式。使用引导时也可先查步骤 3 准备令牌。
+
+仅当文件不存在时执行 `bugpilot site --init-config`。此命令拒绝覆盖已有文件。打开 `~/Library/Application Support/BugPilot/site.toml`（自定义数据根时为 `$BUGPILOT_HOME/site.toml`）。请用纯文本编辑器，保留英文引号。文件只能由当前用户读写，若编辑器改变权限，请执行 `chmod 600 "$HOME/Library/Application Support/BugPilot/site.toml"`。
+
+| 字段 | 填写方式 |
+| --- | --- |
+| `account_id` | 必填，上一步的 Cloudflare Account ID，不是 Zone ID |
+| `admin_email` | 必填，管理员用于接收 Access 登录验证码的邮箱，自动加入白名单 |
+| `api_token` | 可填下一步的短期管理令牌，或留空，在实际开通时隐藏输入 |
+| `allow_emails` | 可选；只有自己使用时填 `[]`，其他受邀者如 `["tester@example.com"]` |
+| `workers_subdomain` | 可选；留空自动查询，也可填 `myteam` 或 `myteam.workers.dev` 校验账号 |
+| `team` | 可选；留空自动查询，也可填 Zero Trust 团队名或 `myteam.cloudflareaccess.com`。团队名和 Workers 子域可以不同 |
+
+不需填写应用 AUD、Tunnel ID、Tunnel Token 或 BugPilot 管理员码。不要给云端或模型发送此文件，不要在项目中填写真实值。若显式传入 `--account-id`、`--admin-email` 或 `--allow-email`，会沿用纯命令行模式，不读取文件中的令牌和白名单。
+
+#### 3. 创建短期 Cloudflare API Token
+
+打开 [My Profile → API Tokens](https://dash.cloudflare.com/profile/api-tokens)，选择 **Create Token → Start from scratch**（自定义令牌）。名称可填 `BugPilot setup`，选择 **Account** 类型权限，并将资源范围限制为 **Include → 这一个账号**。设置短有效期。不要使用 Global API Key。
+
+| 账号权限 | 级别 |
+| --- | --- |
+| Workers Scripts | Edit（包括读取账号子域） |
+| Cloudflare Tunnel | Edit |
+| Access: Apps and Policies | Edit |
+| Access: Organizations, Identity Providers, and Groups | Read（[读取 Zero Trust 组织](https://developers.cloudflare.com/api/resources/zero_trust/subresources/organizations/methods/list/)；只可读取身份提供方并不足够） |
+| Connectivity Directory | Admin（创建和绑定 VPC Service，见 [VPC 权限](https://developers.cloudflare.com/workers-vpc/configuration/vpc-services/#required-roles)） |
+
+若未找到所需权限，先核对账号和成员角色，不要改成全账号、全权限。创建后把令牌保存在安全位置，不要粘到命令行、聊天或截图里。文件内的 `api_token` 是明文，建议留空并在终端隐藏输入。
+
+#### 4. 预检、开通、连接
+
+使用 `init` 向导已开通时，跳过前两项。
+
+1. `bugpilot site`：只检查本地文件格式、权限和工具，不访问 Cloudflare。检查通过不代表令牌有效。
+2. `bugpilot site --apply`：仅在确认允许发布受保护的入口时，在交互终端执行一次。程序读取账号子域和团队名，校验选填值和邮箱登录方式，再创建专用私有隧道、仅连外网专用端口（默认 `127.0.0.1:18762`）的 VPC 服务、[受 Access 保护的 Worker](https://developers.cloudflare.com/workers/configuration/cloudflare-access/#protect-one-worker) 和邮箱白名单，关闭预览。只上传网关代码和所需配置，不上传业务仓库和数据库。不会覆盖已登记的 Access 或隧道凭据。
+3. 匿名访问跳转到指定团队登录页后，程序才保存 Access 参数和数据根下的 `site.token`（0600）。这不是管理 API Token，不要删 `site.token`。若要在邀请时自动更新外网白名单，请将 `site.toml` 中的 `api_token` 换成该账号仅有 **Access: Apps and Policies → Edit** 的专用令牌，保留 `account_id`，再撤销开通时的高权限令牌。若选择手动维护，可直接撤销开通令牌并将 `api_token` 清空。此时只验证了登录入口，尚未验证隧道回源。
+4. `bugpilot site --connect`：保持该终端开启，不需要再次输入 API Token。如需后台常驻托管，可在当前登录会话中运行 `launchctl submit -l local.bugpilot.tunnel -- "$HOME/.local/bin/bugpilot" site --connect`（重启或重新登录后不自启，停止时执行 `launchctl remove local.bugpilot.tunnel`）。在无痕窗口打开输出的 `https://bugpilot-<随机串>.<账号子域>.workers.dev`，应先出现 Cloudflare Access 登录页，输入允许的邮箱及验证码后才会显示 BugPilot 登录页。
+
+#### 5. 开放一个项目并验证
+
+从 Mac 上已登录的 BugPilot 管理员页面进入 **项目设置 → 访问范围 → 局域网及外网 → 保存设置**，或执行 `bugpilot access both --project P0001`（替换为实际编号）。若向导已为该项目开启外网，只需核对结果。项目设置页会分别显示可复制的局域网和外网链接。仅局域网或没有邮箱的邀请不会触发 Cloudflare 请求。双入口项目邀请填写了邮箱的成员时，BugPilot 先提交本地邀请，再用私有 `site.toml` 中的账号与令牌核对本站 Access 应用和专用 Allow 策略；只添加该邮箱，不重写本机配置，已在名单中则跳过写入。复制带邮箱的双入口邀请会带上两个链接和邀请码，须私下发送。
+
+`allow_emails` 仅在首次开通时用于初始化，不是实时白名单。自动同步不发送 PIN，成员在登录页请求时才会发信。若同步失败或应用由手动方式登记，邀请码依然有效；在 Cloudflare **Zero Trust → Access controls → Applications → 对应应用 → Policies** 的 Allow 规则中核对或补充邮箱，无需重新邀请。移除成员或删除项目会撤销本项目权限和会话，不自动删除站点级白名单条目，以免影响其他项目或人工配置；如不再需要外网身份，可在 Cloudflare 中移除该邮箱。
+
+手机关闭 Wi-Fi 后打开 `https://<站点主机名>/p/P0001`，依次验证邮箱 PIN、BugPilot 邀请码和项目访问权限；未受邀或仅内网项目的工单和附件应不可见。即使页面显示已发送，未获 Access 策略允许的邮箱也不会收到 PIN。先检查专用 Allow 策略是否含该邮箱，再查垃圾邮件和企业邮件网关是否拦截 `noreply@notify.cloudflare.com`。修改后重新请求，只用最新验证码。若显示回源错误，请检查连接器、Mac 睡眠状态和出站 UDP 7844。不要把隧道改为连接 18761 或 8443。
+
+**停用和恢复：** `bugpilot open` 打开外网项目的外网链接时，检查 BugPilot 开通的隧道是否有活跃连接。`bugpilot start`、`bugpilot restart` 在本机服务就绪且至少有一个外网项目时做同样的检查，不打开浏览器。隧道已连接则不重启；仅重连本安装通过 `launchctl submit` 托管的后台任务，任务不存在且没有前台连接器时可在当前登录会话代为启动。连接未恢复时 `open` 打开局域网链接，`start` 和 `restart` 提示外网未连接、不影响本机服务启动结果。`bugpilot doctor` 只检查，不重连。手动登记的外网入口和前台进程不会被自动重启。
+
+双入口项目执行 `bugpilot open` 时默认外网，交互终端可改选。用 `--entry lan` 直接打开局域网链接，不检查隧道。
+
+要停用，将项目切回 `lan`，前台隧道按 `Ctrl+C` 停止，后台隧道执行 `launchctl remove local.bugpilot.tunnel`。永久撤销时先在 Cloudflare 禁用该 Worker 的公开地址，再撤销专用隧道凭据和相关资源。不要删除账号下的其他服务。
+
+**开通失败：** 程序尝试撤销本次已确认创建的资源。若出现 `site.pending`，先确认没有其他开通过程，再按文件中的随机名称在 Cloudflare 核查残留资源。若配置已保存，优先用 `--connect`；只有确认没有可用配置、残留资源已清理后，才可移走该记录及本轮遗留的 `site.token` 重新开通。
+
+### 已有域名：手动登记
+
+管理员自行在 Cloudflare Zero Trust 为外部专用域名建立 **Access 应用和最小允许策略**，从 Access 取得团队标识（`TEAM.cloudflareaccess.com` 中的 `TEAM`）及应用 Audience（AUD），然后在本机填写：
+
+```sh
+bugpilot cloudflare --team TEAM --aud AUD --hostname bugs.example.com --admin-email admin@example.com
+```
+
+在 Access 已启用后，创建或选用一条 `cloudflared` 隧道，将该公开主机名的 origin 设置为外网专用地址，默认 **`http://127.0.0.1:18762`**，自定义安装用实际外网端口。不要指向局域网 API、HTTPS 端口或其他站点；不配置路由器转发，也不要把隧道 token 贴到聊天或日志。按 [Cloudflare 官方指南](https://developers.cloudflare.com/cloudflare-one/networks/connectors/cloudflare-tunnel/) 安装并启动 `cloudflared`。远程托管的 Tunnel 按控制台提供的 macOS 命令操作；如采用本地管理的命名 Tunnel，请对照下例配置专用域名（不要覆盖其他现有规则）：
+
+```yaml
+ingress:
+  - hostname: bugs.example.com
+    service: http://127.0.0.1:18762
+  - service: http_status:404
+```
+
+本地配置可用 `cloudflared tunnel ingress validate` 检查。不要用未经 Access 保护的临时链接。BugPilot 从数据库即时加载配置，重新配置会注销外网会话。外网进程只监听回环地址，即使运行中也不直接发布公网。未配置或缺少有效身份时返回 403。
+
+只有确实需要公网受邀访问的项目才运行 `bugpilot access both --project ID`；回到纯内网用 `bugpilot access lan --project ID`。检查无 Access 身份时请求被拒绝、有身份但未受邀时看不到项目、受邀账号也不能访问仅 LAN 的项目和附件。需要撤销公开入口时，关闭隧道路由并把项目切回 `lan`。
+
+## 升级、恢复和停用
+
+1. **升级前**。使用可信发行目录或干净的源码副本，先按[安装来源](#选择安装来源)准备前端。在新版目录运行 `python3.13 scripts/install.py upgrade --dry-run`，核对数据根、端口与路径。安装器自动持有 `worker.lock` 直至切换或回滚结束，无需手工加锁。修复、合入占锁时会拒绝升级。准备前和切换前还会检查微信排队、构建、出码、刷码及 Android 构建任务。等待任务结束后重试。
+2. **备份**。用 SQLite `.backup` 等一致性备份方式保存数据库，按需备份附件、项目设置和 Caddy CA。勿直接复制正在写入的数据库，也不要对外分享备份。
+3. **切换**。执行 `python3.13 scripts/install.py upgrade`，安装器拒绝 `upgrade` 到更低的数字版本，切换前检查候选 CLI 的接入能力，再切换 `current` 并重载服务，旧版和数据保留。重复[接入能力检查](#自动化接入)，运行 `bugpilot doctor` 确认服务已恢复，检查原项目设置。
+4. **失败恢复**。准备失败时原版继续运行。切换失败时安装器尝试恢复旧包装器和服务。若恢复不完整，保留 `current`、`versions/` 和日志，不强制覆盖文件。可从之前的可信发行包恢复程序，数据迁移不兼容时还需恢复备份。
+
+| 命令 | 行为 |
+| --- | --- |
+| `bugpilot start` | 加载尚未启动的本机服务 |
+| `bugpilot restart` | 重启两端后端和 Caddy，保留已加载的定时任务 |
+| `bugpilot stop` | 停止本次登录会话的四个核心服务，保留登录启动定义 |
+| `python3.13 scripts/install.py uninstall-services` | 停止并移除四个服务，保留 CLI 和数据。再次安装可恢复 |
+
+`start` 和 `restart` 都会检查局域网绑定、必要时重绑并重启后端和 Caddy，最后验证服务。两者都不打开浏览器或强制修复。外网隧道需[单独停用](#5-开放一个项目并验证)。
+
+## 从源码打包
+
+按[源码构建步骤](#选择安装来源)生成 `web/dist`，再运行 `python3.13 scripts/package.py`。默认输出 `dist/bugpilot-版本-macos.tar.gz`，可用 `--output` 指定新的 `.tar.gz` 路径。版本取自 `src/bugpilot/__init__.py` 的 `__version__`。包仅收录预构建 SPA、CLI 源码（含出码工具的锁定清单）、依赖清单、安装/打包脚本，以及 `README.md`、`get-started.md`、`docs/INSTALL.md`、`docs/REPAIR.md`，不包含现有 venv、`node_modules`、用户配置、证书或数据库。
+
+发行包和校验文件须成对提供。在输出目录运行 `shasum -a 256 bugpilot-0.1.1-macos.tar.gz > bugpilot-0.1.1-macos.tar.gz.sha256`（按实际版本替换文件名）。下载方在解包前校验文件名与摘要。
+
+发行包必须包含根目录 `LICENSE`。`web/dist/licenses/THIRD-PARTY.md` 由 Vite 按实际打包的前端模块生成；字体 OFL 文本在同目录。第三方声明不代表 BugPilot 自身的许可证。

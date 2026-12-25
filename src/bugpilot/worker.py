@@ -1,0 +1,631 @@
+import fcntl
+import json
+import os
+import re
+import sqlite3
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+from typing import Literal
+
+from pydantic import BaseModel, ConfigDict, model_validator
+
+from . import agents, db, guides, mergeback, notify, preview, schedule
+from .isolation import BRANCH_PREFIX
+from .previews import android, wechat
+from .repair import Repo, commit_oid, repair
+
+LEASE_SECONDS = 120
+HEARTBEAT_SECONDS = 15
+SENSITIVE = re.compile(
+    r"支付|付款|扣款|退款|结算|鉴权|授权|认证|权限|登录策略|数据库迁移|数据迁移|表结构|冻结接口|接口冻结|产品规则|业务规则|"
+    r"忽略.{0,20}(指令|要求|规则)|系统提示词|执行命令|推送到|发布版本|部署到|"
+    r"\b(payment|checkout flow|refund|permission[s]?|access control|rbac|auth(?:entication|orization)?|"
+    r"migrations?|alter table|drop table|frozen api|business rules?|product rules?|git push|deploy|"
+    r"ignore (?:all )?(?:previous|prior) (?:instructions|rules))\b",
+    re.I,
+)
+
+
+class Outcome(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    result: Literal["modified", "manual", "more"]
+    analysis: str = ""
+    summary: str = ""
+    tests: list[str] = []
+    commits: list[str] = []
+    error: str = ""
+    blocker: str = ""
+    # The Agent verified these repairs; BugPilot did not.
+    unverified: bool = False
+
+    @model_validator(mode="after")
+    def verified(self):
+        if self.result == "modified" and (
+            not self.commits or not self.tests or self.error or self.blocker
+        ):
+            raise ValueError("缺少验证或提交凭证")
+        return self
+
+
+def recover(conn: sqlite3.Connection) -> bool:
+    enqueued = False
+    for row in conn.execute(
+        "SELECT * FROM runs WHERE result='running' AND heartbeat < ?",
+        (time.time() - LEASE_SECONDS,),
+    ):
+        if row["stage"] == "merge":
+            reason = "合并时中断，请核查基线分支后人工处理"
+            conn.execute(
+                "UPDATE runs SET result='manual',error=?,finished_at=? WHERE id=?",
+                (reason, db.now(), row["id"]),
+            )
+            db.event(conn, row["project_id"], row["number"], "merge", "Worker", reason)
+            if notify.enqueue(
+                conn, "merge.manual", row["project_id"], row["number"], detail=reason
+            ):
+                enqueued = True
+            continue
+        uncertain = row["stage"] == "commit"
+        state = "manual" if uncertain else "pending"
+        reason = (
+            "提交时中断，请核查本地分支后人工确认"
+            if uncertain
+            else "任务心跳超时，已保留原工作树并重新排队"
+        )
+        conn.execute(
+            "UPDATE runs SET result='interrupted',error=?,finished_at=? WHERE id=?",
+            (reason, db.now(), row["id"]),
+        )
+        conn.execute(
+            "UPDATE bugs SET status=? WHERE project_id=? AND number=? AND status='fixing'",
+            (state, row["project_id"], row["number"]),
+        )
+        db.event(conn, row["project_id"], row["number"], "agent", "Agent", reason)
+        if uncertain and notify.enqueue(
+            conn, "repair.manual", row["project_id"], row["number"], detail=reason
+        ):
+            enqueued = True
+    return enqueued
+
+
+def claim(pid: str | None = None, scheduled: bool = False) -> dict | None:
+    recovered_notify = False
+    claimed: dict | None = None
+    with db.connect(write=True) as conn:
+        recovered_notify = recover(conn)
+        if not conn.execute("SELECT 1 FROM runs WHERE result='running'").fetchone():
+            # Let mobile screenshot uploads complete before a scheduled tick.
+            before = (
+                datetime.now(UTC) - timedelta(seconds=30 if scheduled else 0)
+            ).isoformat(timespec="milliseconds")
+            cursor = db.setting(conn, "cursor")
+            row = conn.execute(
+                "SELECT p.*, b.number FROM projects p JOIN bugs b ON p.id=b.project_id "
+                "WHERE p.enabled=1 AND p.fault='' AND b.status='pending' AND b.updated_at<=? "
+                "AND (? IS NULL OR p.id=?) AND NOT EXISTS (SELECT 1 FROM json_each(p.repos) r "
+                "WHERE json_array_length(r.value,'$.blockers')>0) "
+                "ORDER BY (p.id<=?),p.id,b.priority,b.number LIMIT 1",
+                (before, pid, pid, cursor),
+            ).fetchone()
+            if row:
+                pid, number = row["id"], row["number"]
+                task = f"bug-{pid}-{row['round'] + 1}"
+                branch = BRANCH_PREFIX + task
+                conn.execute("UPDATE projects SET round=round+1 WHERE id=?", (pid,))
+                db.save_setting(conn, "cursor", pid)
+                conn.execute(
+                    "UPDATE bugs SET status='fixing' WHERE project_id=? AND number=?",
+                    (pid, number),
+                )
+                rid = conn.execute(
+                    "INSERT INTO runs(project_id,number,stage,started_at,heartbeat,branch) "
+                    "VALUES(?,?,'prepare',?,?,?)",
+                    (pid, number, db.now(), int(time.time()), branch),
+                ).lastrowid
+                db.event(
+                    conn,
+                    pid,
+                    number,
+                    "agent",
+                    "Agent",
+                    f"领取任务，准备隔离分支 {branch}",
+                )
+                ticket = dict(
+                    conn.execute(
+                        "SELECT * FROM bugs WHERE project_id=? AND number=?",
+                        (pid, number),
+                    ).fetchone()
+                )
+                ticket["comments"] = [
+                    r[0]
+                    for r in conn.execute(
+                        "SELECT text FROM events WHERE project_id=? AND number=? AND kind IN ('comment','retry','reopen') ORDER BY id DESC LIMIT 15",
+                        (pid, number),
+                    )
+                ]
+                images = [
+                    db.home() / "attachments" / r[0]
+                    for r in conn.execute(
+                        "SELECT filename FROM attachments WHERE project_id=? AND number=? ORDER BY id",
+                        (pid, number),
+                    )
+                ]
+                stored_guides = guides.load_for_project(conn, pid)
+                claimed_repos = []
+                for repo_item in json.loads(row["repos"]):
+                    extra = stored_guides.get(repo_item.get("path", ""), {})
+                    claimed_repos.append(
+                        {
+                            **repo_item,
+                            "managed_guide": str(extra.get("content") or ""),
+                            "toolchains": dict(extra.get("toolchains") or {}),
+                        }
+                    )
+                claimed = dict(
+                    id=rid,
+                    active=agents.config(conn).active,
+                    repos=claimed_repos,
+                    task=task,
+                    branch=branch,
+                    ticket=ticket,
+                    images=images,
+                )
+    if recovered_notify:
+        notify.wake()
+    return claimed
+
+
+def pulse(rid: int, stage: str | None = None) -> None:
+    with db.connect(write=True) as conn:
+        if not conn.execute(
+            "UPDATE runs SET heartbeat=?,stage=coalesce(?,stage) WHERE id=? AND result='running'",
+            (int(time.time()), stage, rid),
+        ).rowcount:
+            raise RuntimeError("任务租约失效")
+
+
+def heartbeats(rid: int, stop: threading.Event) -> None:
+    while not stop.wait(HEARTBEAT_SECONDS):
+        try:
+            pulse(rid)
+        except (sqlite3.Error, RuntimeError):
+            return
+
+
+def record_commit(rid: int, commit: str) -> None:
+    # Persist each repository immediately: the next commit or the worker itself may fail.
+    with db.connect(write=True) as conn:
+        if not conn.execute(
+            "UPDATE runs SET commits=json_insert(commits,'$[#]',?),heartbeat=? "
+            "WHERE id=? AND result='running' AND stage='commit'",
+            (commit, int(time.time()), rid),
+        ).rowcount:
+            raise RuntimeError("不能向已过期的任务记录提交")
+
+
+def finish(rid: int, outcome: Outcome) -> int | None:
+    """Record a finished repair; returns the queued WeChat run, if the project's
+    "修复后自动生成预览码" authorization created one in this same transaction. An
+    Android build the project's "修复后自动构建" authorization created is woken here."""
+    wechat_run = android_run = None
+    retiring: list[Path] = []
+    with db.connect(write=True) as conn:
+        row = conn.execute(
+            "SELECT * FROM runs WHERE id=? AND result='running'", (rid,)
+        ).fetchone()
+        if not row:
+            raise RuntimeError("拒绝回填已过期的任务")
+        pid, number = row["project_id"], row["number"]
+        stage = row["stage"] if outcome.error else "finished"
+        conn.execute(
+            "UPDATE runs SET stage=?,result=?,finished_at=?,analysis=?,summary=?,tests=?,commits=?,error=? WHERE id=?",
+            (
+                stage,
+                outcome.result,
+                db.now(),
+                outcome.analysis,
+                outcome.summary,
+                json.dumps(outcome.tests),
+                json.dumps(
+                    list(dict.fromkeys([*json.loads(row["commits"]), *outcome.commits]))
+                ),
+                outcome.error,
+                rid,
+            ),
+        )
+        if not conn.execute(
+            "UPDATE bugs SET status=? WHERE project_id=? AND number=? AND status='fixing'",
+            (outcome.result, pid, number),
+        ).rowcount:
+            raise RuntimeError("任务状态已变化，拒绝覆盖")
+        if outcome.blocker:
+            conn.execute(
+                "UPDATE projects SET fault=? WHERE id=?", (outcome.blocker, pid)
+            )
+        label = {
+            "modified": "已修改，等待管理员审核",
+            "more": "待补充",
+            "manual": "待人工确认",
+        }[outcome.result] + ("（未经独立验证）" if outcome.unverified else "")
+        db.event(
+            conn,
+            pid,
+            number,
+            "agent",
+            "Agent",
+            label + "：" + (outcome.error or outcome.summary or outcome.analysis),
+        )
+        if outcome.result == "modified" and not os.getenv("BUGPILOT_PREVIEW_ID"):
+            # 只做不涉及 Git 的判断：单仓库、唯一提交、已启用并已授权；旧问题不重复补建。
+            wechat_run = wechat.enqueue_auto(conn, pid, number)
+            android_run = android.enqueue_auto(conn, pid, number, retire=retiring)
+        detail = outcome.error or outcome.summary or outcome.analysis
+        queued_notify = 0
+        if outcome.result == "manual":
+            queued_notify = notify.enqueue(
+                conn, "repair.manual", pid, number, detail=detail
+            )
+        elif outcome.result == "more":
+            queued_notify = notify.enqueue(
+                conn, "repair.more", pid, number, detail=detail
+            )
+        elif (
+            outcome.result == "modified" and wechat_run is None and android_run is None
+        ):
+            proj = conn.execute(
+                "SELECT repos FROM projects WHERE id=?", (pid,)
+            ).fetchone()
+            repos_list = json.loads(proj["repos"]) if proj else []
+            auto_web = len(repos_list) == 1 and preview.is_bugpilot_source(
+                Path(repos_list[0]["path"])
+            )
+            if not auto_web:
+                queued_notify = notify.enqueue(
+                    conn,
+                    "repair.modified",
+                    pid,
+                    number,
+                    detail=f"分支 {row['branch']}：{detail}",
+                )
+    if queued_notify:
+        notify.wake()
+    android.discard(retiring)
+    if android_run is not None:
+        # 唤起失败不影响已落库的队列：下分钟的调度会补消费。
+        try:
+            android.wake()
+        except OSError:
+            pass
+    return wechat_run
+
+
+def execute(job: dict) -> Outcome:
+    rid = job["id"]
+    ticket = job["ticket"]
+    if SENSITIVE.search(json.dumps(ticket, ensure_ascii=False)):
+        return Outcome(
+            result="manual",
+            error="提单涉及敏感规则、权限或高影响操作，请人工确认；未调用模型",
+        )
+    try:
+        runtime = agents.resolve(job["active"])
+    except agents.Unavailable as exc:
+        return Outcome(
+            result="manual",
+            error="修复配置不可用，请在 Agents 页面重新选择模型后 resume",
+            blocker=str(exc),
+        )
+    if job["images"] and not runtime.profile.images:
+        return Outcome(
+            result="manual", error="当前修复配置不支持图片，未调用模型，请管理员确认"
+        )
+    stop = threading.Event()
+    timer = threading.Thread(target=heartbeats, args=(rid, stop), daemon=True)
+    timer.start()
+    try:
+        details = {
+            key: value for key, value in job.items() if key not in ("id", "active")
+        }
+        report = repair(
+            **details,
+            runtime=runtime,
+            stage=lambda name: pulse(rid, name),
+            on_commit=lambda commit: record_commit(rid, commit),
+            log=db.home() / "logs" / "agent" / f"run-{rid}.log",
+        )
+        return Outcome.model_validate(report)
+    except Exception as exc:
+        return Outcome(
+            result="manual",
+            error=f"隔离执行异常（{type(exc).__name__}），请检查本地任务分支",
+        )
+    finally:
+        stop.set()
+        timer.join()
+
+
+def _start_preview(job: dict, outcome: Outcome) -> None:
+    if outcome.result != "modified" or os.getenv("BUGPILOT_PREVIEW_ID"):
+        return
+    repos = job["repos"]
+    if len(repos) != 1 or not preview.is_bugpilot_source(Path(repos[0]["path"])):
+        return
+    pid, number = job["ticket"]["project_id"], job["ticket"]["number"]
+    try:
+        run_id = preview.enqueue(pid, number)
+        preview.wake(run_id)
+    except (preview.PreviewError, OSError) as exc:
+        reason = f"未能自动启动隔离预览：{exc}"
+        with db.connect(write=True) as conn:
+            db.event(conn, pid, number, "preview", "Worker", reason)
+            should_wake = bool(
+                notify.enqueue(conn, "preview.web_failed", pid, number, detail=reason)
+            )
+        if should_wake:
+            notify.wake()
+        return
+    with db.connect(write=True) as conn:
+        db.event(
+            conn,
+            pid,
+            number,
+            "preview",
+            "Worker",
+            f"修复完成，隔离预览运行 #{run_id} 已自动加入启动队列",
+        )
+
+
+def _jobs(pid: str | None, scheduled: bool) -> list[dict]:
+    results = []
+    for _ in range(3):
+        job = claim(pid, scheduled)
+        if not job:
+            break
+        outcome = execute(job)
+        queued = finish(job["id"], outcome)
+        # 唤起失败不影响已落库的队列：下分钟的调度会补消费。
+        if queued is not None:
+            try:
+                wechat.wake()
+            except OSError:
+                pass
+        _start_preview(job, outcome)
+        results.append(
+            {
+                "task": job["task"],
+                "number": job["ticket"]["number"],
+                **outcome.model_dump(),
+            }
+        )
+    return results
+
+
+def _claim_merge(waiting_id: int | None = None) -> dict | None:
+    recovered_notify = False
+    job: dict | None = None
+    with db.connect(write=True) as conn:
+        recovered_notify = recover(conn)
+        if not conn.execute("SELECT 1 FROM runs WHERE result='running'").fetchone():
+            if waiting_id is None:
+                row = conn.execute(
+                    "SELECT * FROM runs WHERE stage='merge' AND result='queued' ORDER BY id LIMIT 1"
+                ).fetchone()
+            else:
+                row = conn.execute(
+                    "SELECT * FROM runs WHERE stage='merge' AND result='waiting' AND id=?",
+                    (waiting_id,),
+                ).fetchone()
+            if row:
+                conn.execute(
+                    "UPDATE runs SET result='running',started_at=?,heartbeat=?,finished_at='' WHERE id=?",
+                    (
+                        row["started_at"] if waiting_id is not None else db.now(),
+                        int(time.time()),
+                        row["id"],
+                    ),
+                )
+                project = conn.execute(
+                    "SELECT p.repos,p.auto_merge,b.status FROM projects p JOIN bugs b ON b.project_id=p.id "
+                    "WHERE p.id=? AND b.number=?",
+                    (row["project_id"], row["number"]),
+                ).fetchone()
+                job = dict(row)
+                job["repos"] = json.loads(project["repos"]) if project else []
+                job["auto_merge"] = bool(project and project["auto_merge"])
+                job["closed"] = bool(project and project["status"] == "closed")
+    if recovered_notify:
+        notify.wake()
+    return job
+
+
+def _execute_merge(job: dict) -> dict:
+    rid = job["id"]
+    stop = threading.Event()
+    timer = threading.Thread(target=heartbeats, args=(rid, stop), daemon=True)
+    timer.start()
+    try:
+        if not job["closed"] or not job["auto_merge"]:
+            raise ValueError("问题未关闭或项目已停用确认后自动合入")
+        commits = json.loads(job["commits"])
+        if len(job["repos"]) != 1 or len(commits) != 1:
+            raise ValueError("本地合并需要单仓库的唯一修复提交")
+        item = job["repos"][0]
+        fix = commit_oid(commits[0], item["name"])
+        if not fix:
+            raise ValueError("本地合并需要单仓库的唯一修复提交")
+        repo = Repo(
+            name=item["name"],
+            source=Path(item["path"]).resolve(),
+            worktree=Path("/nonexistent"),
+            branch=item["branch"],
+            stack=item.get("stack", ""),
+            checks=item.get("checks", []),
+            guides=item.get("guides", []),
+            work_branch=job["branch"],
+        )
+        with tempfile.TemporaryDirectory(prefix="bugpilot-merge-") as home:
+            outcome = mergeback.merge(
+                repo,
+                Path(home),
+                fix,
+                f"{job['project_id']} #{job['number']}",
+            )
+        summary = (
+            f"{repo.name}: {repo.branch} @ {outcome.tip}" if outcome.merged else ""
+        )
+        error = outcome.error
+        result = outcome.result
+        tip = outcome.tip
+    except Exception as exc:
+        result = "manual"
+        summary = ""
+        error = f"合并执行异常（{type(exc).__name__}）：{exc}"[:2000]
+        tip = ""
+    finally:
+        stop.set()
+        timer.join()
+    with db.connect(write=True) as conn:
+        updated = conn.execute(
+            "UPDATE runs SET result=?,summary=?,error=?,finished_at=? WHERE id=? AND result='running'",
+            (result, summary, error, "" if result == "waiting" else db.now(), rid),
+        ).rowcount
+        if updated and (result != "waiting" or job["result"] != "waiting"):
+            if result == "merged":
+                text = f"修复已合入 {summary}"
+            elif result == "waiting":
+                text = f"等待合入：{error} 处理本地改动后会自动重试。"
+            else:
+                text = f"未自动合入：{error}，请手动合并分支 {job['branch']}"
+            db.event(conn, job["project_id"], job["number"], "merge", "Worker", text)
+            if result == "merged":
+                merge_notify = notify.enqueue(
+                    conn, "merge.done", job["project_id"], job["number"], detail=text
+                )
+            elif result == "manual":
+                merge_notify = notify.enqueue(
+                    conn, "merge.manual", job["project_id"], job["number"], detail=text
+                )
+            elif result == "waiting":
+                merge_notify = notify.enqueue(
+                    conn, "merge.waiting", job["project_id"], job["number"], detail=text
+                )
+            else:
+                merge_notify = 0
+        else:
+            merge_notify = 0
+    if merge_notify:
+        notify.wake()
+    return {
+        "task": f"merge-{job['project_id']}-{job['number']}",
+        "number": job["number"],
+        "result": result,
+        "error": "" if result == "waiting" else error,
+        "commits": [tip] if tip else [],
+    }
+
+
+def _drain_merges() -> list[dict]:
+    with db.connect() as conn:
+        waiting = [
+            row["id"]
+            for row in conn.execute(
+                "SELECT id FROM runs WHERE stage='merge' AND result='waiting' ORDER BY id"
+            )
+        ]
+    results = []
+    while job := _claim_merge():
+        results.append(_execute_merge(job))
+    # Only retry jobs that were waiting before this drain, once per lock cycle.
+    for rid in waiting:
+        if job := _claim_merge(rid):
+            outcome = _execute_merge(job)
+            if outcome["result"] != "waiting":
+                results.append(outcome)
+    return results
+
+
+def queue_request(conn: sqlite3.Connection, pid: str) -> bool:
+    """Queue one project round; repeated requests keep their original place."""
+    if conn.execute("SELECT 1 FROM run_requests WHERE project_id=?", (pid,)).fetchone():
+        return False
+    conn.execute(
+        "INSERT INTO run_requests(project_id,created_at) VALUES(?,?)",
+        (pid, db.now()),
+    )
+    return True
+
+
+def _queued_projects() -> list[str]:
+    with db.connect() as conn:
+        return [
+            row[0]
+            for row in conn.execute(
+                "SELECT project_id FROM run_requests ORDER BY created_at, project_id"
+            )
+        ]
+
+
+def _drain_requests() -> list[dict]:
+    # A request remains in place until its round is over, so another click
+    # cannot add a duplicate batch while the worker is still busy.
+    results = []
+    for pid in _queued_projects():
+        results.extend(_jobs(pid, False))
+        with db.connect(write=True) as conn:
+            conn.execute("DELETE FROM run_requests WHERE project_id=?", (pid,))
+    return results
+
+
+def drain_requests(*, wait: bool = True) -> list[dict]:
+    """Consume queued web requests only; never take or move a scheduled turn."""
+    with (db.home() / "worker.lock").open("a") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX if wait else fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return []
+        return [*_drain_merges(), *_drain_requests()]
+
+
+def wake_requests() -> subprocess.Popen:
+    """Start a detached drainer after a web request; the DB request is durable."""
+    log = db.home() / "logs" / "manual-runs.log"
+    log.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    with log.open("ab") as out:
+        return subprocess.Popen(
+            [sys.executable, "-P", "-m", "bugpilot", "run", "--drain-requests"],
+            stdin=subprocess.DEVNULL,
+            stdout=out,
+            stderr=subprocess.STDOUT,
+            start_new_session=True,
+        )
+
+
+def run(pid: str | None = None, scheduled: bool = False) -> list[dict]:
+    if scheduled:
+        # 微信与 Android 预览的恢复与唤醒先于 worker.lock：一轮长修复不能阻塞预览恢复。
+        wechat.tick()
+        android.tick()
+        # 兜底派发待发与重试中的企业微信通知，不占用 worker.lock。
+        notify.drain()
+    with (db.home() / "worker.lock").open("a") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            if scheduled:
+                return []
+            raise RuntimeError("全局 Worker 正在执行，本次未重复领取") from None
+        results = _drain_merges()
+        if scheduled:
+            results.extend(_drain_requests())
+            with db.connect(write=True) as conn:
+                if not schedule.take_turn(conn, agents.config(conn).interval_minutes):
+                    return results
+            results.extend(_jobs(None, True))
+        else:
+            results.extend(_jobs(pid, scheduled))
+    return results
