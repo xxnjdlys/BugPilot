@@ -291,4 +291,31 @@ describe('问题列表自动刷新', () => {
     expect(view.get<HTMLInputElement>('[aria-label="搜索问题"]').element.value).toBe('#12')
     expect(view.findAll('.issue-row')).toHaveLength(2)
   })
+
+  it('模块下拉框独立标记用于手机端占满整行，并支持按模块筛选与清空', async () => {
+    const { workspace, mountList } = await listContext(`/p/${project.id}`)
+    workspace.projects = [project]
+    vi.spyOn(api, 'GET').mockResolvedValue({
+      response: new Response(),
+      data: [
+        { ...bug, number: 1, module: '切换宠物', description: '宠物切换异常' },
+        { ...bug, number: 2, module: '登录', description: '登录按钮无响应' },
+      ],
+    })
+    const view = mountList(project)
+    await flushPromises()
+    const moduleLabel = view.get('.filter-choice-module')
+    const moduleSelect = moduleLabel.get<HTMLSelectElement>('select[aria-label="模块"]')
+    expect(moduleSelect.findAll('option').map((option) => option.text())).toEqual([
+      '所有模块',
+      '登录',
+      '切换宠物',
+    ])
+    await moduleSelect.setValue('切换宠物')
+    expect(view.findAll('.issue-row')).toHaveLength(1)
+    expect(view.text()).toContain('宠物切换异常')
+    await view.get('.filter-clear').trigger('click')
+    expect(moduleSelect.element.value).toBe('')
+    expect(view.findAll('.issue-row')).toHaveLength(2)
+  })
 })

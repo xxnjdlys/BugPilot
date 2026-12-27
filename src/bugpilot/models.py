@@ -57,6 +57,10 @@ class User(BaseModel):
     wecom_name: str = ""
 
 
+class ProfileUpdate(Input):
+    name: str = Field(min_length=1, max_length=64)
+
+
 class MemberNotifyUpdate(Input):
     wecom_userid: WecomId = ""
     wecom_name: WecomName = ""

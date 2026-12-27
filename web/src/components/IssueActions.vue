@@ -8,7 +8,13 @@ import {
   isUploaded,
   platformSpecs,
 } from '../buildPlatforms'
-import { actionLabel, type BuildReady, issueActions, type IssueAction } from '../presentation'
+import {
+  actionLabel,
+  type BuildReady,
+  canAdminClose,
+  issueActions,
+  type IssueAction,
+} from '../presentation'
 import IssueActionDialog from './IssueActionDialog.vue'
 import type { DialogAction } from './IssueActionDialog.vue'
 
@@ -39,12 +45,14 @@ const dialogPlatform = computed(() =>
     : undefined,
 )
 const snapshotRunId = shallowRef<number | null | undefined>()
+function canRun(action: Transition['action'], platform?: PlatformKey) {
+  if (actions.value.some((item) => item.action === action && item.platform === platform))
+    return true
+  return action === 'close' && platform === undefined && canAdminClose(props.bug, props.user)
+}
+
 const canDialogAction = computed(
-  () =>
-    dialogAction.value != null &&
-    actions.value.some(
-      (item) => item.action === dialogAction.value && item.platform === dialogPlatformKey.value,
-    ),
+  () => dialogAction.value != null && canRun(dialogAction.value, dialogPlatformKey.value),
 )
 let dialogTrigger: HTMLElement | undefined
 
@@ -102,12 +110,7 @@ const buttons = computed(() => {
 })
 
 function choose(action: Transition['action'], event: Event, platform?: PlatformKey) {
-  if (
-    busy.value ||
-    dialogAction.value ||
-    !actions.value.some((item) => item.action === action && item.platform === platform)
-  )
-    return
+  if (busy.value || dialogAction.value || !canRun(action, platform)) return
   const entry = platform
     ? props.preview?.platforms?.find((item) => item.platform === platform)
     : undefined

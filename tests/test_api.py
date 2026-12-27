@@ -394,6 +394,99 @@ class ApiTest(unittest.TestCase):
         self.assertEqual(closed.status_code, 200, closed.text)
         self.assertEqual(closed.json()["status"], "closed")
 
+    def test_admin_can_close_non_retest_without_auto_merge_and_reporter_cannot(self):
+        with db.connect(write=True) as conn:
+            conn.execute("UPDATE projects SET auto_merge=1 WHERE id='A'")
+        for status in ("pending", "modified", "more", "manual"):
+            with self.subTest(status=status):
+                if status == "modified":
+                    number, detail = self.modified_issue()
+                else:
+                    issue = self.user.post(
+                        self.bugs, json={"description": f"管理员直接关闭-{status}"}
+                    ).json()
+                    number = issue["number"]
+                    detail = f"{self.bugs}/{number}"
+                    if status != "pending":
+                        with db.connect(write=True) as conn:
+                            conn.execute(
+                                "UPDATE bugs SET status=? WHERE project_id='A' AND number=?",
+                                (status, number),
+                            )
+                url = detail + "/transition"
+                # 提报人在非待复测状态不能直接关闭。
+                denied = self.user.post(
+                    url, json={"action": "close", "expected_run_id": None}
+                )
+                self.assertEqual(denied.status_code, 403, denied.text)
+                with patch("bugpilot.worker.wake_requests") as wake:
+                    closed = self.admin.post(
+                        url,
+                        json={
+                            "action": "close",
+                            "expected_run_id": None,
+                            "text": "重复提报，无需处理",
+                        },
+                    )
+                    self.assertEqual(closed.status_code, 200, closed.text)
+                    self.assertEqual(closed.json()["status"], "closed")
+                    wake.assert_not_called()
+                data = self.admin.get(detail).json()
+                self.assertFalse(any(r["stage"] == "merge" for r in data["runs"]))
+                self.assertFalse(any(e["kind"] == "merge" for e in data["events"]))
+                close_events = [e for e in data["events"] if e["kind"] == "close"]
+                self.assertEqual(len(close_events), 1)
+                self.assertIn("管理员关闭 Bug", close_events[0]["text"])
+                self.assertIn("重复提报，无需处理", close_events[0]["text"])
+                # 已关闭后不能再次关闭。
+                again = self.admin.post(
+                    url, json={"action": "close", "expected_run_id": None}
+                )
+                self.assertEqual(again.status_code, 409, again.text)
+
+    def test_admin_close_rejects_fixing_and_stops_starting_preview_in_modified(self):
+        fixing = self.user.post(
+            self.bugs, json={"description": "修复中不可关闭"}
+        ).json()
+        with db.connect(write=True) as conn:
+            conn.execute(
+                "UPDATE bugs SET status='fixing' WHERE project_id='A' AND number=?",
+                (fixing["number"],),
+            )
+        rejected = self.admin.post(
+            f"{self.bugs}/{fixing['number']}/transition",
+            json={"action": "close", "expected_run_id": None},
+        )
+        self.assertEqual(rejected.status_code, 409, rejected.text)
+
+        number, detail = self.modified_issue()
+        with db.connect(write=True) as conn:
+            run_id = conn.execute(
+                "INSERT INTO runs(project_id,number,stage,result,started_at,heartbeat,branch,commits) "
+                "VALUES('A',?,'preview','starting',?,1,'bugpilot/bug-A-1',?)",
+                (number, db.now(), json.dumps(["a" * 40])),
+            ).lastrowid
+        with patch("bugpilot.preview.stop") as stop:
+            stale = self.admin.post(
+                detail + "/transition",
+                json={"action": "close", "expected_run_id": run_id},
+            )
+            self.assertEqual(stale.status_code, 409, stale.text)
+            self.assertEqual(stale.json()["detail"], "状态已变更，当前操作不可用")
+            stop.assert_not_called()
+            closed = self.admin.post(
+                detail + "/transition",
+                json={"action": "close", "expected_run_id": None},
+            )
+            self.assertEqual(closed.status_code, 200, closed.text)
+            self.assertEqual(closed.json()["status"], "closed")
+            stop.assert_called_once()
+        with db.connect() as conn:
+            row = conn.execute(
+                "SELECT result FROM runs WHERE id=?", (run_id,)
+            ).fetchone()
+        self.assertEqual(row["result"], "stopped")
+
     def test_reset_member_code_keeps_identity_and_revokes_old_code(self):
         path = f"/api/projects/A/members/{self.uid}/code"
         number = self.user.post(self.bugs, json={"description": "旧码提交"}).json()[
@@ -1238,6 +1331,33 @@ class ApiTest(unittest.TestCase):
         reset = self.admin.patch("/api/projects/A", json={"name": ""})
         self.assertEqual(reset.status_code, 200, reset.text)
         self.assertEqual(reset.json()["name"], "A")
+
+    def test_admin_and_member_can_update_own_alias(self):
+        # Anonymous requests cannot update profile.
+        anon = self.client()
+        self.assertEqual(anon.patch("/api/me", json={"name": "游客"}).status_code, 401)
+        # Admin updates own alias (surrounding whitespace stripped).
+        admin_res = self.admin.patch("/api/me", json={"name": "  老王  "})
+        self.assertEqual(admin_res.status_code, 200, admin_res.text)
+        self.assertEqual(admin_res.json()["name"], "老王")
+        self.assertEqual(self.admin.get("/api/me").json()["name"], "老王")
+        # Member updates own alias without affecting admin; team list reflects new name.
+        member_res = self.user.patch("/api/me", json={"name": "小李"})
+        self.assertEqual(member_res.status_code, 200, member_res.text)
+        self.assertEqual(member_res.json()["name"], "小李")
+        self.assertEqual(self.user.get("/api/me").json()["name"], "小李")
+        self.assertEqual(self.admin.get("/api/me").json()["name"], "老王")
+        team = self.admin.get("/api/team/members").json()
+        self.assertEqual(next(m["name"] for m in team if m["id"] == self.uid), "小李")
+        # Subsequent submissions use the updated alias.
+        created = self.user.post(self.bugs, json={"description": "别名验证"})
+        self.assertEqual(created.status_code, 200, created.text)
+        self.assertEqual(created.json()["reporter"], "小李")
+        # Invalid inputs are rejected.
+        for bad in ("", "   ", "x" * 65, "bad\x07name"):
+            self.assertEqual(
+                self.user.patch("/api/me", json={"name": bad}).status_code, 422
+            )
 
     def test_project_head_cache_reuses_and_invalidates_on_new_commit(self):
         from bugpilot import repair as repair_mod

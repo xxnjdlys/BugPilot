@@ -64,7 +64,7 @@ function clear() {
             </option>
           </select>
         </label>
-        <label class="filter-choice">
+        <label class="filter-choice filter-choice-module">
           <span v-if="resultCount !== undefined" class="field-label">模块</span>
           <select v-model="moduleFilter" class="input" aria-label="模块">
             <option value="">{{ resultCount === undefined ? '所有模块' : '全部' }}</option>
@@ -183,14 +183,25 @@ function clear() {
     grid-template-columns: minmax(0, 1fr);
     gap: 8px;
   }
-  .select-filters {
+  .select-filters,
+  .is-workspace .select-filters {
     width: 100%;
     display: grid;
-    grid-template-columns: repeat(3, minmax(0, 1fr));
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 8px;
+  }
+  .filter-choice {
+    display: block;
+    min-width: 0;
+  }
+  .filter-choice-module {
+    grid-column: 1 / -1;
   }
   .select-filters .input {
     width: 100%;
     max-width: 100%;
+    padding-inline: 10px 28px;
+    background-position: right 8px center;
     font-size: 14px;
   }
   .filter-icon {

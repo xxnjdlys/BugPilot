@@ -72,6 +72,7 @@ from .models import (
     NotifyTestResult,
     NotifyUpdate,
     Preview,
+    ProfileUpdate,
     Project,
     ProjectPreview,
     ProjectPreviewAction,
@@ -264,6 +265,20 @@ def me(request: Request, response: Response) -> User | None:
                 "entry": "external" if request.app.state.external else "lan",
             }
         )
+
+
+@router.patch("/me")
+def update_me(data: ProfileUpdate, request: Request, ctx: Ctx) -> User:
+    if any(not ch.isprintable() for ch in data.name):
+        raise HTTPException(422, "别名不能包含控制字符")
+    ctx.conn.execute("UPDATE users SET name=? WHERE id=?", (data.name, ctx.user.id))
+    return ctx.user.model_copy(
+        update={
+            "name": data.name,
+            "preview": bool(os.getenv("BUGPILOT_PREVIEW_ID")),
+            "entry": "external" if request.app.state.external else "lan",
+        }
+    )
 
 
 @router.get("/projects")
@@ -1096,7 +1111,11 @@ def transition(
     action = data.action
     allowed, target, label = {
         "release": ({"modified"}, "retest", "提供测试版本"),
-        "close": ({"retest"}, "closed", "确认修复，关闭 Bug"),
+        "close": (
+            {"pending", "modified", "retest", "more", "manual"},
+            "closed",
+            "确认修复，关闭 Bug" if bug.status == "retest" else "管理员关闭 Bug",
+        ),
         "reopen": ({"retest"}, "pending", "复测未通过，重新处理"),
         "retry": ({"more", "manual"}, "pending", "重新加入修复队列"),
         "manual": ({"pending", "modified"}, "manual", "转交人工确认"),
@@ -1160,7 +1179,8 @@ def transition(
         action == "refresh_qr" and prod
     )
     reporter_allowed = (
-        action in {"close", "reopen"}
+        (action == "close" and bug.status == "retest")
+        or action == "reopen"
         or (action == "retry" and bug.status == "more")
         or (action == "refresh_qr" and not admin_only)
     )
@@ -1169,8 +1189,15 @@ def transition(
     if not (reporter_allowed and ctx.user.id == bug.reporter_id):
         ctx.require_admin()
     web_start = action == "start_preview" and entry is None
-    if (bug.status not in allowed and not replacing) or (
-        web_start and bug.status != "modified"
+    stale_retest_close = (
+        action == "close"
+        and bug.status != "retest"
+        and data.expected_run_id is not None
+    )
+    if (
+        (bug.status not in allowed and not replacing)
+        or (web_start and bug.status != "modified")
+        or stale_retest_close
     ):
         raise HTTPException(409, "状态已变更，当前操作不可用")
     rebuild = action == "start_preview" and active
@@ -1281,6 +1308,7 @@ def transition(
     accepted = None
     wants_merge = (
         action == "close"
+        and bug.status == "retest"
         and bool(ctx.require(pid)["auto_merge"])
         and not os.getenv("BUGPILOT_PREVIEW_ID")
     )
@@ -1389,10 +1417,15 @@ def transition(
         f"测试版本 {version}{attached}" if action == "release" else ""
     )
     if action == "close":
+        default_close_note = (
+            f"已由 {ctx.user.name} 确认关闭"
+            if bug.status == "retest"
+            else f"已由 {ctx.user.name} 直接关闭"
+        )
         merge_note = (
             f"已排入本地自动合入（{current.target_branch}）"
             if merge_id is not None
-            else (unmerged or "已由 " + ctx.user.name + " 确认关闭")
+            else (unmerged or default_close_note)
         )
         notify_detail = f"{data.text}；{merge_note}" if data.text else merge_note
     if notify_event and notify.enqueue(

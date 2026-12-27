@@ -152,7 +152,7 @@ components:
 
 ## Components
 **Buttons** — 2px 黑边白底硬阴影；主按钮黑底米白字；危险按钮深红底白字；禁用实底浅灰无阴影不位移；最小 44px 触达高度只在手机断点出现。
-**Inputs** — 2px 黑边白底 4px 圆角，悬停转纸黄；aria-invalid 转深红边；select 自带黑描边箭头；checkbox/radio 用 accent-color #111。
+**Inputs** — 2px 黑边白底 4px 圆角，悬停转纸黄；aria-invalid 转深红边；select 自带黑描边箭头；checkbox/radio 用 accent-color #111。问题列表筛选下拉栏在 ≤620px 手机端为 2 列（状态 + 优先级）且「模块」占满第二行（`grid-column: 1 / -1`），收紧下拉框左右内边距并维持 14px 字号，避免文字被箭头截断。
 **Badges（状态灯）** — 白底 2px 黑边 2px 硬阴影小牌，左侧 10px 方块灯按状态填色：pending 白、fixing 青、modified/retest 黄、more 半黄、manual/negative 粉、closed 白；文字保持黑。
 **Priority chip** — 黑体 P0–P3 小牌：P0 粉底、P1 黄底、其余白底。
 **Panels** — 3px 黑边白卡 6px 圆角 5px 硬阴影，panel-head 下边 2px 黑线；空态左对齐（黑体小标题 + 说明 + 按钮）。

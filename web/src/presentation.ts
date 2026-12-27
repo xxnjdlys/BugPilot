@@ -261,6 +261,11 @@ function refreshable(bug: Bug, user: User, reporter: boolean, wechat: BuildPrevi
   )
 }
 
+/** 管理员可在除「修复中」「已关闭」外的所有状态直接关闭问题。 */
+export function canAdminClose(bug: Bug, user?: User | null) {
+  return user?.admin === true && bug.status !== 'fixing' && bug.status !== 'closed'
+}
+
 export function issueActions(
   bug: Bug,
   user: User,

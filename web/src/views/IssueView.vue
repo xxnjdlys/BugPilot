@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { ArrowLeft, Copy, RefreshCw } from 'lucide-vue-next'
+import { ArrowLeft, CircleX, Copy, RefreshCw } from 'lucide-vue-next'
 import { computed, nextTick, shallowRef, useTemplateRef, watch } from 'vue'
 import { RouterLink, useRoute } from 'vue-router'
 import { ApiError, api, checked } from '../api'
@@ -21,7 +21,7 @@ import { useQuery } from '../composables/useQuery'
 import { useToast } from '../composables/useToast'
 import { useVisibleRefresh } from '../composables/useVisibleRefresh'
 import { copyIssueDetail } from '../issueCopy'
-import { dateText, priorityLabels } from '../presentation'
+import { canAdminClose, dateText, priorityLabels } from '../presentation'
 import { useWorkspace } from '../stores/workspace'
 
 const props = defineProps<{ project: Project }>()
@@ -78,6 +78,12 @@ usePackageScan(
   },
 )
 const actions = useTemplateRef<InstanceType<typeof IssueActions>>('actions')
+const showAdminClose = computed(() =>
+  detail.data.value ? canAdminClose(detail.data.value.bug, workspace.user) : false,
+)
+function openCloseDialog(event: Event) {
+  actions.value?.choose('close', event)
+}
 // 统一卡里的按钮走「处理问题」的同一个确认弹窗。
 function onBuildAction(payload: {
   action: Transition['action']
@@ -172,6 +178,16 @@ async function copyDetail() {
         <ArrowLeft :size="16" /> {{ fromWorkspace ? '返回筛选结果' : '返回问题列表' }}
       </RouterLink>
       <div class="toolbar-actions">
+        <button
+          v-if="showAdminClose"
+          class="button button-secondary"
+          type="button"
+          :disabled="transition.pending.value || detail.pending.value"
+          aria-haspopup="dialog"
+          @click="openCloseDialog"
+        >
+          <CircleX :size="15" /> 关闭问题
+        </button>
         <button
           class="button button-secondary"
           type="button"
@@ -366,11 +382,14 @@ async function copyDetail() {
 <style scoped lang="scss">
 .issue-detail-toolbar {
   display: flex;
+  flex-wrap: wrap;
+  align-items: center;
   justify-content: space-between;
   gap: 9px;
 }
 .toolbar-actions {
   display: flex;
+  flex-wrap: wrap;
   gap: 9px;
 }
 .detail-grid {

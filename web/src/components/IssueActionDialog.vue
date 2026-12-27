@@ -56,6 +56,10 @@ const inFlight = computed(() => (props.platform ? isBuilding(props.platform) : f
 const rebuilding = computed(
   () => props.action === 'start_preview' && Boolean(props.platform) && props.snapshotRunId != null,
 )
+const directClose = computed(() => props.action === 'close' && props.bug.status !== 'retest')
+const webPreviewActive = computed(
+  () => props.preview?.status === 'starting' || props.preview?.status === 'ready',
+)
 const acceptanceAction = computed(() => props.action === 'close' || props.action === 'reopen')
 const previewRunAction = computed(
   () => rebuilding.value || props.action === 'stop_preview' || props.action === 'refresh_qr',
@@ -182,7 +186,9 @@ const noteLabel = computed(() => {
 const notePlaceholder = computed(() => {
   switch (props.action) {
     case 'close':
-      return '例如：已在测试版本中验证，翻页正常。'
+      return directClose.value
+        ? '例如：重复提报、无需修复或已在线下处理。'
+        : '例如：已在测试版本中验证，翻页正常。'
     case 'retry':
       return props.bug.status === 'more'
         ? '例如：已补充复现步骤和截图，请继续排查。'
@@ -575,35 +581,44 @@ function submit() {
         </p>
         <div v-else-if="action === 'close'" id="action-dialog-effect" class="notice notice-warn">
           <div class="close-facts">
-            <div v-if="prodReady" class="close-production" role="alert">
-              <AlertTriangle :size="16" aria-hidden="true" />
-              <div>
-                <strong>可能操作正式服务端数据</strong>
-                <p>本次验收的是正式构建，真机上的操作可能影响正式数据。</p>
-              </div>
-            </div>
-            <!-- 本次验收列出全部就绪的端；端名与运行编号之间的间隔由样式给出，不依赖空白。 -->
-            <p v-if="acceptanceFacts.length" class="close-acceptance">
-              本次验收：<template v-for="(item, index) in acceptanceFacts" :key="item.platform">
-                <span v-if="index">、</span>
-                <strong>{{ item.label }}</strong>
-                <code v-if="item.runId != null" class="mono close-run">#{{ item.runId }}</code>
-                <span>（{{ item.detail }}）</span> </template
-              >。
-            </p>
-            <div v-if="preview?.merge_on_close && preview.commit && preview.target_branch">
-              <strong>关闭后将排队自动合入</strong>
+            <template v-if="directClose">
               <p>
-                目标：本地 <strong class="mono">{{ preview.target_branch }}</strong> 分支<span
-                  class="close-effect-part"
-                  >（提交 <code class="mono">{{ preview.commit.slice(0, 8) }}</code>）。</span
-                ><span class="close-effect-part">不推送、不部署。</span>
+                直接关闭只更新问题状态，不会自动合入本地基线分支。{{
+                  webPreviewActive ? '当前隔离预览会随之停止。' : ''
+                }}
               </p>
-            </div>
-            <p v-else-if="preview?.auto_merge">
-              没有与当前修复提交绑定的预览或测试版本；关闭只更新状态，修复分支需手动合并。
-            </p>
-            <p v-else>关闭只更新状态，不会自动合并或部署。</p>
+            </template>
+            <template v-else>
+              <div v-if="prodReady" class="close-production" role="alert">
+                <AlertTriangle :size="16" aria-hidden="true" />
+                <div>
+                  <strong>可能操作正式服务端数据</strong>
+                  <p>本次验收的是正式构建，真机上的操作可能影响正式数据。</p>
+                </div>
+              </div>
+              <!-- 本次验收列出全部就绪的端；端名与运行编号之间的间隔由样式给出，不依赖空白。 -->
+              <p v-if="acceptanceFacts.length" class="close-acceptance">
+                本次验收：<template v-for="(item, index) in acceptanceFacts" :key="item.platform">
+                  <span v-if="index">、</span>
+                  <strong>{{ item.label }}</strong>
+                  <code v-if="item.runId != null" class="mono close-run">#{{ item.runId }}</code>
+                  <span>（{{ item.detail }}）</span> </template
+                >。
+              </p>
+              <div v-if="preview?.merge_on_close && preview.commit && preview.target_branch">
+                <strong>关闭后将排队自动合入</strong>
+                <p>
+                  目标：本地 <strong class="mono">{{ preview.target_branch }}</strong> 分支<span
+                    class="close-effect-part"
+                    >（提交 <code class="mono">{{ preview.commit.slice(0, 8) }}</code>）。</span
+                  ><span class="close-effect-part">不推送、不部署。</span>
+                </p>
+              </div>
+              <p v-else-if="preview?.auto_merge">
+                没有与当前修复提交绑定的预览或测试版本；关闭只更新状态，修复分支需手动合并。
+              </p>
+              <p v-else>关闭只更新状态，不会自动合并或部署。</p>
+            </template>
             <p v-if="waitingEntries.length" class="close-cancel">
               <Info :size="16" aria-hidden="true" />
               <span

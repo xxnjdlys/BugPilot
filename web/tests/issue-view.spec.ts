@@ -583,3 +583,99 @@ describe('详情轮询与测试版本', () => {
     ).toEqual(['1.2.0-rc.2'])
   })
 })
+
+describe('管理员顶部关闭问题按钮', () => {
+  it('在除修复中和已关闭外的状态显示于复制详情左侧，成员不显示', async () => {
+    for (const status of ['pending', 'modified', 'retest', 'more', 'manual'] as const) {
+      const view = openIssue([], [], { bug: { ...bug, status } })
+      useWorkspace().user = admin
+      await flushPromises()
+      const labels = view.findAll('.toolbar-actions .button').map((item) => item.text().trim())
+      expect(labels).toEqual(['关闭问题', '复制详情', '刷新'])
+      view.unmount()
+    }
+
+    for (const status of ['fixing', 'closed'] as const) {
+      const view = openIssue([], [], { bug: { ...bug, status } })
+      useWorkspace().user = admin
+      await flushPromises()
+      const labels = view.findAll('.toolbar-actions .button').map((item) => item.text().trim())
+      expect(labels).toEqual(['复制详情', '刷新'])
+      view.unmount()
+    }
+
+    const memberView = openIssue([], [], { bug: { ...bug, status: 'modified' } })
+    useWorkspace().user = reporter
+    await flushPromises()
+    expect(
+      memberView.findAll('.toolbar-actions .button').map((item) => item.text().trim()),
+    ).toEqual(['复制详情', '刷新'])
+  })
+
+  it('已修改状态下管理员点顶部关闭问题，经统一弹窗直接关闭且不提示自动合入', async () => {
+    const modified = { ...bug, status: 'modified' as const }
+    const closed = { ...bug, status: 'closed' as const }
+    const preview: Preview = {
+      enabled: false,
+      status: 'idle',
+      acceptance_run_id: null,
+      auto_merge: true,
+      merge_on_close: false,
+      commit: 'a7c91f2c90123456',
+      target_branch: 'develop',
+      platforms: [
+        {
+          platform: 'android',
+          enabled: true,
+          status: 'building',
+          run_id: 15,
+          error: '',
+          android: { step: 'pack' },
+        },
+      ],
+    }
+    const view = openIssue([], [], { bug: modified, preview })
+    const workspace = useWorkspace()
+    workspace.user = admin
+    const loadProjects = vi.spyOn(workspace, 'loadProjects').mockResolvedValue(undefined)
+    const post = vi
+      .spyOn(api, 'POST')
+      .mockResolvedValueOnce({ response: new Response(), data: closed })
+    await flushPromises()
+
+    const closeButton = view
+      .findAll('.toolbar-actions .button')
+      .find((item) => item.text().includes('关闭问题'))
+    expect(closeButton).toBeDefined()
+    await closeButton?.trigger('click')
+    await flushPromises()
+
+    const dialog = view.get('dialog')
+    expect(dialog.text()).toContain('关闭问题')
+    expect(dialog.text()).toContain('直接关闭只更新问题状态，不会自动合入本地基线分支。')
+    expect(dialog.text()).toContain('Android 还没就绪，关闭会取消这些构建。')
+    expect(dialog.text()).not.toContain('关闭后将排队自动合入')
+
+    await dialog.get('textarea').setValue('已在线下修复')
+    vi.mocked(api.GET).mockResolvedValueOnce({
+      response: new Response(),
+      data: { bug: closed, events: [], runs: [], preview: { ...preview, platforms: [] } },
+    })
+    await dialog.get('form').trigger('submit')
+    await flushPromises()
+
+    expect(post).toHaveBeenCalledWith(
+      '/api/projects/{pid}/bugs/{number}/transition',
+      expect.objectContaining({
+        body: { action: 'close', expected_run_id: null, text: '已在线下修复' },
+      }),
+    )
+    expect(view.find('dialog').exists()).toBe(false)
+    expect(view.get('[data-od-id="issue-details"]').text()).toContain('已关闭')
+    expect(view.findAll('.toolbar-actions .button').map((item) => item.text().trim())).toEqual([
+      '复制详情',
+      '刷新',
+    ])
+    expect(loadProjects).toHaveBeenCalledOnce()
+  })
+})
