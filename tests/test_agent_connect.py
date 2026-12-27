@@ -1,0 +1,424 @@
+import io
+import json
+import os
+from pathlib import Path
+import runpy
+import tempfile
+import unittest
+from unittest.mock import patch
+import zipfile
+
+from fastapi.testclient import TestClient
+
+from bugpilot import __main__ as cli_main
+from bugpilot import agent_connect, cert, db
+from bugpilot.api import create_app
+from bugpilot.cli_ui import UI
+
+
+class _FakeTTY(io.StringIO):
+    def isatty(self) -> bool:
+        return True
+
+
+class AgentConnectTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.data_home = self.tmp / "bugpilot_home"
+        self.enterContext(patch.dict(os.environ, BUGPILOT_HOME=str(self.data_home)))
+
+    def test_connect_and_uninstall_across_all_13_agents_and_os_layouts(self):
+        for plat in ("macos", "linux", "windows"):
+            with self.subTest(platform=plat):
+                home = self.tmp / f"home_{plat}"
+                appdata = home / "AppData" / "Roaming"
+                xdg = home / ".config"
+
+                # 1. Antigravity (user config.json must stay untouched)
+                (home / ".gemini" / "config").mkdir(parents=True)
+                ag_user_cfg = home / ".gemini" / "config" / "config.json"
+                ag_user_cfg.write_text('{"theme":"paper"}\n', encoding="utf-8")
+
+                # 2. Claude Code (existing user skill + sibling MCP)
+                (home / ".claude" / "skills" / "my-custom-skill").mkdir(parents=True)
+                (
+                    home / ".claude" / "skills" / "my-custom-skill" / "SKILL.md"
+                ).write_text("# Custom\n", encoding="utf-8")
+                (home / ".claude.json").write_text(
+                    json.dumps({"mcpServers": {"other": {"command": "other-mcp"}}}),
+                    encoding="utf-8",
+                )
+
+                # 3. Claude Desktop
+                cd_dir = (
+                    appdata / "Claude"
+                    if plat == "windows"
+                    else (
+                        home / "Library" / "Application Support" / "Claude"
+                        if plat == "macos"
+                        else xdg / "Claude"
+                    )
+                )
+                cd_dir.mkdir(parents=True)
+                (cd_dir / "claude_desktop_config.json").write_text(
+                    json.dumps({"mcpServers": {"keep-me": {"command": "keep"}}}),
+                    encoding="utf-8",
+                )
+
+                # 4-5. Codex & Cursor
+                (home / ".codex").mkdir(parents=True)
+                (home / ".cursor").mkdir(parents=True)
+
+                # 6. Z Code (mcp.servers schema + existing sibling server)
+                (home / ".zcode" / "cli").mkdir(parents=True)
+                (home / ".zcode" / "cli" / "config.json").write_text(
+                    json.dumps(
+                        {
+                            "hooks": {},
+                            "mcp": {
+                                "servers": {
+                                    "existing-z": {
+                                        "type": "stdio",
+                                        "command": "node",
+                                        "args": ["z.js"],
+                                    }
+                                }
+                            },
+                        }
+                    ),
+                    encoding="utf-8",
+                )
+
+                # 7. Kimi Code
+                (home / ".kimi-code").mkdir(parents=True)
+                (home / ".kimi-code" / "mcp.json").write_text(
+                    json.dumps({"mcpServers": {"kimi-ext": {"command": "uvx"}}}),
+                    encoding="utf-8",
+                )
+
+                # 8. MiniMax Code (`mcode` AGENT_PLUGINS_V1)
+                (home / ".minimax").mkdir(parents=True)
+
+                # 9-13. Qwen Code, Trae (+ Trae CN), OpenCode, Windsurf, GitHub Copilot
+                (home / ".qwen").mkdir(parents=True)
+                (home / ".trae").mkdir(parents=True)
+                (home / ".trae-cn").mkdir(parents=True)
+                oc_dir = (
+                    (home / ".config" / "opencode")
+                    if plat == "windows"
+                    else (xdg / "opencode")
+                )
+                oc_dir.mkdir(parents=True)
+                (home / ".codeium" / "windsurf").mkdir(parents=True)
+                (home / ".copilot").mkdir(parents=True)
+
+                res = agent_connect.connect_agents(
+                    home=home,
+                    platform_kind=plat,
+                    appdata=appdata,
+                    xdg_config=xdg,
+                    bugpilot_bin="/opt/bugpilot/bin/bugpilot",
+                )
+                self.assertTrue(res["ok"])
+                installed_ids = [item["agent"] for item in res["installed"]]
+                self.assertEqual(installed_ids, list(agent_connect.SUPPORTED_AGENTS))
+
+                # Antigravity user config.json untouched
+                self.assertEqual(
+                    ag_user_cfg.read_text(encoding="utf-8"), '{"theme":"paper"}\n'
+                )
+                self.assertFalse((home / ".agents" / "skills" / "bugpilot").exists())
+
+                # Z Code `mcp.servers.bugpilot` check
+                zcode_cfg = json.loads(
+                    (home / ".zcode" / "cli" / "config.json").read_text(
+                        encoding="utf-8"
+                    )
+                )
+                self.assertIn("existing-z", zcode_cfg["mcp"]["servers"])
+                self.assertEqual(
+                    zcode_cfg["mcp"]["servers"]["bugpilot"],
+                    {
+                        "type": "stdio",
+                        "command": "/opt/bugpilot/bin/bugpilot",
+                        "args": ["mcp"],
+                        "enabled": True,
+                    },
+                )
+                self.assertTrue(
+                    (home / ".zcode" / "skills" / "bugpilot" / "SKILL.md").is_file()
+                )
+
+                # Kimi Code check
+                kimi_cfg = json.loads(
+                    (home / ".kimi-code" / "mcp.json").read_text(encoding="utf-8")
+                )
+                self.assertIn("kimi-ext", kimi_cfg["mcpServers"])
+                self.assertIn("bugpilot", kimi_cfg["mcpServers"])
+                self.assertTrue(
+                    (home / ".kimi-code" / "skills" / "bugpilot" / "SKILL.md").is_file()
+                )
+
+                # MiniMax Code AGENT_PLUGINS_V1 schema & bare executable check
+                mm_plug = home / ".minimax" / "plugins" / "bugpilot"
+                mm_manifest = json.loads(
+                    (mm_plug / "plugin.json").read_text(encoding="utf-8")
+                )
+                self.assertEqual(
+                    mm_manifest["$schema"], agent_connect.AGENT_PLUGINS_PLUGIN_SCHEMA
+                )
+                mm_mcp = json.loads((mm_plug / "mcp.json").read_text(encoding="utf-8"))
+                self.assertEqual(
+                    mm_mcp["$schema"], agent_connect.AGENT_PLUGINS_MCP_SCHEMA
+                )
+                mm_srv = mm_mcp["mcpServers"]["bugpilot"]
+                self.assertNotIn("/", mm_srv["command"])
+                self.assertNotIn("\\", mm_srv["command"])
+                self.assertEqual(mm_srv["args"], ["${PLUGIN_ROOT}/bin/launch_mcp.py"])
+
+                # Qwen, Trae/Trae-CN, OpenCode, Windsurf, Copilot checks
+                self.assertTrue(
+                    (home / ".qwen" / "skills" / "bugpilot" / "SKILL.md").is_file()
+                )
+                self.assertTrue(
+                    (home / ".trae" / "skills" / "bugpilot" / "SKILL.md").is_file()
+                )
+                self.assertTrue(
+                    (home / ".trae-cn" / "skills" / "bugpilot" / "SKILL.md").is_file()
+                )
+                self.assertTrue((oc_dir / "skills" / "bugpilot" / "SKILL.md").is_file())
+                self.assertTrue(
+                    (
+                        home
+                        / ".codeium"
+                        / "windsurf"
+                        / "skills"
+                        / "bugpilot"
+                        / "SKILL.md"
+                    ).is_file()
+                )
+                self.assertTrue(
+                    (home / ".copilot" / "skills" / "bugpilot" / "SKILL.md").is_file()
+                )
+
+                # Uninstall removes all 13 cleanly while preserving user's sibling configs
+                un = agent_connect.uninstall_agents(
+                    home=home,
+                    platform_kind=plat,
+                    appdata=appdata,
+                    xdg_config=xdg,
+                )
+                self.assertEqual(
+                    set(un["removed"]), set(agent_connect.SUPPORTED_AGENTS)
+                )
+                self.assertFalse(mm_plug.exists())
+                zcode_after = json.loads(
+                    (home / ".zcode" / "cli" / "config.json").read_text(
+                        encoding="utf-8"
+                    )
+                )
+                self.assertEqual(
+                    list(zcode_after["mcp"]["servers"].keys()), ["existing-z"]
+                )
+                kimi_after = json.loads(
+                    (home / ".kimi-code" / "mcp.json").read_text(encoding="utf-8")
+                )
+                self.assertEqual(list(kimi_after["mcpServers"].keys()), ["kimi-ext"])
+
+    def test_portable_plugin_zip_desensitization_and_remote_installer(self):
+        app = create_app()
+        client = self.enterContext(TestClient(app, base_url="http://127.0.0.1"))
+        secret_code = db.admin_code()
+        self.assertEqual(
+            client.post("/api/login", json={"code": secret_code}).status_code, 200
+        )
+
+        fake_ca = cert.RootCert(
+            path=self.data_home / "root.crt",
+            pem_bytes=b"-----BEGIN CERTIFICATE-----\nFAKECA==\n-----END CERTIFICATE-----\n",
+            der_bytes=b"FAKE",
+            sha256="a" * 64,
+            fingerprint="AA:AA",
+            short_code="AAAA·AAAA",
+            subject="BugPilot Local CA",
+            not_before="2026-01-01",
+            not_after="2036-01-01",
+        )
+        with (
+            patch.dict(os.environ, BUGPILOT_LAN_IP="192.168.1.88"),
+            patch("bugpilot.cert.load_root_cert", return_value=fake_ca),
+        ):
+            meta = client.get("/api/agent-plugin")
+            self.assertEqual(meta.status_code, 200, meta.text)
+            self.assertEqual(
+                meta.json()["mcp_url"], "https://192.168.1.88:8443/api/mcp"
+            )
+            self.assertTrue(meta.json()["ca_available"])
+
+            dl = client.get("/api/agent-plugin.zip")
+            self.assertEqual(dl.status_code, 200)
+            self.assertEqual(dl.headers["content-type"], "application/zip")
+
+        extract_dir = self.tmp / "unpacked"
+        with zipfile.ZipFile(io.BytesIO(dl.content)) as zf:
+            names = set(zf.namelist())
+            self.assertIn("bugpilot/plugin.json", names)
+            self.assertIn("bugpilot/skills/bugpilot/SKILL.md", names)
+            self.assertIn("bugpilot/bin/bugpilot_mcp_bridge.py", names)
+            self.assertIn("bugpilot/bin/install_plugin.py", names)
+            self.assertIn("bugpilot/tools_catalog.json", names)
+            self.assertIn("bugpilot/cert/bugpilot-root-ca.crt", names)
+            for member in names:
+                raw_text = zf.read(member).decode("utf-8", errors="ignore")
+                self.assertNotIn(secret_code, raw_text)
+            zf.extractall(extract_dir)
+
+        # Exercise portable `install_plugin.py` on a simulated remote PC with Z Code, Kimi Code, and MiniMax Code.
+        installer_mod = runpy.run_path(
+            str(extract_dir / "bugpilot" / "bin" / "install_plugin.py")
+        )
+        remote_home = self.tmp / "remote_pc_home"
+        for d in (".gemini", ".cursor", ".zcode", ".kimi-code", ".minimax"):
+            (remote_home / d).mkdir(parents=True)
+        remote_cfg = remote_home / ".config" / "bugpilot-agent"
+
+        bridge_path = installer_mod["stage_runtime"](
+            remote_cfg, "https://192.168.1.88:8443/api/mcp", "member-invite-xyz"
+        )
+        self.assertTrue(bridge_path.is_file())
+        targets = ["antigravity", "cursor", "zcode", "kimi-code", "minimax-code"]
+        installed = installer_mod["install_to_agents"](
+            bridge_path, targets, home=remote_home
+        )
+        self.assertEqual(len(installed), 5)
+        zcode_mcp_raw = (remote_home / ".zcode" / "cli" / "config.json").read_text(
+            encoding="utf-8"
+        )
+        self.assertNotIn("member-invite-xyz", zcode_mcp_raw)
+
+        removed = installer_mod["uninstall_from_agents"](targets, home=remote_home)
+        self.assertEqual(set(removed), set(targets))
+
+    def test_cli_connect_path_and_export_json(self):
+        skills_dir = self.tmp / "repo_skills"
+        out_zip = self.tmp / "exported.zip"
+
+        buf = io.StringIO()
+        with patch("sys.stdout", buf):
+            rc = cli_main.main(["connect", "--path", str(skills_dir), "--json"])
+        self.assertEqual(rc, 0)
+        res = json.loads(buf.getvalue())
+        self.assertTrue(res["ok"])
+        self.assertTrue((skills_dir / "bugpilot" / "SKILL.md").is_file())
+        self.assertTrue((skills_dir / "bugpilot-onboard" / "SKILL.md").is_file())
+
+        buf2 = io.StringIO()
+        with patch("sys.stdout", buf2):
+            rc2 = cli_main.main(
+                [
+                    "connect",
+                    "export",
+                    str(out_zip),
+                    "--url",
+                    "https://bugpilotlan.example.com:8443",
+                    "--json",
+                ]
+            )
+        self.assertEqual(rc2, 0)
+        exp = json.loads(buf2.getvalue())
+        self.assertTrue(exp["ok"])
+        self.assertTrue(out_zip.is_file())
+
+        buf3 = io.StringIO()
+        with patch("sys.stdout", buf3):
+            rc3 = cli_main.main(
+                ["connect", "uninstall", "--path", str(skills_dir), "--json"]
+            )
+        self.assertEqual(rc3, 0)
+        self.assertFalse((skills_dir / "bugpilot").exists())
+
+    def test_interactive_multiselect_installs_only_chosen_agents_and_supports_all_flag(
+        self,
+    ):
+        home = self.tmp / "interactive_home"
+        for d in (".gemini", ".zcode", ".minimax", ".kimi-code"):
+            (home / d).mkdir(parents=True)
+
+        with patch("pathlib.Path.home", return_value=home):
+            # 1. Interactive Enter without selecting anything -> installs 0, prints Space hint.
+            out_empty = _FakeTTY()
+            ui_empty = UI(stdin=_FakeTTY("\n"), stdout=out_empty)
+            args_default = cli_main.parser().parse_args(["connect"])
+            self.assertEqual(cli_main._run_connect_cli(args_default, ui_empty), 0)
+            self.assertIn("未勾选任何 AI 助手", out_empty.getvalue())
+            self.assertFalse((home / ".zcode" / "skills" / "bugpilot").exists())
+            self.assertFalse((home / ".minimax" / "plugins" / "bugpilot").exists())
+
+            # 2. Interactive selection of ONLY Z Code and MiniMax Code (items 2 and 4 in detected order:
+            # antigravity=1, zcode=2, kimi-code=3, minimax-code=4).
+            out_pick = _FakeTTY()
+            ui_pick = UI(stdin=_FakeTTY("2,4\n"), stdout=out_pick)
+            self.assertEqual(cli_main._run_connect_cli(args_default, ui_pick), 0)
+            self.assertTrue(
+                (home / ".zcode" / "skills" / "bugpilot" / "SKILL.md").is_file()
+            )
+            self.assertTrue(
+                (home / ".minimax" / "plugins" / "bugpilot" / "plugin.json").is_file()
+            )
+            # Antigravity & Kimi Code were NOT selected, so they must remain untouched!
+            self.assertFalse(
+                (home / ".gemini" / "config" / "plugins" / "bugpilot").exists()
+            )
+            self.assertFalse((home / ".kimi-code" / "skills" / "bugpilot").exists())
+
+            # 3. Interactive uninstall lists only the 2 installed ones (zcode=1, minimax-code=2); pick 1 (zcode).
+            out_un = _FakeTTY()
+            ui_un = UI(stdin=_FakeTTY("1\n"), stdout=out_un)
+            args_un = cli_main.parser().parse_args(["connect", "uninstall"])
+            self.assertEqual(cli_main._run_connect_cli(args_un, ui_un), 0)
+            self.assertFalse((home / ".zcode" / "skills" / "bugpilot").exists())
+            self.assertTrue(
+                (home / ".minimax" / "plugins" / "bugpilot" / "plugin.json").is_file()
+            )
+
+            # 4. `--all` flag skips prompt and installs all detected agents.
+            out_all = _FakeTTY()
+            ui_all = UI(stdin=_FakeTTY(""), stdout=out_all)
+            args_all = cli_main.parser().parse_args(["connect", "--all"])
+            self.assertEqual(cli_main._run_connect_cli(args_all, ui_all), 0)
+            self.assertTrue(
+                (home / ".gemini" / "config" / "plugins" / "bugpilot").is_dir()
+            )
+            self.assertTrue((home / ".kimi-code" / "skills" / "bugpilot").is_dir())
+
+    def test_portable_installer_supports_custom_path_install_and_uninstall(self):
+        import runpy
+        import zipfile
+
+        zip_bytes = agent_connect.build_portable_plugin_zip("https://192.168.1.9:8443")
+        extracted = self.tmp / "portable_extracted"
+        with zipfile.ZipFile(io.BytesIO(zip_bytes)) as zf:
+            zf.extractall(extracted)
+
+        installer_script = extracted / "bugpilot" / "bin" / "install_plugin.py"
+        mod = runpy.run_path(str(installer_script))
+        custom_skills = self.tmp / "custom_portable_skills"
+
+        out_install = io.StringIO()
+        with patch("sys.stdout", out_install):
+            rc_in = mod["main"](["--path", str(custom_skills)])
+        self.assertEqual(rc_in, 0)
+        self.assertTrue((custom_skills / "bugpilot" / "SKILL.md").is_file())
+        self.assertTrue(
+            (custom_skills / "bugpilot" / ".bugpilot-managed.json").is_file()
+        )
+
+        out_remove = io.StringIO()
+        with patch("sys.stdout", out_remove):
+            rc_rm = mod["main"](["--uninstall", "--path", str(custom_skills)])
+        self.assertEqual(rc_rm, 0)
+        self.assertFalse((custom_skills / "bugpilot").exists())
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -1,0 +1,104 @@
+<script setup lang="ts">
+import { shallowRef } from 'vue'
+import { RouterLink, useRouter } from 'vue-router'
+import { api, checked } from '../api'
+import type { Project, Submission } from '../api'
+import ReportForm from '../components/ReportForm.vue'
+import { useMutation } from '../composables/useMutation'
+import { useWorkspace } from '../stores/workspace'
+import { uploadAttachment } from '../uploads'
+
+const props = defineProps<{ project: Project }>()
+const router = useRouter()
+const workspace = useWorkspace()
+const files = shallowRef<File[]>([])
+const number = shallowRef<number>()
+const uploadedCount = shallowRef(0)
+const awaitingImages = shallowRef(false)
+const progress = shallowRef('')
+const { run, pending, error } = useMutation()
+
+async function upload(pid: string, issueNumber: number) {
+  let file = files.value[0]
+  while (file) {
+    progress.value = `问题 #${issueNumber} 已创建，正在上传第 ${uploadedCount.value + 1} 张截图…`
+    await uploadAttachment(pid, issueNumber, file)
+    uploadedCount.value++
+    files.value = files.value.slice(1)
+    file = files.value[0]
+  }
+  if (awaitingImages.value) {
+    await checked(
+      api.POST('/api/projects/{pid}/bugs/{number}/transition', {
+        params: { path: { pid, number: issueNumber } },
+        body: { action: 'retry', text: '截图已上传' },
+      }),
+    )
+  }
+  void workspace.loadProjects()
+  await router.push({ name: 'issue', params: { pid, number: issueNumber } })
+}
+
+function submit(body: Submission) {
+  void run(async () => {
+    const pid = props.project.id
+    const bug = await checked(
+      api.POST('/api/projects/{pid}/bugs', {
+        params: { path: { pid }, query: { uploading: files.value.length > 0 } },
+        body,
+        signal: AbortSignal.timeout(25_000),
+      }),
+    )
+    number.value = bug.number
+    awaitingImages.value = bug.status === 'more'
+    await upload(pid, bug.number)
+  })
+}
+function retry() {
+  const issueNumber = number.value
+  if (issueNumber !== undefined) void run(() => upload(props.project.id, issueNumber))
+}
+</script>
+
+<template>
+  <section class="panel report-panel" aria-labelledby="report-title" data-od-id="report-form">
+    <div class="panel-head">
+      <div>
+        <h2 id="report-title">提交问题</h2>
+        <p class="quiet small">只需填写描述，其余信息可稍后补充。</p>
+      </div>
+    </div>
+    <ReportForm
+      v-model="files"
+      :pending="pending"
+      :created="number !== undefined"
+      :error="error"
+      :progress="
+        error && number !== undefined ? `问题 #${number} 已创建，剩余截图尚未上传。` : progress
+      "
+      @submit="submit"
+      @retry="retry"
+    >
+      <template #cancel>
+        <RouterLink
+          v-if="!pending && number !== undefined"
+          class="button button-secondary"
+          :to="{ name: 'issue', params: { pid: project.id, number } }"
+          >查看已创建的问题</RouterLink
+        >
+        <RouterLink
+          v-else-if="!pending"
+          class="button button-secondary"
+          :to="{ name: 'project', params: { pid: project.id } }"
+          >取消</RouterLink
+        >
+      </template>
+    </ReportForm>
+  </section>
+</template>
+
+<style scoped>
+.report-panel {
+  max-width: 825px;
+}
+</style>

@@ -1,0 +1,280 @@
+/**
+ * BugPilot guard for Pi (loaded with `pi -e`, while Pi itself stays outside any sandbox).
+ *
+ * Pi keeps the credentials and talks to the provider; only its tools are constrained:
+ *   1. `bash` is rebuilt with `createBashTool(cwd, { operations })` so every command runs
+ *      as `/usr/bin/sandbox-exec -f <profile> /bin/bash -c <command>` with a whitelisted
+ *      environment. Pi's own local backend would spawn the shell detached, in a process
+ *      group of its own that BugPilot could no longer stop; the custom operations keep the
+ *      command in Pi's process group, so ending the Pi run ends everything it started.
+ *   2. `read`/`edit`/`write`/`grep`/`find`/`ls` are checked in `tool_call`: the path is
+ *      normalised exactly like Pi does before execution (Unicode spaces, leading `@`,
+ *      `~`, `file://`, resolved against Pi's cwd), resolved to the real path of its
+ *      nearest existing ancestor plus the missing tail (a new file may sit under a
+ *      symlinked directory), and must stay inside the task root and away from `.git`.
+ *      The check and Pi's own file access are two steps: a symlink swapped in between by
+ *      a concurrent command can still slip through. That residual race is accepted.
+ *   3. `bash` commands that start a browser directly are refused in `tool_call` as well: inside
+ *      the sandbox a browser cannot reach the login keychain and stalls on a system dialog.
+ *      Playwright, which runs Chromium with a mock keychain, is the supported way to check a UI.
+ *   4. `bugpilot_report` is the only way to finish: its arguments are the report.
+ *
+ * Configuration comes from the environment BugPilot sets for the Pi process:
+ *   BUGPILOT_TASK_ROOT     worktree directory the Agent may touch
+ *   BUGPILOT_BASH_PROFILE  Seatbelt profile file for the bash tool
+ *   BUGPILOT_BASH_ENV      JSON object with the complete environment of every command
+ */
+import type { BashOperations, ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import { createBashTool } from "@earendil-works/pi-coding-agent";
+import { spawn } from "node:child_process";
+import * as fs from "node:fs";
+import * as os from "node:os";
+import * as path from "node:path";
+import { Type } from "typebox";
+
+const TASK_ROOT = (process.env.BUGPILOT_TASK_ROOT || "").replace(/\/$/, "");
+const PROFILE = process.env.BUGPILOT_BASH_PROFILE || "";
+const BASH_ENV = JSON.parse(process.env.BUGPILOT_BASH_ENV || "{}") as Record<string, string>;
+const FILE_TOOLS = new Set(["read", "edit", "write", "grep", "find", "ls"]);
+const STATUSES = new Set(["modified", "more", "manual"]);
+const CWD = process.cwd();
+const EXIT_GRACE_MS = 2000;
+
+if (!TASK_ROOT || !PROFILE) {
+  throw new Error("BugPilot 守卫缺少 BUGPILOT_TASK_ROOT 或 BUGPILOT_BASH_PROFILE");
+}
+
+// Mirrors Pi's normalizePath/resolveToCwd (dist/utils/paths.js): the tools apply these
+// steps before touching the file system, so the guard must see the same final path.
+function normalise(input: string): string {
+  let value = input.replace(/[\u00A0\u2000-\u200A\u202F\u205F\u3000]/g, " ");
+  if (value.startsWith("@")) value = value.slice(1);
+  const home = os.homedir();
+  if (value === "~") value = home;
+  else if (value.startsWith("~/")) value = path.join(home, value.slice(2));
+  if (/^file:\/\//.test(value)) value = decodeURIComponent(new URL(value).pathname);
+  return path.resolve(CWD, value);
+}
+
+// The real path of the nearest existing ancestor joined with the part that does not
+// exist yet: `write` creates parent directories, so a missing tail under a symlinked
+// directory would otherwise look like it stayed inside the task.
+function realTarget(file: string): string {
+  let current = file;
+  const tail: string[] = [];
+  for (;;) {
+    try {
+      return path.join(fs.realpathSync(current), ...tail);
+    } catch {
+      const parent = path.dirname(current);
+      if (parent === current) return file;
+      tail.unshift(path.basename(current));
+      current = parent;
+    }
+  }
+}
+
+function withinTask(raw: string): { ok: boolean; relative: string } {
+  const target = realTarget(normalise(raw));
+  const relative = path.relative(TASK_ROOT, target);
+  // "" is the task root itself: ls/grep/find default to it.
+  const ok = !relative.startsWith("..") && !path.isAbsolute(relative);
+  return { ok, relative };
+}
+
+function touchesGit(relative: string): boolean {
+  return relative.split(path.sep).includes(".git");
+}
+
+function fileToolCheck(tool: string, input: Record<string, unknown>): string | undefined {
+  if (!FILE_TOOLS.has(tool)) return undefined;
+  const raw = input.path;
+  const { ok, relative } = withinTask(typeof raw === "string" && raw ? raw : ".");
+  if (!ok) return `BugPilot：路径越界，只能在任务目录内操作：${TASK_ROOT}`;
+  if (touchesGit(relative)) return "BugPilot：不能修改 .git；提交由 BugPilot 完成";
+  return undefined;
+}
+
+const BROWSER = /chrome|chromium|edge|brave|arc|firefox|safari/.source;
+// Browsers started directly, headless or not: inside the sandbox they cannot reach the login
+// keychain and stall on a system dialog until someone dismisses it. Playwright runs Chromium with
+// a mock keychain. A tripwire for the common ways round that, not a boundary.
+const BROWSER_LAUNCH: RegExp[] = [
+  // The executable inside a browser's app bundle, however quoted or assigned to a variable.
+  new RegExp(String.raw`\.app/Contents/MacOS/[^|;&\n]*?\b(?:${BROWSER})\b`, "i"),
+  // A browser run by command name; as a mere argument the word is fine.
+  new RegExp(
+    String.raw`(?:^|[|;&\n(]\s*)(?:\w+=\S*\s+)*(?:(?:sudo|exec|command|nohup)\s+|env\s+(?:-\S+\s+|\w+=\S*\s+)*)?\S*/?(?:google-chrome(?:-[\w]+)?|chrome|chromium(?:-browser)?|chrome-headless-shell|headless_shell|microsoft-edge(?:-[\w]+)?|chromedriver|brave-browser|firefox|safari|safaridriver)["']?(?:\s|$)`,
+  ),
+  // LaunchServices: `open -a "Google Chrome"`, `open -b com.google.Chrome`, `open <url>`.
+  new RegExp(
+    String.raw`\bopen["']?\s+[^|;&\n]*?(?:-[ab]\b|--app\b|--bundle\b)[^|;&\n]*?\b(?:${BROWSER})\b|\bopen["']?\s+(?:-\S+\s+)*["']?https?:`,
+    "i",
+  ),
+];
+
+function browserLaunchCheck(tool: string, input: Record<string, unknown>): string | undefined {
+  const command = input.command;
+  if (tool !== "bash" || typeof command !== "string") return undefined;
+  return BROWSER_LAUNCH.some((pattern) => pattern.test(command))
+    ? "BugPilot：不能直接启动浏览器，也不能用 open 打开网址：沙箱里读不到登录钥匙串，浏览器会卡在系统对话框上。界面截图请用 Playwright（require('playwright') 后 chromium.launch()，NODE_PATH 与 PLAYWRIGHT_BROWSERS_PATH 已设置）。"
+    : undefined;
+}
+
+function clip(value: unknown, name: string, max: number): string {
+  if (typeof value !== "string") throw new Error(`${name} 必须是字符串`);
+  return value.slice(0, max);
+}
+
+// Every command runs in the sandbox, with the whitelisted environment, never detached.
+const operations: BashOperations = {
+  async exec(command, cwd, { onData, signal, timeout }) {
+    if (signal?.aborted) throw new Error("aborted");
+    const child = spawn(
+      "/usr/bin/sandbox-exec",
+      ["-f", PROFILE, "/bin/bash", "-c", command],
+      {
+        cwd,
+        // Never the incoming environment: it carries the whole Pi process, API keys included.
+        env: { ...BASH_ENV },
+        detached: false,
+        stdio: ["ignore", "pipe", "pipe"],
+      },
+    );
+    return new Promise<{ exitCode: number | null }>((resolve, reject) => {
+      let timedOut = false;
+      let shellExited = false;
+      let idle: NodeJS.Timeout | undefined;
+      const stop = () => {
+        try {
+          child.kill("SIGKILL");
+        } catch {
+          /* already gone */
+        }
+      };
+      const finish = (exitCode: number | null) => {
+        clearTimeout(timer);
+        clearTimeout(idle);
+        signal?.removeEventListener("abort", onAbort);
+        if (timedOut) reject(new Error(`timeout:${timeout}`));
+        else resolve({ exitCode });
+      };
+      const onAbort = () => stop();
+      const timer = timeout === undefined
+        ? undefined
+        : setTimeout(() => {
+            timedOut = true;
+            stop();
+          }, timeout * 1000);
+      signal?.addEventListener("abort", onAbort, { once: true });
+      // Background processes the command left behind keep the pipes open; once the shell
+      // has exited, release when the pipes fall idle instead of waiting for them.
+      const arm = () => {
+        if (!shellExited) return;
+        clearTimeout(idle);
+        idle = setTimeout(() => {
+          child.stdout?.destroy();
+          child.stderr?.destroy();
+        }, EXIT_GRACE_MS);
+      };
+      for (const stream of [child.stdout, child.stderr]) {
+        stream?.on("data", (chunk: Buffer) => {
+          onData(chunk);
+          arm();
+        });
+      }
+      child.once("exit", () => {
+        shellExited = true;
+        arm();
+      });
+      child.once("error", () => finish(null));
+      child.once("close", (code) => finish(code));
+    });
+  },
+};
+
+export default function (pi: ExtensionAPI) {
+  const bashTool = createBashTool(CWD, { operations });
+  pi.registerTool({
+    ...bashTool,
+    execute: async (id, params, signal, onUpdate) => bashTool.execute(id, params, signal, onUpdate),
+  });
+
+  pi.on("tool_call", (event) => {
+    if (event.type !== "tool_call") return;
+    const input = event.input as Record<string, unknown>;
+    const reason =
+      fileToolCheck(event.toolName, input) ?? browserLaunchCheck(event.toolName, input);
+    return reason ? { block: true, reason } : undefined;
+  });
+
+  pi.registerTool({
+    name: "bugpilot_report",
+    label: "BugPilot 报告",
+    description:
+      "Submit the final repair report. Call it exactly once as your last action; the run ends here.",
+    promptSnippet: "Finish every run with one bugpilot_report call",
+    promptGuidelines: [
+      "End with bugpilot_report: status 'modified' only when you changed source to fix the ticket, 'more' when information is missing, 'manual' when the fix is unsafe or unsupported.",
+      "List in verification only the checks you actually ran, with their outcome.",
+      "Write the report in Simplified Chinese as plain text: brief, conclusion first, no restating of the reported problem, no greetings or closing remarks. Write code, commands, file paths, identifiers and error messages exactly as they appear, in backticks.",
+      "In subjects, give each repository you changed one entry with its repository name and a one-line commit subject for what its commit changes, following that repository's commit subject convention.",
+    ],
+    parameters: Type.Object({
+      status: Type.String({ description: "modified | more | manual" }),
+      analysis: Type.String({ description: "Concise analysis of the cause, in Simplified Chinese" }),
+      summary: Type.String({ description: "Concise summary of the change, in Simplified Chinese" }),
+      verification: Type.Array(Type.String(), {
+        description:
+          "Checks actually run, with outcome: one entry per check with the exact command, in Simplified Chinese",
+      }),
+      subjects: Type.Optional(
+        Type.Array(
+          Type.Object(
+            {
+              repository: Type.String({
+                description: "Repository name as listed in the payload",
+              }),
+              subject: Type.String({
+                description:
+                  "Commit subject for that repository: one plain line in Simplified Chinese, at most 50 characters, following that repository's own commit subject convention when it has one, otherwise starting with the change type as in 'fix: 中文主题'; no backticks or other Markdown, no ticket numbers, no trailing period",
+              }),
+            },
+            { description: "One entry per repository you changed" },
+          ),
+        ),
+      ),
+    }),
+    async execute(_id, params) {
+      if (!STATUSES.has(params.status)) {
+        return {
+          content: [{ type: "text", text: "status 必须是 modified、more 或 manual；请重新提交报告" }],
+          details: undefined,
+          isError: true,
+        };
+      }
+      if (!Array.isArray(params.verification)) {
+        return {
+          content: [{ type: "text", text: "verification 必须是字符串数组；请重新提交报告" }],
+          details: undefined,
+          isError: true,
+        };
+      }
+      const report = {
+        status: params.status,
+        analysis: clip(params.analysis, "analysis", 4000),
+        summary: clip(params.summary, "summary", 4000),
+        verification: params.verification.slice(0, 20).map((item) => clip(item, "verification", 4000)),
+        subjects: (params.subjects ?? []).map((entry) => ({
+          repository: clip(entry.repository, "subjects.repository", 4000),
+          subject: clip(entry.subject, "subjects.subject", 4000),
+        })),
+      };
+      return {
+        content: [{ type: "text", text: `报告已提交：${report.status}` }],
+        details: report,
+        terminate: true,
+      };
+    },
+  });
+}

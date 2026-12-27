@@ -1,0 +1,8 @@
+{
+  "name": "bugpilot-miniprogram-ci",
+  "private": true,
+  "description": "BugPilot 内置的 miniprogram-ci 锁定清单：仅用于 wechat setup 受管安装，不随 Web 构建解析",
+  "dependencies": {
+    "miniprogram-ci": "2.1.31"
+  }
+}

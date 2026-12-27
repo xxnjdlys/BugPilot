@@ -1,0 +1,293 @@
+"""One Pi run per repair.
+
+Pi itself runs outside the sandbox because it keeps the credentials; its `bash`
+tool enters Seatbelt through the bundled guard extension. `invoke` feeds the prompt
+on stdin, reads the JSON event stream and returns the `bugpilot_report` arguments
+together with a classified failure and tool statistics. Raw stderr never leaves the
+private log.
+"""
+
+from dataclasses import dataclass, field
+import json
+import os
+from pathlib import Path
+import signal
+import subprocess
+import tempfile
+import threading
+import time
+
+from . import isolation
+from .agents import Runtime
+from .isolation import SYSTEM_PATH
+
+
+GUARD = Path(__file__).with_name("pi") / "bugpilot_guard.ts"
+TOOLS = "read,grep,find,ls,edit,write,bash,bugpilot_report"
+# Only BugPilot's extension loads; the user's packages, skills, AGENTS.md and MCP servers do not.
+ARGS = (
+    "--mode",
+    "json",
+    "--print",
+    "--no-session",
+    "--no-extensions",
+    "--no-skills",
+    "--no-context-files",
+    "--no-prompt-templates",
+    "--no-mcp",
+    "--no-approve",
+    "--offline",
+)
+_STDERR_KEEP = 64 * 1024
+_MAX_OUTPUT = 256 * 1024 * 1024
+_DETAIL = 200
+_TERM_GRACE = 10
+
+
+@dataclass
+class AgentResult:
+    # Arguments of the last successful bugpilot_report call; the worktree still decides.
+    report: dict | None = None
+    exit_code: int = 0
+    # "" | "timeout" | "crashed" | "no_report"
+    error: str = ""
+    # Short classified reason for the run record, never the raw stderr.
+    detail: str = ""
+    stats: dict = field(default_factory=dict)
+
+
+def _brief(text):
+    return " ".join(text.split())[:_DETAIL]
+
+
+def _parse(stream, started):
+    """Read the JSONL stream: the report, a provider error and what the Agent actually did."""
+    pending = {}
+    report = None
+    failure = ""
+    turns = 0
+    calls = {}
+    bash_ms = 0
+    tokens = 0
+    cost = 0.0
+    for line in stream:
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            event = json.loads(line)
+        except ValueError:
+            continue
+        if not isinstance(event, dict):
+            continue
+        kind = event.get("type")
+        if kind == "tool_execution_start":
+            name = event.get("toolName")
+            calls[name] = calls.get(name, 0) + 1
+            if name == "bugpilot_report":
+                pending[event.get("toolCallId")] = event.get("args")
+        elif kind == "tool_execution_end":
+            if event.get("toolName") == "bash":
+                bash_ms += event.get("durationMs") or 0
+            args = pending.pop(event.get("toolCallId"), None)
+            if args is not None and not event.get("isError"):
+                report = args
+        elif kind == "turn_end":
+            turns += 1
+        elif kind == "message_end":
+            message = event.get("message") or {}
+            if message.get("role") == "assistant":
+                usage = message.get("usage") or {}
+                tokens += usage.get("totalTokens") or 0
+                cost += usage.get("cost", {}).get("total") or 0.0
+                if message.get("stopReason") in ("error", "aborted"):
+                    failure = _brief(
+                        str(message.get("errorMessage") or message.get("stopReason"))
+                    )
+    return (
+        report,
+        failure,
+        {
+            "turns": turns,
+            "tool_calls": sum(calls.values()),
+            "calls": calls,
+            "bash_ms": bash_ms,
+            "tokens": tokens,
+            "cost": round(cost, 6),
+            "seconds": round(time.monotonic() - started, 3),
+        },
+    )
+
+
+def _drain(pipe, sink, tail, overflow):
+    """Copy a pipe into a file (stdout) or just its last bytes (stderr); never buffer it all."""
+    size = 0
+    while True:
+        # read1 returns whatever the pipe already holds, so the run log stays live
+        # even when events trickle in slower than one 64 KiB block.
+        chunk = pipe.read1(65536)
+        if not chunk:
+            return
+        size += len(chunk)
+        if sink is not None:
+            if size <= _MAX_OUTPUT:
+                sink.write(chunk)
+                # The run log is read live with `bugpilot log -f`; keep it current.
+                sink.flush()
+            else:
+                overflow.append(size)
+        if tail is not None:
+            tail.extend(chunk)
+            if len(tail) > _STDERR_KEEP:
+                del tail[:-_STDERR_KEEP]
+
+
+def _terminate(process):
+    """SIGTERM lets Pi dispose its runtime; the group is swept afterwards either way."""
+    for sig, grace in ((signal.SIGTERM, _TERM_GRACE), (signal.SIGKILL, 5)):
+        try:
+            os.killpg(process.pid, sig)
+        except ProcessLookupError:
+            return
+        try:
+            process.wait(timeout=grace)
+            return
+        except subprocess.TimeoutExpired:
+            continue
+
+
+def invoke(
+    runtime: Runtime,
+    session: Path,
+    images: list[Path],
+    prompt: str,
+    *,
+    task,
+    log: Path | None = None,
+) -> AgentResult:
+    """Run the Agent inside the task worktrees; a classified AgentResult, never an exception for the model."""
+    root, sources = task
+    for name in ("home", "tmp"):
+        (session / name).mkdir(mode=0o700, exist_ok=True)
+    profile = session / "bash.sb"
+    profile.write_text(
+        isolation.bash_profile(
+            root, sources, session, cwd=root, secrets=[runtime.agent_dir]
+        )
+    )
+    profile.chmod(0o600)
+    env = {
+        "HOME": str(Path.home()),
+        "PATH": os.environ.get("PATH", SYSTEM_PATH),
+        "LANG": "en_US.UTF-8",
+        "TMPDIR": str(session / "tmp"),
+        # Same trust store the service user's tools use; no proxy or API key is ever injected.
+        "NODE_EXTRA_CA_CERTS": "/private/etc/ssl/cert.pem",
+        "BUGPILOT_TASK_ROOT": str(Path(root).resolve()),
+        "BUGPILOT_BASH_PROFILE": str(profile),
+        "BUGPILOT_BASH_ENV": json.dumps(
+            isolation.bash_env(
+                session, repositories=[root / source.name for source in sources]
+            )
+        ),
+    }
+    argv = [
+        str(runtime.executable),
+        str(runtime.script),
+        "--agent-dir",
+        str(runtime.agent_dir),
+        *ARGS,
+        "-e",
+        str(GUARD),
+        "--tools",
+        TOOLS,
+        "--provider",
+        runtime.profile.provider,
+        "--model",
+        runtime.profile.model,
+        *(f"@{image}" for image in images),
+    ]
+    # Piped stdin and @file text are concatenated without a separator; end the prompt with a newline.
+    started = time.monotonic()
+    timed_out = False
+    overflow = []
+    stderr = bytearray()
+    if log is None:
+        output = tempfile.TemporaryFile()
+    else:
+        # The JSONL stream lands in the run log as it arrives so `bugpilot log -f`
+        # can follow the Agent live; the stderr tail is appended after parsing
+        # so the stream part stays line-clean.
+        log.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        output = os.fdopen(
+            os.open(log, os.O_RDWR | os.O_CREAT | os.O_TRUNC, 0o600), "r+b"
+        )
+    try:
+        process = subprocess.Popen(
+            argv,
+            cwd=root,
+            env=env,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            start_new_session=True,
+        )
+        readers = [
+            threading.Thread(target=_drain, args=args, daemon=True)
+            for args in (
+                (process.stdout, output, None, overflow),
+                (process.stderr, None, stderr, overflow),
+            )
+        ]
+        for reader in readers:
+            reader.start()
+        try:
+            process.stdin.write(
+                (prompt if prompt.endswith("\n") else prompt + "\n").encode()
+            )
+            process.stdin.close()
+            process.wait(timeout=isolation.AGENT_TIMEOUT)
+        except subprocess.TimeoutExpired:
+            timed_out = True
+            _terminate(process)
+        finally:
+            # Everything the Agent started shares Pi's process group: end it, then take out
+            # whatever a background process left behind.
+            try:
+                os.killpg(process.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            process.wait()
+            for reader in readers:
+                reader.join(timeout=5)
+            for pipe in (process.stdin, process.stdout, process.stderr):
+                if pipe is not None:
+                    pipe.close()
+        output.seek(0)
+        report, failure, stats = _parse(output, started)
+        if log is not None:
+            output.write(stderr)
+    finally:
+        output.close()
+    if overflow:
+        return AgentResult(error="crashed", detail="输出超过 256 MiB", stats=stats)
+    if report is not None:
+        # The worktree decides; a retried provider error or a late crash does not undo a report.
+        return AgentResult(report=report, exit_code=process.returncode, stats=stats)
+    if timed_out:
+        return AgentResult(
+            exit_code=process.returncode,
+            error="timeout",
+            detail=f"超过 {isolation.AGENT_TIMEOUT} 秒",
+            stats=stats,
+        )
+    if process.returncode:
+        return AgentResult(
+            exit_code=process.returncode,
+            error="crashed",
+            detail=f"退出码 {process.returncode}",
+            stats=stats,
+        )
+    if failure:
+        return AgentResult(error="crashed", detail=failure, stats=stats)
+    return AgentResult(error="no_report", stats=stats)

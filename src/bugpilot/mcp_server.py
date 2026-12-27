@@ -1,0 +1,1042 @@
+"""Zero-dependency Model Context Protocol (MCP) server for BugPilot.
+
+Supports both:
+- Stateless Streamable HTTP (`POST /api/mcp`), authenticated strictly via
+  `Authorization: Bearer <invite_code>` (never ambient browser cookies).
+- Local `stdio` (`bugpilot mcp`), which answers handshake/discovery locally and
+  forwards `tools/call` to the local service (automatically loading the admin invite
+  code from the `0700` SQLite data root in memory when targeting loopback, so no
+  plaintext credential needs to be stored in IDE `mcp_config.json` files) or to a
+  configured remote `BUGPILOT_URL`.
+
+Host-only repository onboarding and diagnostic commands (`inspect`, `init`, `guide`,
+`doctor`, signing registration) are intentionally excluded from MCP and remain confined
+to the local trusted CLI + `bugpilot-onboard` Skill.
+"""
+
+from __future__ import annotations
+
+import base64
+import binascii
+import ipaddress
+import json
+import os
+from pathlib import Path
+import ssl
+import sys
+from typing import Annotated, Any, Literal
+from urllib.error import HTTPError, URLError
+from urllib.parse import urlparse
+from urllib.request import (
+    HTTPSHandler,
+    ProxyHandler,
+    Request as UrlRequest,
+    build_opener,
+)
+
+from fastapi import BackgroundTasks, HTTPException, Request
+from fastapi.responses import JSONResponse, Response
+from pydantic import BaseModel, ConfigDict, Field, ValidationError
+
+from . import __version__, api, db, security, worker
+from .models import (
+    Bug,
+    Comment,
+    InstallLinkRequest,
+    Platform,
+    ProjectPlatform,
+    Submission,
+    Transition,
+    WechatTarget,
+)
+
+SUPPORTED_PROTOCOLS = ("2025-06-18", "2025-03-26", "2024-11-05")
+DEFAULT_PROTOCOL = "2025-03-26"
+SERVER_INSTRUCTIONS = (
+    "BugPilot 多项目问题管理与隔离 Agent 自动修复协同工具。"
+    "1) 提报问题或上传截图前，请提醒用户确认不含真实密钥或隐私数据；"
+    "2) 管理员提报后可设 run_now=true 或调用 bugpilot_trigger_run 立即唤醒后台隔离沙箱 Pi 修复，不污染当前本地工作区；"
+    "3) 执行确认关闭（close）或打回重修（reopen）前，请先调用 bugpilot_get_bug 读取后台修复分析与 preview.acceptance_run_id 并传入 expected_run_id。"
+)
+_MAX_LOCAL_IMAGE = 10 * 1024 * 1024
+
+
+class _ToolInput(BaseModel):
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+
+
+class ListProjectsArgs(_ToolInput):
+    pass
+
+
+class ListBugsArgs(_ToolInput):
+    project_id: str = Field(
+        default="",
+        max_length=32,
+        description="项目编号（如 P0001）；留空则跨当前身份可见的全部项目查询",
+    )
+    status: Literal[
+        "", "pending", "fixing", "modified", "retest", "closed", "more", "manual"
+    ] = Field(
+        default="",
+        description="可选按状态筛选：pending 待处理、fixing 修复中、modified 已修改、retest 待复测、closed 已关闭、more 待补充、manual 待人工确认",
+    )
+    limit: Annotated[int, Field(ge=1, le=100)] = Field(
+        default=20, description="最多返回条数（1–100，默认 20）"
+    )
+
+
+class GetBugArgs(_ToolInput):
+    project_id: str = Field(
+        min_length=1, max_length=32, description="项目编号（如 P0001）"
+    )
+    number: Annotated[int, Field(ge=1)] = Field(description="问题单内编号（正整数）")
+
+
+class SubmitBugArgs(_ToolInput):
+    project_id: str = Field(
+        min_length=1, max_length=32, description="目标项目编号（如 P0001）"
+    )
+    description: str = Field(
+        min_length=1, max_length=12000, description="问题现象与核心报错描述（必填）"
+    )
+    priority: Literal[0, 1, 2, 3] = Field(
+        default=2, description="优先级：0 紧急(P0)、1 高(P1)、2 中(P2，默认)、3 低(P3)"
+    )
+    module: str = Field(default="", max_length=160, description="所属功能模块（可选）")
+    device: str = Field(
+        default="", max_length=160, description="复现设备、系统或浏览器环境（可选）"
+    )
+    version: str = Field(
+        default="", max_length=160, description="复现版本号或提交标识（可选）"
+    )
+    steps: str = Field(default="", max_length=12000, description="复现步骤（可选）")
+    expected: str = Field(default="", max_length=12000, description="期望结果（可选）")
+    has_attachments: bool = Field(
+        default=False,
+        description="是否随后要上传截图；为 true 时先暂置待补充（more），传完最后一张图调用 bugpilot_upload_attachment(finalize=true) 后入队",
+    )
+    run_now: bool = Field(
+        default=False,
+        description="管理员可用：当 has_attachments=false 时，提报成功后立即唤醒后台隔离沙箱 Pi 开始修复（免等定时扫描）",
+    )
+
+
+class UploadAttachmentArgs(_ToolInput):
+    project_id: str = Field(
+        min_length=1, max_length=32, description="项目编号（如 P0001）"
+    )
+    number: Annotated[int, Field(ge=1)] = Field(description="问题单内编号")
+    file_path: str = Field(
+        default="",
+        max_length=2048,
+        description="调用端电脑上的本地截图路径（PNG/JPEG/WebP，≤10 MiB）；通过本机 stdio 或随包桥接器连接时自动读取并编码上传",
+    )
+    image_base64: str = Field(
+        default="",
+        max_length=15_000_000,
+        description="截图的 Base64 编码内容（直连远程 HTTP MCP 时使用，支持带或不带 data:image/...;base64, 前缀）",
+    )
+    finalize: bool = Field(
+        default=True,
+        description="是否为最后一张待传截图；为 true 且当前问题处于上传暂挂（more）状态时自动转入待处理（pending）队列",
+    )
+    run_now: bool = Field(
+        default=False,
+        description="管理员可用：finalize=true 入队后是否立即唤醒后台 Worker 运行修复",
+    )
+
+
+class AddCommentArgs(_ToolInput):
+    project_id: str = Field(
+        min_length=1, max_length=32, description="项目编号（如 P0001）"
+    )
+    number: Annotated[int, Field(ge=1)] = Field(description="问题单内编号")
+    text: str = Field(
+        min_length=1, max_length=12000, description="评论正文或补充排查信息"
+    )
+
+
+class TriggerRunArgs(_ToolInput):
+    project_id: str = Field(
+        min_length=1,
+        max_length=32,
+        description="要立即唤醒后台自动修复队列的项目编号（仅管理员可用）",
+    )
+
+
+class TransitionBugArgs(_ToolInput):
+    project_id: str = Field(
+        min_length=1, max_length=32, description="项目编号（如 P0001）"
+    )
+    number: Annotated[int, Field(ge=1)] = Field(description="问题单内编号")
+    action: Literal[
+        "close",
+        "reopen",
+        "retry",
+        "release",
+        "manual",
+        "more",
+        "start_preview",
+        "stop_preview",
+        "refresh_qr",
+    ] = Field(
+        description=(
+            "流转或预览动作：close 确认修复并关闭（若开启自动合入将排入本地合入）、"
+            "reopen 复测未通过打回重修、retry 补充完毕重新排队、release 发布复测版本、"
+            "manual 转人工确认、more 请求补充信息、start_preview 启动或重建隔离预览、"
+            "stop_preview 停止预览、refresh_qr 刷新微信二维码"
+        )
+    )
+    text: str = Field(
+        default="",
+        max_length=12000,
+        description="可选说明（如打回的具体未修复原因、关闭备注）",
+    )
+    version: str = Field(
+        default="",
+        max_length=160,
+        description="仅 action=release 时必填的测试版本标识",
+    )
+    expected_run_id: Annotated[int | None, Field(gt=0)] = Field(
+        default=None,
+        description="乐观锁运行编号：close/reopen 时传 preview.acceptance_run_id；停止/重建/刷码预览时传对应端的 run_id",
+    )
+    platform: ProjectPlatform | None = Field(
+        default=None,
+        description="可选预览端：static（网页静态预览）、wechat、android 或 ios（多端项目启动或停止预览时指定）",
+    )
+    target: WechatTarget | None = Field(
+        default=None,
+        description="仅微信预览 start_preview 可选：test（默认测试构建）或 prod",
+    )
+
+
+class ProjectPreviewArgs(_ToolInput):
+    project_id: str = Field(
+        min_length=1, max_length=32, description="项目编号（如 P0001）"
+    )
+    action: Literal["view", "start", "stop", "refresh_qr"] = Field(
+        default="view",
+        description="view 查看主分支各端项目预览状态（成员可用）；start/stop/refresh_qr 操作主分支预览（仅管理员）",
+    )
+    platform: ProjectPlatform | None = Field(
+        default=None,
+        description="start/stop/refresh_qr 时必填的目标端：static、wechat、android 或 ios",
+    )
+    expected_run_id: Annotated[int | None, Field(gt=0)] = Field(
+        default=None,
+        description="start/stop/refresh_qr 时传入当前该端的 run_id（首次无运行时不传或传 null）",
+    )
+    expected_commit: str = Field(
+        default="",
+        max_length=64,
+        description="action=start 时传入 view 返回的当前主分支 commit 完整哈希",
+    )
+
+
+class CreateInstallLinkArgs(_ToolInput):
+    project_id: str = Field(
+        min_length=1, max_length=32, description="项目编号（如 P0001）"
+    )
+    run_id: Annotated[int, Field(ge=1)] = Field(
+        description="已就绪的构建或发布运行编号（run_id）"
+    )
+    platform: Literal["android", "ios"] | None = Field(
+        default=None, description="同一次发布同时附带 APK 与 IPA 时指定 android 或 ios"
+    )
+    revoke_previous: bool = Field(
+        default=False, description="是否同时作废此前签发的未过期直装链接"
+    )
+
+
+class GetRunLogArgs(_ToolInput):
+    project_id: str = Field(
+        min_length=1, max_length=32, description="项目编号（如 P0001）"
+    )
+    run_id: Annotated[int, Field(ge=1)] = Field(
+        description="预览或构建运行编号（wechat / build / preview 阶段，仅管理员可查）"
+    )
+    tail_lines: Annotated[int, Field(ge=1, le=200)] = Field(
+        default=80, description="截取日志尾部行数（1–200，默认 80）"
+    )
+
+
+def _clean_schema(model: type[BaseModel]) -> dict[str, Any]:
+    schema = model.model_json_schema()
+    schema.pop("title", None)
+    for prop in schema.get("properties", {}).values():
+        if isinstance(prop, dict):
+            prop.pop("title", None)
+    return schema
+
+
+TOOL_DEFINITIONS: tuple[tuple[str, str, type[_ToolInput]], ...] = (
+    (
+        "bugpilot_list_projects",
+        "列出当前身份可见的 BugPilot 项目、各状态问题数量、自动修复与自动合入开关、阻塞项及下次定时扫描时间。",
+        ListProjectsArgs,
+    ),
+    (
+        "bugpilot_list_bugs",
+        "查询指定项目或跨可见项目的问题（Bug）列表，支持按状态筛选。",
+        ListBugsArgs,
+    ),
+    (
+        "bugpilot_get_bug",
+        "获取单条问题的完整详情：描述与复现信息、评论时间线、后台隔离沙箱 Pi 的修复分析/摘要/验证命令/修复分支与提交哈希，以及多端预览状态和 acceptance_run_id。",
+        GetBugArgs,
+    ),
+    (
+        "bugpilot_submit_bug",
+        "向指定项目提报新问题。若需附截图请设 has_attachments=true 后再调 bugpilot_upload_attachment；管理员无附图时可设 run_now=true 立即唤醒后台 Pi 自动修复。",
+        SubmitBugArgs,
+    ),
+    (
+        "bugpilot_upload_attachment",
+        "为已创建的问题上传静态截图（PNG/JPEG/WebP，≤10 MiB，自动清洗元数据）。支持本地 file_path（经 stdio/桥接器）或 image_base64；最后一张图设 finalize=true 自动加入修复队列。",
+        UploadAttachmentArgs,
+    ),
+    (
+        "bugpilot_add_comment",
+        "为指定问题追加评论、报错日志或补充说明。",
+        AddCommentArgs,
+    ),
+    (
+        "bugpilot_trigger_run",
+        "（仅管理员）立即唤醒后台 Worker 处理指定项目的待修复队列，无需等待定时扫描。",
+        TriggerRunArgs,
+    ),
+    (
+        "bugpilot_transition_bug",
+        "执行问题复测与状态流转：确认关闭（close，可触发自动合入本地主分支）、打回重修（reopen，附原因驱动下一轮 Pi 迭代）、补充完毕重排队（retry）、发布复测版本（release）及启动/停止多端预览。",
+        TransitionBugArgs,
+    ),
+    (
+        "bugpilot_project_preview",
+        "查看（所有项目成员）或操作（仅管理员：启动/停止/刷新二维码）项目主分支的多端预览（网页静态、微信、Android、iOS）。",
+        ProjectPreviewArgs,
+    ),
+    (
+        "bugpilot_create_install_link",
+        "为已就绪的 Android APK 或 iOS IPA 运行记录签发 30 分钟局域网免登手机直装链接。",
+        CreateInstallLinkArgs,
+    ),
+    (
+        "bugpilot_get_run_log",
+        "（仅管理员）读取指定微信、Android、iOS 或网页静态预览运行的脱敏构建日志尾部。",
+        GetRunLogArgs,
+    ),
+)
+
+_TOOL_MAP: dict[str, tuple[str, type[_ToolInput]]] = {
+    name: (desc, model) for name, desc, model in TOOL_DEFINITIONS
+}
+
+
+def tools_catalog() -> list[dict[str, Any]]:
+    return [
+        {
+            "name": name,
+            "description": desc,
+            "inputSchema": _clean_schema(model),
+        }
+        for name, desc, model in TOOL_DEFINITIONS
+    ]
+
+
+def _rpc_result(req_id: Any, result: Any) -> dict[str, Any]:
+    return {"jsonrpc": "2.0", "id": req_id, "result": result}
+
+
+def _rpc_error(req_id: Any, code: int, message: str) -> dict[str, Any]:
+    return {
+        "jsonrpc": "2.0",
+        "id": req_id,
+        "error": {"code": code, "message": message},
+    }
+
+
+def _tool_output(payload: Any, *, is_error: bool = False) -> dict[str, Any]:
+    text = (
+        payload
+        if isinstance(payload, str)
+        else json.dumps(payload, ensure_ascii=False, indent=2)
+    )
+    return {
+        "content": [{"type": "text", "text": text}],
+        "isError": is_error,
+    }
+
+
+def _negotiate_protocol(params: dict[str, Any]) -> str:
+    requested = params.get("protocolVersion")
+    if isinstance(requested, str) and requested in SUPPORTED_PROTOCOLS:
+        return requested
+    return DEFAULT_PROTOCOL
+
+
+def _initialize_result(params: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "protocolVersion": _negotiate_protocol(params),
+        "capabilities": {"tools": {"listChanged": False}},
+        "serverInfo": {"name": "bugpilot", "version": __version__},
+        "instructions": SERVER_INSTRUCTIONS,
+    }
+
+
+def _decode_base64_image(encoded: str) -> bytes:
+    payload = encoded.strip()
+    if payload.startswith("data:") and "," in payload:
+        payload = payload.split(",", 1)[1].strip()
+    try:
+        raw = base64.b64decode(payload, validate=True)
+    except (binascii.Error, ValueError) as exc:
+        raise HTTPException(422, "图片 Base64 编码无效") from exc
+    if not raw or len(raw) > _MAX_LOCAL_IMAGE:
+        raise HTTPException(413, "每张截图须在 10 MiB 内")
+    return raw
+
+
+def _maybe_queue_immediate_run(
+    ctx: api.Context, pid: str, background_tasks: BackgroundTasks
+) -> tuple[bool, str]:
+    if not ctx.user.admin:
+        return (
+            False,
+            "当前身份为项目成员，已加入待处理队列，将由定时扫描或管理员触发运行",
+        )
+    project = db.project(ctx.conn, ctx.require(pid), admin=True)
+    if project.blockers:
+        return False, "项目存在预检阻塞项，暂未触发立即运行：" + "；".join(
+            project.blockers
+        )
+    if not project.enabled:
+        return False, "项目自动修复当前处于暂停状态，问题已入队保存"
+    if worker.queue_request(ctx.conn, pid):
+        background_tasks.add_task(worker.wake_requests)
+    return True, "已唤醒后台 Worker 立即处理修复队列"
+
+
+def _execute_tool(
+    name: str,
+    raw_args: dict[str, Any],
+    request: Request,
+    background_tasks: BackgroundTasks,
+) -> dict[str, Any]:
+    spec = _TOOL_MAP.get(name)
+    if spec is None:
+        raise KeyError(name)
+    _, model = spec
+    try:
+        parsed = model.model_validate(raw_args)
+    except ValidationError as exc:
+        details = "；".join(
+            f"{'.'.join(str(p) for p in err['loc'])}: {err['msg']}"
+            for err in exc.errors()
+        )
+        return _tool_output(f"参数校验未通过：{details}", is_error=True)
+
+    read_only = name in {
+        "bugpilot_list_projects",
+        "bugpilot_list_bugs",
+        "bugpilot_get_bug",
+        "bugpilot_get_run_log",
+    } or (
+        name == "bugpilot_project_preview"
+        and isinstance(parsed, ProjectPreviewArgs)
+        and parsed.action == "view"
+    )
+
+    try:
+        with db.connect(write=not read_only) as conn:
+            user_row = security.authenticate_bearer(conn, request)
+            ctx = api.Context(conn, request, user_row=user_row)
+
+            if isinstance(parsed, ListProjectsArgs):
+                items = [p.model_dump() for p in api.list_projects(ctx)]
+                scan: dict[str, Any] | None = None
+                if not os.getenv("BUGPILOT_PREVIEW_ID"):
+                    scan = api.scan_schedule(ctx).model_dump()
+                return _tool_output(
+                    {
+                        "user": {
+                            "name": ctx.user.name,
+                            "admin": ctx.user.admin,
+                            "entry": "external" if ctx.external else "lan",
+                        },
+                        "scan_schedule": scan,
+                        "projects": items,
+                    }
+                )
+
+            if isinstance(parsed, ListBugsArgs):
+                if parsed.project_id:
+                    ctx.require(parsed.project_id)
+                    pids = [parsed.project_id]
+                else:
+                    pids = [r["id"] for r in ctx.visible()]
+                if not pids:
+                    return _tool_output({"total": 0, "bugs": []})
+                placeholders = ",".join("?" for _ in pids)
+                params: list[Any] = list(pids)
+                where = f"project_id IN ({placeholders})"
+                if parsed.status:
+                    where += " AND status=?"
+                    params.append(parsed.status)
+                total = conn.execute(
+                    f"SELECT count(*) FROM bugs WHERE {where}", params
+                ).fetchone()[0]
+                rows = conn.execute(
+                    f"SELECT * FROM bugs WHERE {where} "
+                    "ORDER BY updated_at DESC, number DESC LIMIT ?",
+                    [*params, parsed.limit],
+                ).fetchall()
+                bugs = [Bug.model_validate(dict(r)).model_dump() for r in rows]
+                return _tool_output({"total": total, "bugs": bugs})
+
+            if isinstance(parsed, GetBugArgs):
+                return _tool_output(
+                    api.detail(parsed.project_id, parsed.number, ctx).model_dump()
+                )
+
+            if isinstance(parsed, SubmitBugArgs):
+                sub = Submission(
+                    description=parsed.description,
+                    priority=parsed.priority,
+                    module=parsed.module,
+                    device=parsed.device,
+                    version=parsed.version,
+                    steps=parsed.steps,
+                    expected=parsed.expected,
+                )
+                created = api.submit(
+                    parsed.project_id,
+                    sub,
+                    ctx,
+                    background_tasks,
+                    uploading=parsed.has_attachments,
+                )
+                run_queued = False
+                run_note = ""
+                if parsed.run_now and not parsed.has_attachments:
+                    run_queued, run_note = _maybe_queue_immediate_run(
+                        ctx, parsed.project_id, background_tasks
+                    )
+                result_payload: dict[str, Any] = {
+                    "bug": created.model_dump(),
+                    "run_queued": run_queued,
+                }
+                if run_note:
+                    result_payload["run_note"] = run_note
+                return _tool_output(result_payload)
+
+            if isinstance(parsed, UploadAttachmentArgs):
+                if not parsed.image_base64:
+                    if parsed.file_path:
+                        return _tool_output(
+                            "当前通过纯远程 HTTP MCP 直连，服务端无法直接读取调用端电脑的本地路径 "
+                            f"`{parsed.file_path}`。请传入 `image_base64`，或安装 BugPilot 跨平台插件包（内置本地读取桥接器）。",
+                            is_error=True,
+                        )
+                    return _tool_output(
+                        "请提供 `file_path`（经本地桥接器）或 `image_base64`。",
+                        is_error=True,
+                    )
+                raw_img = _decode_base64_image(parsed.image_base64)
+                saved = api.save_attachment_bytes(
+                    ctx, parsed.project_id, parsed.number, raw_img
+                )
+                bug_now = ctx.bug(parsed.project_id, parsed.number)
+                run_queued = False
+                run_note = ""
+                if parsed.finalize and bug_now.status == "more":
+                    bug_now = api.transition(
+                        parsed.project_id,
+                        parsed.number,
+                        Transition(action="retry"),
+                        ctx,
+                        background_tasks,
+                    )
+                    if parsed.run_now:
+                        run_queued, run_note = _maybe_queue_immediate_run(
+                            ctx, parsed.project_id, background_tasks
+                        )
+                out: dict[str, Any] = {
+                    "attachment_id": saved["id"],
+                    "bug": bug_now.model_dump(),
+                    "run_queued": run_queued,
+                }
+                if run_note:
+                    out["run_note"] = run_note
+                return _tool_output(out)
+
+            if isinstance(parsed, AddCommentArgs):
+                api.comment(
+                    parsed.project_id,
+                    parsed.number,
+                    Comment(text=parsed.text),
+                    ctx,
+                )
+                return _tool_output(
+                    {
+                        "ok": True,
+                        "project_id": parsed.project_id,
+                        "number": parsed.number,
+                    }
+                )
+
+            if isinstance(parsed, TriggerRunArgs):
+                res = api.request_run(parsed.project_id, background_tasks, ctx)
+                return _tool_output(
+                    {"project_id": parsed.project_id, "queued": res.queued}
+                )
+
+            if isinstance(parsed, TransitionBugArgs):
+                mapped_platform: Platform | None
+                if parsed.platform == "static":
+                    from . import preview as preview_mod
+
+                    proj_view = db.project(conn, ctx.require(parsed.project_id))
+                    is_self = len(
+                        proj_view.repos
+                    ) == 1 and preview_mod.is_bugpilot_source(
+                        Path(proj_view.repos[0].path)
+                    )
+                    has_static = bool(
+                        proj_view.static_preview and proj_view.static_preview.configured
+                    )
+                    if not is_self and not has_static:
+                        return _tool_output(
+                            f"项目 {parsed.project_id} 尚未登记网页静态预览"
+                            f"（可在宿主机运行 bugpilot static-preview set --project {parsed.project_id} 配置）。",
+                            is_error=True,
+                        )
+                    mapped_platform = None
+                else:
+                    mapped_platform = parsed.platform
+                trans_kwargs: dict[str, Any] = {
+                    "action": parsed.action,
+                    "text": parsed.text,
+                    "version": parsed.version,
+                    "platform": mapped_platform,
+                }
+                if parsed.expected_run_id is not None:
+                    trans_kwargs["expected_run_id"] = parsed.expected_run_id
+                if parsed.target is not None:
+                    trans_kwargs["target"] = parsed.target
+                updated = api.transition(
+                    parsed.project_id,
+                    parsed.number,
+                    Transition(**trans_kwargs),
+                    ctx,
+                    background_tasks,
+                )
+                return _tool_output({"bug": updated.model_dump()})
+
+            if isinstance(parsed, ProjectPreviewArgs):
+                if parsed.action == "view":
+                    return _tool_output(
+                        api.project_preview(parsed.project_id, ctx).model_dump()
+                    )
+                if parsed.platform is None:
+                    return _tool_output(
+                        "启动、停止或刷新主分支项目预览时必须指定 `platform`（static / wechat / android / ios）。",
+                        is_error=True,
+                    )
+                from .models import ProjectPreviewAction
+
+                act = ProjectPreviewAction(
+                    action=parsed.action,
+                    platform=parsed.platform,
+                    expected_run_id=parsed.expected_run_id,
+                    expected_commit=parsed.expected_commit,
+                )
+                view = api.project_preview_action(
+                    parsed.project_id, act, ctx, background_tasks
+                )
+                return _tool_output(view.model_dump())
+
+            if isinstance(parsed, CreateInstallLinkArgs):
+                link = api.create_install_link(
+                    parsed.project_id,
+                    parsed.run_id,
+                    request,
+                    ctx,
+                    InstallLinkRequest(
+                        platform=parsed.platform,
+                        revoke_previous=parsed.revoke_previous,
+                    ),
+                )
+                return _tool_output(
+                    {
+                        "install_url": link.install_url,
+                        "expires_at": link.expires_at,
+                        "platform": link.platform,
+                        "run_id": link.run_id,
+                        "trusted_cert": link.trusted_cert,
+                    }
+                )
+
+            if isinstance(parsed, GetRunLogArgs):
+                log_res = api.run_log(parsed.project_id, parsed.run_id, ctx)
+                text = log_res.get("text")
+                if isinstance(text, str):
+                    lines = text.splitlines()
+                    if len(lines) > parsed.tail_lines:
+                        text = "\n".join(lines[-parsed.tail_lines :])
+                return _tool_output(
+                    {
+                        "project_id": parsed.project_id,
+                        "run_id": parsed.run_id,
+                        "text": text,
+                    }
+                )
+    except HTTPException as exc:
+        if exc.status_code == 401:
+            raise
+        return _tool_output(
+            f"操作未执行（HTTP {exc.status_code}）：{exc.detail}",
+            is_error=True,
+        )
+    return _tool_output("未知工具调用", is_error=True)
+
+
+def _handle_single_rpc(
+    msg: Any, request: Request, background_tasks: BackgroundTasks
+) -> dict[str, Any] | None:
+    if not isinstance(msg, dict) or msg.get("jsonrpc") != "2.0":
+        return _rpc_error(
+            msg.get("id") if isinstance(msg, dict) else None,
+            -32600,
+            "无效的 JSON-RPC 2.0 请求",
+        )
+    method = msg.get("method")
+    has_id = "id" in msg
+    req_id = msg.get("id")
+    if not isinstance(method, str) or not method:
+        return _rpc_error(req_id, -32600, "缺少有效的 method 字段") if has_id else None
+    raw_params = msg.get("params")
+    if raw_params is None:
+        params: dict[str, Any] = {}
+    elif isinstance(raw_params, dict):
+        params = raw_params
+    else:
+        return _rpc_error(req_id, -32602, "params 必须是 JSON 对象") if has_id else None
+
+    # Every HTTP request to /api/mcp must carry a valid Bearer invite code up front,
+    # including notifications/discovery, so unauthenticated probes reveal nothing.
+    if method != "tools/call":
+        with db.connect(write=False) as conn:
+            security.authenticate_bearer(conn, request)
+
+    if not has_id:
+        return None
+    if method == "initialize":
+        return _rpc_result(req_id, _initialize_result(params))
+    if method == "ping":
+        return _rpc_result(req_id, {})
+    if method == "tools/list":
+        return _rpc_result(req_id, {"tools": tools_catalog()})
+    if method == "tools/call":
+        tool_name = params.get("name")
+        tool_args = params.get("arguments")
+        if not isinstance(tool_name, str) or not tool_name:
+            return _rpc_error(req_id, -32602, "缺少有效的工具名称 name")
+        if tool_args is None:
+            tool_args = {}
+        elif not isinstance(tool_args, dict):
+            return _rpc_error(req_id, -32602, "工具参数 arguments 必须是对象")
+        if tool_name not in _TOOL_MAP:
+            return _rpc_error(req_id, -32602, f"未知的 MCP 工具：{tool_name}")
+        output = _execute_tool(tool_name, tool_args, request, background_tasks)
+        return _rpc_result(req_id, output)
+    return _rpc_error(req_id, -32601, f"不支持的方法：{method}")
+
+
+def handle_http_request(
+    request: Request, raw_body: bytes, background_tasks: BackgroundTasks
+) -> Response:
+    try:
+        payload = json.loads(raw_body.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError):
+        return JSONResponse(
+            _rpc_error(None, -32700, "JSON 解析失败"),
+            status_code=400,
+        )
+
+    try:
+        if isinstance(payload, list):
+            if not payload or len(payload) > 32:
+                return JSONResponse(
+                    _rpc_error(None, -32600, "批量请求数量无效（1–32）"),
+                    status_code=400,
+                )
+            responses = [
+                res
+                for item in payload
+                if (res := _handle_single_rpc(item, request, background_tasks))
+                is not None
+            ]
+            if not responses:
+                return Response(status_code=202)
+            return JSONResponse(responses)
+
+        response = _handle_single_rpc(payload, request, background_tasks)
+        if response is None:
+            return Response(status_code=202)
+        return JSONResponse(response)
+    except HTTPException as exc:
+        return JSONResponse({"detail": exc.detail}, status_code=exc.status_code)
+
+
+def _is_loopback_url(url: str) -> bool:
+    host = (urlparse(url).hostname or "").lower()
+    return host in {"127.0.0.1", "localhost", "::1"}
+
+
+def _bypass_proxy_for_url(url: str) -> bool:
+    host = (urlparse(url).hostname or "").lower()
+    if not host or host in {"127.0.0.1", "localhost", "::1"} or host.endswith(".local"):
+        return True
+    try:
+        addr = ipaddress.ip_address(host)
+        return addr.is_private or addr.is_loopback
+    except ValueError:
+        return False
+
+
+def _make_opener(url: str, ssl_ctx: ssl.SSLContext | None):
+    handlers: list[Any] = []
+    if _bypass_proxy_for_url(url):
+        handlers.append(ProxyHandler({}))
+    if ssl_ctx is not None:
+        handlers.append(HTTPSHandler(context=ssl_ctx))
+    return build_opener(*handlers)
+
+
+def _local_admin_code() -> str:
+    try:
+        with db.connect(write=False) as conn:
+            row = conn.execute(
+                "SELECT code FROM users WHERE admin=1 AND code!='' ORDER BY id LIMIT 1"
+            ).fetchone()
+            return str(row["code"]) if row else ""
+    except Exception:
+        return ""
+
+
+def _inject_local_attachment(params: dict[str, Any]) -> dict[str, Any] | str:
+    """When stdio receives `bugpilot_upload_attachment` with `file_path`, read locally."""
+    if params.get("name") != "bugpilot_upload_attachment":
+        return params
+    args = params.get("arguments")
+    if not isinstance(args, dict):
+        return params
+    file_path = args.get("file_path")
+    if (
+        not isinstance(file_path, str)
+        or not file_path.strip()
+        or args.get("image_base64")
+    ):
+        return params
+    target = Path(file_path.strip()).expanduser()
+    try:
+        if not target.is_file():
+            return f"本地截图文件不存在：{target}"
+        size = target.stat().st_size
+        if size <= 0 or size > _MAX_LOCAL_IMAGE:
+            return f"截图体积须在 1 字节至 10 MiB 之间（当前 {size} 字节）：{target}"
+        encoded = base64.b64encode(target.read_bytes()).decode("ascii")
+    except OSError as exc:
+        return f"无法读取本地截图文件：{exc}"
+    updated_args = {k: v for k, v in args.items() if k != "file_path"}
+    updated_args["image_base64"] = encoded
+    return {**params, "arguments": updated_args}
+
+
+def _normalize_mcp_url(raw_url: str) -> str:
+    cleaned = raw_url.strip().rstrip("/")
+    if not cleaned:
+        return f"http://127.0.0.1:{db.api_port()}/api/mcp"
+    if cleaned.endswith("/api/mcp"):
+        return cleaned
+    if cleaned.endswith("/api"):
+        return f"{cleaned}/mcp"
+    return f"{cleaned}/api/mcp"
+
+
+def run_stdio(
+    *,
+    url: str = "",
+    code: str = "",
+    ca_cert: str = "",
+    stdin: Any = None,
+    stdout: Any = None,
+) -> int:
+    """Run the local MCP stdio server (JSON-RPC 2.0 line-delimited over stdin/stdout)."""
+    in_stream = stdin if stdin is not None else sys.stdin
+    out_stream = stdout if stdout is not None else sys.stdout
+
+    resolved_url = _normalize_mcp_url(url or os.getenv("BUGPILOT_URL", ""))
+    explicit_code = (code or os.getenv("BUGPILOT_CODE", "")).strip()
+    ca_path_raw = (ca_cert or os.getenv("BUGPILOT_CA_CERT", "")).strip()
+    ssl_ctx: ssl.SSLContext | None = None
+    if resolved_url.startswith("https://"):
+        if ca_path_raw and Path(ca_path_raw).is_file():
+            ssl_ctx = ssl.create_default_context(cafile=ca_path_raw)
+        else:
+            ssl_ctx = ssl.create_default_context()
+
+    opener = _make_opener(resolved_url, ssl_ctx)
+    cached_code = explicit_code
+
+    def current_code(*, refresh: bool = False) -> str:
+        nonlocal cached_code
+        if explicit_code:
+            return explicit_code
+        if (not cached_code or refresh) and _is_loopback_url(resolved_url):
+            cached_code = _local_admin_code()
+        return cached_code
+
+    def write_msg(obj: Any) -> None:
+        out_stream.write(json.dumps(obj, ensure_ascii=False) + "\n")
+        out_stream.flush()
+
+    def forward_call(req_id: Any, params: dict[str, Any]) -> dict[str, Any]:
+        injected = _inject_local_attachment(params)
+        if isinstance(injected, str):
+            return _rpc_result(req_id, _tool_output(injected, is_error=True))
+        token = current_code()
+        if not token:
+            hint = (
+                '本机尚未初始化管理员邀请码，请先在本机终端运行 `"$HOME/.local/bin/bugpilot" admin-code`。'
+                if _is_loopback_url(resolved_url)
+                else "未配置个人邀请码（BUGPILOT_CODE），请先配置后再调用 BugPilot 工具。"
+            )
+            return _rpc_result(req_id, _tool_output(hint, is_error=True))
+
+        body = json.dumps(
+            {
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "method": "tools/call",
+                "params": injected,
+            },
+            ensure_ascii=False,
+        ).encode("utf-8")
+
+        for attempt in range(2):
+            req = UrlRequest(
+                resolved_url,
+                data=body,
+                method="POST",
+                headers={
+                    "Content-Type": "application/json",
+                    "Accept": "application/json",
+                    "Authorization": f"Bearer {token}",
+                },
+            )
+            try:
+                with opener.open(req, timeout=30) as resp:
+                    return json.loads(resp.read().decode("utf-8"))
+            except HTTPError as exc:
+                if (
+                    exc.code == 401
+                    and attempt == 0
+                    and not explicit_code
+                    and _is_loopback_url(resolved_url)
+                ):
+                    refreshed = current_code(refresh=True)
+                    if refreshed and refreshed != token:
+                        token = refreshed
+                        continue
+                detail = ""
+                try:
+                    err_json = json.loads(exc.read().decode("utf-8"))
+                    if isinstance(err_json, dict):
+                        detail = str(err_json.get("detail") or "")
+                except Exception:
+                    detail = ""
+                msg = detail or f"HTTP {exc.code}"
+                return _rpc_result(
+                    req_id,
+                    _tool_output(f"BugPilot 服务拒绝请求（{msg}）", is_error=True),
+                )
+            except (URLError, TimeoutError, OSError) as exc:
+                reason = getattr(exc, "reason", exc)
+                if _is_loopback_url(resolved_url):
+                    return _rpc_result(
+                        req_id,
+                        _tool_output(
+                            f"无法连接本机 BugPilot 服务（{resolved_url}：{reason}），请确认服务已启动（可运行 bugpilot start 或 bugpilot doctor）。",
+                            is_error=True,
+                        ),
+                    )
+                return _rpc_result(
+                    req_id,
+                    _tool_output(
+                        f"无法连接远程 BugPilot 服务（{resolved_url}：{reason}），请检查网络与局域网根证书信任状态。",
+                        is_error=True,
+                    ),
+                )
+        return _rpc_result(req_id, _tool_output("调用失败", is_error=True))
+
+    def process_one(msg: Any) -> dict[str, Any] | None:
+        if not isinstance(msg, dict) or msg.get("jsonrpc") != "2.0":
+            return _rpc_error(
+                msg.get("id") if isinstance(msg, dict) else None,
+                -32600,
+                "无效的 JSON-RPC 2.0 请求",
+            )
+        has_id = "id" in msg
+        req_id = msg.get("id")
+        method = msg.get("method")
+        if not isinstance(method, str) or not method:
+            return (
+                _rpc_error(req_id, -32600, "缺少有效的 method 字段") if has_id else None
+            )
+        raw_params = msg.get("params")
+        if raw_params is None:
+            params: dict[str, Any] = {}
+        elif isinstance(raw_params, dict):
+            params = raw_params
+        else:
+            return (
+                _rpc_error(req_id, -32602, "params 必须是 JSON 对象")
+                if has_id
+                else None
+            )
+        if not has_id:
+            return None
+        if method == "initialize":
+            return _rpc_result(req_id, _initialize_result(params))
+        if method == "ping":
+            return _rpc_result(req_id, {})
+        if method == "tools/list":
+            return _rpc_result(req_id, {"tools": tools_catalog()})
+        if method == "tools/call":
+            return forward_call(req_id, params)
+        return _rpc_error(req_id, -32601, f"不支持的方法：{method}")
+
+    for raw_line in in_stream:
+        line = raw_line.strip()
+        if not line:
+            continue
+        try:
+            parsed_msg = json.loads(line)
+        except json.JSONDecodeError:
+            write_msg(_rpc_error(None, -32700, "JSON 解析失败"))
+            continue
+        if isinstance(parsed_msg, list):
+            if not parsed_msg or len(parsed_msg) > 32:
+                write_msg(_rpc_error(None, -32600, "批量请求数量无效（1–32）"))
+                continue
+            replies = [r for item in parsed_msg if (r := process_one(item)) is not None]
+            if replies:
+                write_msg(replies)
+        else:
+            reply = process_one(parsed_msg)
+            if reply is not None:
+                write_msg(reply)
+    return 0
