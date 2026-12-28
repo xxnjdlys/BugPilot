@@ -17,6 +17,10 @@ function issueKey(issue: Bug) {
   return `${issue.project_id}:${issue.number}`
 }
 
+function issueMeta(issue: Bug) {
+  return [issue.module, issue.reporter].filter(Boolean).join(' · ')
+}
+
 const flashing = shallowRef<ReadonlySet<string>>(new Set())
 const prevStatus = new Map<string, Bug['status']>()
 let flashTimer: ReturnType<typeof setTimeout> | undefined
@@ -61,11 +65,9 @@ watch(
             <strong>{{ issueTitle(issue.description) }}</strong>
             <span v-if="projectNames" class="quiet small">
               <b class="issue-project">{{ projectNames.get(issue.project_id) }}</b>
-              {{ issue.module ? ` · ${issue.module}` : '' }}
+              {{ issueMeta(issue) ? ` · ${issueMeta(issue)}` : '' }}
             </span>
-            <span v-else class="quiet small">{{
-              [issue.module, issue.reporter].filter(Boolean).join(' · ')
-            }}</span>
+            <span v-else class="quiet small">{{ issueMeta(issue) }}</span>
           </div>
           <StatusBadge :status="issue.status" />
           <span

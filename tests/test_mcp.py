@@ -661,6 +661,68 @@ class McpServerTests(unittest.TestCase):
         self.assertTrue(denied["isError"])
         self.assertIn("403", denied_msg)
 
+    def test_list_bugs_open_status_excludes_closed(self):
+        tools_res = self.rpc(self.admin_code, "tools/list")
+        self.assertEqual(tools_res.status_code, 200)
+        list_tool = next(
+            t
+            for t in tools_res.json()["result"]["tools"]
+            if t["name"] == "bugpilot_list_bugs"
+        )
+        self.assertIn("open", list_tool["inputSchema"]["properties"]["status"]["enum"])
+
+        created_numbers = []
+        for desc in ("待处理问题", "待复测问题", "已关闭问题"):
+            res, _, created = self.call_tool(
+                self.admin_code,
+                "bugpilot_submit_bug",
+                {"project_id": "P0001", "description": desc},
+            )
+            self.assertFalse(res["isError"])
+            created_numbers.append(created["bug"]["number"])
+
+        with db.connect(write=True) as conn:
+            conn.execute(
+                "UPDATE bugs SET status='retest' WHERE project_id='P0001' AND number=?",
+                (created_numbers[1],),
+            )
+            conn.execute(
+                "UPDATE bugs SET status='closed' WHERE project_id='P0001' AND number=?",
+                (created_numbers[2],),
+            )
+
+        res_open, _, open_data = self.call_tool(
+            self.admin_code,
+            "bugpilot_list_bugs",
+            {"project_id": "P0001", "status": "open"},
+        )
+        self.assertFalse(res_open["isError"])
+        self.assertEqual(open_data["total"], 2)
+        self.assertEqual(
+            {b["number"] for b in open_data["bugs"]},
+            {created_numbers[0], created_numbers[1]},
+        )
+        self.assertTrue(all(b["status"] != "closed" for b in open_data["bugs"]))
+
+        res_closed, _, closed_data = self.call_tool(
+            self.admin_code,
+            "bugpilot_list_bugs",
+            {"project_id": "P0001", "status": "closed"},
+        )
+        self.assertFalse(res_closed["isError"])
+        self.assertEqual(closed_data["total"], 1)
+        self.assertEqual(
+            [b["number"] for b in closed_data["bugs"]], [created_numbers[2]]
+        )
+
+        res_all, _, all_data = self.call_tool(
+            self.admin_code,
+            "bugpilot_list_bugs",
+            {"project_id": "P0001"},
+        )
+        self.assertFalse(res_all["isError"])
+        self.assertEqual(all_data["total"], 3)
+
 
 if __name__ == "__main__":
     unittest.main()

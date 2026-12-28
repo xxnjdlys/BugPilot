@@ -3,13 +3,18 @@ import { Eye, Inbox, Plus, RefreshCw, SearchX } from 'lucide-vue-next'
 import { computed, shallowRef } from 'vue'
 import { RouterLink, useRoute, useRouter } from 'vue-router'
 import { api, checked } from '../api'
-import type { Bug, Project } from '../api'
+import type { Project } from '../api'
 import AsyncState from '../components/AsyncState.vue'
 import IssueFilters from '../components/IssueFilters.vue'
 import IssueList from '../components/IssueList.vue'
 import { useQuery } from '../composables/useQuery'
 import { useVisibleRefresh } from '../composables/useVisibleRefresh'
-import { statusLabels } from '../presentation'
+import {
+  OPEN_STATUS_FILTER,
+  isStatusFilter,
+  memberFilterOptions,
+  statusFilterLabel,
+} from '../presentation'
 import { useWorkspace } from '../stores/workspace'
 
 const props = defineProps<{ project?: Project }>()
@@ -47,17 +52,13 @@ function refresh() {
 }
 useVisibleRefresh(15_000, refresh)
 
-function isStatus(value: unknown): value is Bug['status'] {
-  return typeof value === 'string' && Object.hasOwn(statusLabels, value)
-}
-
 const search = shallowRef('')
 const projectStatus = shallowRef('')
 const status = computed({
   get() {
     if (props.project) return projectStatus.value
     const value = route.query.status
-    return isStatus(value) ? value : ''
+    return isStatusFilter(value) ? value : ''
   },
   set(value: string) {
     if (props.project) projectStatus.value = value
@@ -65,19 +66,15 @@ const status = computed({
   },
 })
 const priority = shallowRef('')
-const moduleFilter = shallowRef('')
+const memberFilter = shallowRef('')
 const detailQuery = computed(() =>
   props.project ? undefined : { from: 'issues', status: status.value || undefined },
 )
 const query = computed(() => search.value.trim().toLocaleLowerCase())
 const active = computed(() =>
-  Boolean(query.value || status.value || priority.value || moduleFilter.value),
+  Boolean(query.value || status.value || priority.value || memberFilter.value),
 )
-const modules = computed(() =>
-  [...new Set((issues.data.value ?? []).map((bug) => bug.module).filter(Boolean))].sort((a, b) =>
-    a.localeCompare(b, 'zh-CN'),
-  ),
-)
+const members = computed(() => memberFilterOptions(issues.data.value ?? [], workspace.user))
 const filtered = computed(() =>
   [...(issues.data.value ?? [])]
     .filter((bug) => {
@@ -91,19 +88,28 @@ const filtered = computed(() =>
       ]
         .join(' ')
         .toLocaleLowerCase()
+      const matchesStatus =
+        !status.value ||
+        (status.value === OPEN_STATUS_FILTER
+          ? bug.status !== 'closed'
+          : bug.status === status.value)
       return (
         (!query.value || contents.includes(query.value)) &&
-        (!status.value || bug.status === status.value) &&
+        matchesStatus &&
         (!priority.value || String(bug.priority) === priority.value) &&
-        (!moduleFilter.value || bug.module === moduleFilter.value)
+        (!memberFilter.value || String(bug.reporter_id) === memberFilter.value)
       )
     })
     .sort((a, b) => b.updated_at.localeCompare(a.updated_at) || b.number - a.number),
 )
 const emptyStatus = computed(() => {
   const value = status.value
-  return !props.project && !query.value && !priority.value && !moduleFilter.value && isStatus(value)
-    ? statusLabels[value]
+  return !props.project &&
+    !query.value &&
+    !priority.value &&
+    !memberFilter.value &&
+    isStatusFilter(value)
+    ? statusFilterLabel(value)
     : ''
 })
 const previewEmpty = computed(
@@ -121,7 +127,7 @@ function reset() {
   search.value = ''
   status.value = ''
   priority.value = ''
-  moduleFilter.value = ''
+  memberFilter.value = ''
 }
 </script>
 
@@ -163,8 +169,8 @@ function reset() {
           v-model:search="search"
           v-model:status="status"
           v-model:priority="priority"
-          v-model:module="moduleFilter"
-          :modules="modules"
+          v-model:member="memberFilter"
+          :members="members"
           :active="active"
           :result-count="project ? undefined : filtered.length"
           @reset="reset"
@@ -180,7 +186,13 @@ function reset() {
             ><SearchX v-if="active" :size="22" /><Inbox v-else :size="22"
           /></span>
           <h3>{{ emptyTitle }}</h3>
-          <p v-if="emptyStatus" class="quiet">当前可见项目里没有处于这个状态的问题。</p>
+          <p v-if="emptyStatus" class="quiet">
+            {{
+              status === OPEN_STATUS_FILTER
+                ? '当前可见项目里没有未关闭的问题。'
+                : '当前可见项目里没有处于这个状态的问题。'
+            }}
+          </p>
           <p v-else-if="active" class="quiet">试试其他关键词，或清除筛选查看全部问题。</p>
           <p v-else-if="previewEmpty" class="quiet">可以先预览主分支，发现问题后再提交。</p>
           <p v-else-if="project" class="quiet">发现问题时，描述发生了什么，并按需附上截图。</p>

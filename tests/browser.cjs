@@ -649,8 +649,10 @@ async function main() {
     await search.fill("不存在的描述");
     await desktop.getByText("没有匹配的问题").waitFor();
     await search.fill("pagination");
-    await desktop.getByLabel("模块", { exact: true }).selectOption("列表");
+    await desktop.getByLabel("成员", { exact: true }).selectOption({ label: "测试员" });
     await desktop.getByLabel("优先级", { exact: true }).selectOption("1");
+    await desktop.getByLabel("状态", { exact: true }).selectOption("open");
+    await desktop.locator('a[href$="/bugs/1"]').first().waitFor();
     await desktop.getByLabel("状态", { exact: true }).selectOption("pending");
     await desktop.locator('a[href$="/bugs/1"]').first().waitFor();
     await snapshot(desktop, "issues");

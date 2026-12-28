@@ -17,6 +17,86 @@ export const statusLabels = {
   manual: '待人工确认',
 } satisfies Record<Bug['status'], string>
 
+export const OPEN_STATUS_FILTER = 'open' as const
+export type StatusFilter = '' | typeof OPEN_STATUS_FILTER | Bug['status']
+
+export function isStatusFilter(value: unknown): value is Exclude<StatusFilter, ''> {
+  return (
+    value === OPEN_STATUS_FILTER ||
+    (typeof value === 'string' && Object.hasOwn(statusLabels, value))
+  )
+}
+
+export function statusFilterLabel(value: Exclude<StatusFilter, ''>) {
+  return value === OPEN_STATUS_FILTER ? '未关闭' : statusLabels[value]
+}
+
+export interface MemberFilterOption {
+  value: string
+  label: string
+}
+
+export function memberFilterOptions(
+  issues: readonly Bug[],
+  currentUser?: User | null,
+): MemberFilterOption[] {
+  const latest = new Map<
+    number,
+    { name: string; fallbackName: string; updatedAt: string; number: number }
+  >()
+  for (const bug of issues) {
+    const name = bug.reporter.trim()
+    const existing = latest.get(bug.reporter_id)
+    if (!existing) {
+      latest.set(bug.reporter_id, {
+        name,
+        fallbackName: name,
+        updatedAt: bug.updated_at,
+        number: bug.number,
+      })
+      continue
+    }
+    const isNewer =
+      bug.updated_at.localeCompare(existing.updatedAt) > 0 ||
+      (bug.updated_at === existing.updatedAt && bug.number > existing.number)
+    if (isNewer) {
+      latest.set(bug.reporter_id, {
+        name,
+        fallbackName: name || existing.fallbackName,
+        updatedAt: bug.updated_at,
+        number: bug.number,
+      })
+    } else if (!existing.fallbackName && name) {
+      existing.fallbackName = name
+    }
+  }
+  const entries = [...latest.entries()].map(([id, info]) => {
+    const isCurrent = Boolean(currentUser && id === currentUser.id)
+    const currentName = isCurrent ? (currentUser?.name.trim() ?? '') : ''
+    const baseName = currentName || info.name || info.fallbackName || `成员 #${id}`
+    return { id, baseName, isCurrent }
+  })
+  const nameCounts = new Map<string, number>()
+  for (const entry of entries) {
+    nameCounts.set(entry.baseName, (nameCounts.get(entry.baseName) ?? 0) + 1)
+  }
+  return entries
+    .sort((a, b) => {
+      if (a.isCurrent !== b.isCurrent) return a.isCurrent ? -1 : 1
+      return a.baseName.localeCompare(b.baseName, 'zh-CN') || a.id - b.id
+    })
+    .map((entry) => {
+      const disambiguated =
+        (nameCounts.get(entry.baseName) ?? 0) > 1
+          ? `${entry.baseName} (#${entry.id})`
+          : entry.baseName
+      return {
+        value: String(entry.id),
+        label: entry.isCurrent ? `${disambiguated}（我）` : disambiguated,
+      }
+    })
+}
+
 export const flow = ['pending', 'fixing', 'modified', 'retest', 'closed'] as const
 export const priorities = [0, 1, 2, 3] as const
 export const priorityLabels = ['紧急', '高', '普通', '低'] as const

@@ -1,10 +1,16 @@
 <script setup lang="ts">
 import { Search, SlidersHorizontal, X } from 'lucide-vue-next'
 import { useTemplateRef } from 'vue'
-import { priorities, priorityLabels, statusLabels } from '../presentation'
+import {
+  OPEN_STATUS_FILTER,
+  type MemberFilterOption,
+  priorities,
+  priorityLabels,
+  statusLabels,
+} from '../presentation'
 
 const props = defineProps<{
-  modules: string[]
+  members: MemberFilterOption[]
   active: boolean
   resultCount?: number | undefined
 }>()
@@ -12,7 +18,7 @@ const emit = defineEmits<{ reset: [] }>()
 const search = defineModel<string>('search', { required: true })
 const status = defineModel<string>('status', { required: true })
 const priority = defineModel<string>('priority', { required: true })
-const moduleFilter = defineModel<string>('module', { required: true })
+const memberFilter = defineModel<string>('member', { required: true })
 const statusPicker = useTemplateRef<HTMLSelectElement>('status-picker')
 
 function clear() {
@@ -39,7 +45,7 @@ function clear() {
             type="search"
             aria-label="搜索问题"
             :placeholder="
-              resultCount === undefined ? '搜索编号、描述或提报人' : '搜索编号、描述或项目'
+              resultCount === undefined ? '搜索编号、描述或提报人' : '搜索编号、描述、项目或成员'
             "
           />
         </span>
@@ -50,6 +56,7 @@ function clear() {
           <span v-if="resultCount !== undefined" class="field-label">状态</span>
           <select ref="status-picker" v-model="status" class="input" aria-label="状态">
             <option value="">{{ resultCount === undefined ? '所有状态' : '全部' }}</option>
+            <option :value="OPEN_STATUS_FILTER">未关闭</option>
             <option v-for="(label, value) in statusLabels" :key="value" :value="value">
               {{ label }}
             </option>
@@ -64,11 +71,13 @@ function clear() {
             </option>
           </select>
         </label>
-        <label class="filter-choice filter-choice-module">
-          <span v-if="resultCount !== undefined" class="field-label">模块</span>
-          <select v-model="moduleFilter" class="input" aria-label="模块">
-            <option value="">{{ resultCount === undefined ? '所有模块' : '全部' }}</option>
-            <option v-for="value in modules" :key="value" :value="value">{{ value }}</option>
+        <label class="filter-choice filter-choice-member">
+          <span v-if="resultCount !== undefined" class="field-label">成员</span>
+          <select v-model="memberFilter" class="input" aria-label="成员">
+            <option value="">{{ resultCount === undefined ? '所有成员' : '全部' }}</option>
+            <option v-for="item in members" :key="item.value" :value="item.value">
+              {{ item.label }}
+            </option>
           </select>
         </label>
         <button
@@ -194,7 +203,7 @@ function clear() {
     display: block;
     min-width: 0;
   }
-  .filter-choice-module {
+  .filter-choice-member {
     grid-column: 1 / -1;
   }
   .select-filters .input {

@@ -76,10 +76,18 @@ class ListBugsArgs(_ToolInput):
         description="项目编号（如 P0001）；留空则跨当前身份可见的全部项目查询",
     )
     status: Literal[
-        "", "pending", "fixing", "modified", "retest", "closed", "more", "manual"
+        "",
+        "open",
+        "pending",
+        "fixing",
+        "modified",
+        "retest",
+        "closed",
+        "more",
+        "manual",
     ] = Field(
         default="",
-        description="可选按状态筛选：pending 待处理、fixing 修复中、modified 已修改、retest 待复测、closed 已关闭、more 待补充、manual 待人工确认",
+        description="可选按状态筛选：open 未关闭（排除已关闭）、pending 待处理、fixing 修复中、modified 已修改、retest 待复测、closed 已关闭、more 待补充、manual 待人工确认",
     )
     limit: Annotated[int, Field(ge=1, le=100)] = Field(
         default=20, description="最多返回条数（1–100，默认 20）"
@@ -498,7 +506,10 @@ def _execute_tool(
                 placeholders = ",".join("?" for _ in pids)
                 params: list[Any] = list(pids)
                 where = f"project_id IN ({placeholders})"
-                if parsed.status:
+                if parsed.status == "open":
+                    where += " AND status!=?"
+                    params.append("closed")
+                elif parsed.status:
                     where += " AND status=?"
                     params.append(parsed.status)
                 total = conn.execute(
