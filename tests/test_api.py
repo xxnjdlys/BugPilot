@@ -22,7 +22,16 @@ from bugpilot.models import Cloudflare
 class ApiTest(unittest.TestCase):
     def setUp(self):
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
-        self.enterContext(patch.dict(os.environ, BUGPILOT_HOME=str(self.root)))
+        runtime = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        self.enterContext(
+            patch.dict(
+                os.environ,
+                BUGPILOT_HOME=str(self.root),
+                BUGPILOT_PREVIEWS=str(runtime / "previews"),
+                BUGPILOT_CACHE=str(runtime / "cache"),
+                BUGPILOT_WORKTREES=str(runtime / "worktrees"),
+            )
+        )
         self.app = create_app()
         self.admin = self.client()
         self.secret = db.admin_code()

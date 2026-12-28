@@ -29,6 +29,8 @@ class WorkerTest(unittest.TestCase):
             patch.dict(
                 os.environ,
                 BUGPILOT_HOME=str(self.root / "data"),
+                BUGPILOT_PREVIEWS=str(self.root / "previews"),
+                BUGPILOT_CACHE=str(self.root / "cache"),
                 BUGPILOT_WORKTREES=str(self.root / "worktrees"),
             )
         )

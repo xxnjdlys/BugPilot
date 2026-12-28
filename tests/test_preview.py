@@ -59,6 +59,8 @@ class PreviewTest(unittest.TestCase):
                 {
                     "BUGPILOT_HOME": str(self.data),
                     "BUGPILOT_PREVIEWS": str(self.root / "previews"),
+                    "BUGPILOT_CACHE": str(self.root / "cache"),
+                    "BUGPILOT_WORKTREES": str(self.root / "worktrees"),
                 },
             )
         )

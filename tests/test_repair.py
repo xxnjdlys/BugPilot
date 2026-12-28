@@ -252,6 +252,14 @@ class TestRepair(unittest.TestCase):
         self.assertIn("never translate, paraphrase or abbreviate them", self.prompts[0])
         self.assertIn("one subjects entry", self.prompts[0])
         self.assertIn("commit subject convention", self.prompts[0])
+        self.assertIn("Mini Programs (e.g. mp-weixin)", self.prompts[0])
+        self.assertIn(
+            "without custom auth/onboarding/state bypass scripts", self.prompts[0]
+        )
+        self.assertIn(
+            "stop browser attempts after at most 2 failed tries", self.prompts[0]
+        )
+        self.assertIn("via BugPilot preview", self.prompts[0])
 
     def test_commit_subject_comes_from_the_agent_report(self):
         self.add_repo()
