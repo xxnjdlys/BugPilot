@@ -111,7 +111,7 @@ const pollingMs = computed(() => {
   return intervals.length ? Math.min(...intervals) : 0
 })
 useVisibleRefresh(pollingMs, () => {
-  if (!detail.pending.value && !transition.pending.value) detail.reload()
+  if (!detail.pending.value && !transition.pending.value) detail.reloadSilent()
 })
 const flashingHead = shallowRef(false)
 let flashTimer: ReturnType<typeof setTimeout> | undefined
@@ -147,8 +147,8 @@ function change(body: Transition, files?: File[]) {
       throw cause
     })
     if (detail.data.value) detail.data.value = { ...detail.data.value, bug }
-    detail.reload()
-    void workspace.loadProjects()
+    detail.reloadSilent()
+    void workspace.loadProjects({ silent: true })
     await nextTick()
     detailTitle.value?.focus({ preventScroll: true })
   })
@@ -188,7 +188,7 @@ async function copyDetail() {
           v-if="showAdminClose"
           class="button button-secondary"
           type="button"
-          :disabled="transition.pending.value || detail.pending.value"
+          :disabled="transition.pending.value"
           aria-haspopup="dialog"
           @click="openCloseDialog"
         >
@@ -205,7 +205,7 @@ async function copyDetail() {
         <button
           class="button button-secondary"
           type="button"
-          :disabled="detail.pending.value"
+          :disabled="detail.reloading.value"
           @click="detail.reload"
         >
           <RefreshCw :size="15" /> 刷新
@@ -305,7 +305,6 @@ async function copyDetail() {
             :user="workspace.user"
             :preview="detail.data.value.preview"
             :pending="transition.pending.value"
-            :refreshing="detail.pending.value"
             :error="transition.error.value"
             :build-ready="buildReady"
             :attachment-count="attachments"
@@ -316,7 +315,7 @@ async function copyDetail() {
             :pid="project.id"
             :number="number"
             :attachment-count="attachments"
-            @changed="detail.reload"
+            @changed="detail.reloadSilent"
           />
         </div>
         <aside class="stack detail-aside" aria-label="问题属性和运行">

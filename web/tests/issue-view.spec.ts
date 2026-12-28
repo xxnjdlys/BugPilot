@@ -789,3 +789,76 @@ it('补充信息支持粘贴截图与评论图文一体一键发送', async () =
   )
   vi.stubGlobal('Image', origImage)
 })
+
+it('后台定时静默刷新时不禁用顶部刷新与操作按钮，仅手动刷新时禁用刷新按钮', async () => {
+  vi.useFakeTimers()
+  const preview: Preview = {
+    enabled: false,
+    status: 'idle',
+    acceptance_run_id: 53,
+    platforms: [
+      {
+        platform: 'wechat',
+        enabled: true,
+        status: 'ready',
+        run_id: 53,
+        wechat: {
+          appid: 'wx123',
+          robot: 26,
+          can_refresh: true,
+          qr_refreshing: true,
+          qr_url: '/api/qr',
+          placeholder: false,
+        } as WechatPreview,
+      },
+    ],
+  }
+  const retestBug: Bug = { ...bug, status: 'retest' }
+  const view = openIssue([], [], { bug: retestBug, preview })
+  useWorkspace().user = admin
+  await flushPromises()
+
+  let resolvePoll: ((value: unknown) => void) | undefined
+  vi.mocked(api.GET).mockImplementationOnce(
+    () =>
+      new Promise((resolve) => {
+        resolvePoll = resolve
+      }) as ReturnType<typeof api.GET>,
+  )
+
+  // 触发 5 秒定时静默轮询
+  await vi.advanceTimersByTimeAsync(5000)
+
+  const refreshBtn = view
+    .findAll<HTMLButtonElement>('.toolbar-actions .button')
+    .find((item) => item.text().includes('刷新'))
+  const actionButtons = view.findAll<HTMLButtonElement>('[data-od-id="issue-actions"] button')
+  expect(refreshBtn?.element.disabled).toBe(false)
+  expect(actionButtons.length).toBeGreaterThan(0)
+  expect(actionButtons.every((item) => !item.element.disabled)).toBe(true)
+
+  resolvePoll?.({
+    response: new Response(),
+    data: { bug: retestBug, events: [], runs: [], preview },
+  })
+  await flushPromises()
+
+  // 用户手动点击刷新：刷新按钮进入禁用态，操作按钮仍保持可用
+  let resolveManual: ((value: unknown) => void) | undefined
+  vi.mocked(api.GET).mockImplementationOnce(
+    () =>
+      new Promise((resolve) => {
+        resolveManual = resolve
+      }) as ReturnType<typeof api.GET>,
+  )
+  await refreshBtn?.trigger('click')
+  expect(refreshBtn?.element.disabled).toBe(true)
+  expect(actionButtons.every((item) => !item.element.disabled)).toBe(true)
+
+  resolveManual?.({
+    response: new Response(),
+    data: { bug: retestBug, events: [], runs: [], preview },
+  })
+  await flushPromises()
+  expect(refreshBtn?.element.disabled).toBe(false)
+})

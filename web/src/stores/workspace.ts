@@ -15,6 +15,7 @@ export const useWorkspace = defineStore('workspace', () => {
   const projects = shallowRef<Project[]>([])
   const projectsLoaded = shallowRef(false)
   const projectsLoading = shallowRef(false)
+  const projectsFetching = shallowRef(false)
   const projectsError = shallowRef('')
   const logoutError = shallowRef('')
   const signingOut = shallowRef(false)
@@ -28,24 +29,26 @@ export const useWorkspace = defineStore('workspace', () => {
     projects.value = []
     projectsLoaded.value = false
     projectsLoading.value = false
+    projectsFetching.value = false
     projectsError.value = ''
     useAgents().clear()
     useProjectPreviewStore().clear()
   }
 
-  function loadProjects({ reusePending = false } = {}) {
+  function loadProjects({ reusePending = false, silent = false } = {}) {
     if (reusePending && projectLoad) return projectLoad
-    const load = fetchProjects().finally(() => {
+    const load = fetchProjects(silent).finally(() => {
       if (projectLoad === load) projectLoad = undefined
     })
     projectLoad = load
     return load
   }
 
-  async function fetchProjects() {
+  async function fetchProjects(silent = false) {
     if (!user.value) return
     const request = ++projectRequest
-    projectsLoading.value = true
+    projectsFetching.value = true
+    if (!silent || !projectsLoaded.value) projectsLoading.value = true
     projectsError.value = ''
     try {
       const data = await checked(api.GET('/api/projects', { signal: AbortSignal.timeout(25_000) }))
@@ -56,7 +59,10 @@ export const useWorkspace = defineStore('workspace', () => {
     } catch (error) {
       if (request === projectRequest) projectsError.value = errorText(error)
     } finally {
-      if (request === projectRequest) projectsLoading.value = false
+      if (request === projectRequest) {
+        projectsLoading.value = false
+        projectsFetching.value = false
+      }
     }
   }
 
@@ -122,6 +128,7 @@ export const useWorkspace = defineStore('workspace', () => {
     projects,
     projectsLoaded,
     projectsLoading,
+    projectsFetching,
     projectsError,
     logoutError,
     signingOut,

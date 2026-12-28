@@ -29,15 +29,19 @@ const latest = computed(() => [...(runs.data.value ?? [])].sort((a, b) => b.id -
 const runningCount = computed(
   () => runs.data.value?.filter((run) => run.result === 'running').length ?? 0,
 )
-function refreshProjects() {
-  if (!workspace.projectsLoading) void workspace.loadProjects()
+function refreshProjects(silent = false) {
+  if (!workspace.projectsFetching) void workspace.loadProjects({ silent })
 }
 function refresh() {
-  refreshProjects()
+  refreshProjects(false)
   if (!runs.pending.value) runs.reload()
 }
-onMounted(refreshProjects)
-useVisibleRefresh(15_000, refresh)
+function silentRefresh() {
+  refreshProjects(true)
+  if (!runs.pending.value) runs.reloadSilent()
+}
+onMounted(() => refreshProjects(workspace.projectsLoaded))
+useVisibleRefresh(15_000, silentRefresh)
 
 let statusCheck = 0
 onScopeDispose(() => statusCheck++)
@@ -61,7 +65,7 @@ async function checkEmpty(status: Bug['status']) {
       <button
         class="button button-secondary"
         type="button"
-        :disabled="workspace.projectsLoading || runs.pending.value"
+        :disabled="workspace.projectsLoading || runs.reloading.value"
         @click="refresh"
       >
         <RefreshCw :size="15" /> 刷新

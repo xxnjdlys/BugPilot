@@ -24,7 +24,6 @@ const props = withDefaults(
     user: User
     preview?: Preview | undefined
     pending: boolean
-    refreshing?: boolean
     error: string
     /** 各端是否已登记构建命令；没登记时对应端不出构建按钮 */
     buildReady?: BuildReady
@@ -34,7 +33,7 @@ const props = withDefaults(
 )
 const emit = defineEmits<{ transition: [body: Transition, files?: File[]] }>()
 const actions = computed(() => issueActions(props.bug, props.user, props.preview, props.buildReady))
-const busy = computed(() => props.pending || props.refreshing)
+const busy = computed(() => props.pending)
 const acceptanceRunId = computed(() => props.preview?.acceptance_run_id ?? null)
 const multi = computed(() => (props.preview?.platforms?.length ?? 0) > 1)
 

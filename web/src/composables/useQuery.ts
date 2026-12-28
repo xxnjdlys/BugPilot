@@ -8,11 +8,17 @@ export function useQuery<K, T>(
 ) {
   const data = shallowRef<T>()
   const pending = shallowRef(true)
+  // 仅在首次加载、切换查询键或手动 reload() 时为 true；后台静默轮询保持 false，避免刷新按钮闪烁。
+  const reloading = shallowRef(true)
   const error = shallowRef('')
   const refresh = shallowRef(0)
+  let nextSilent = false
   watch(
     [() => toValue(key), refresh],
     async ([value], old, cleanup) => {
+      const keyChanged = !old || value !== old[0]
+      const silent = !keyChanged && nextSilent
+      nextSilent = false
       const controller = new AbortController()
       const timer = window.setTimeout(() => controller.abort(), 25_000)
       let current = true
@@ -21,8 +27,9 @@ export function useQuery<K, T>(
         controller.abort()
         window.clearTimeout(timer)
       })
-      if (!old || value !== old[0]) data.value = undefined
+      if (keyChanged) data.value = undefined
       pending.value = true
+      reloading.value = !silent
       error.value = ''
       try {
         const result = await fetcher(value, controller.signal)
@@ -31,10 +38,26 @@ export function useQuery<K, T>(
         if (current) error.value = errorText(cause)
       } finally {
         window.clearTimeout(timer)
-        if (current) pending.value = false
+        if (current) {
+          pending.value = false
+          reloading.value = false
+        }
       }
     },
     { immediate: true },
   )
-  return { data, pending, error, reload: () => refresh.value++ }
+  return {
+    data,
+    pending,
+    reloading,
+    error,
+    reload: () => {
+      nextSilent = false
+      refresh.value++
+    },
+    reloadSilent: () => {
+      nextSilent = true
+      refresh.value++
+    },
+  }
 }

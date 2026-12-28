@@ -42,7 +42,10 @@ const issues = useQuery(projectIds, async (ids, signal) => {
   return lists.flat()
 })
 const pending = computed(
-  () => (!props.project && workspace.projectsLoading) || issues.pending.value,
+  () => (!props.project && workspace.projectsFetching) || issues.pending.value,
+)
+const reloading = computed(
+  () => (!props.project && workspace.projectsLoading) || issues.reloading.value,
 )
 const error = computed(() => (!props.project && workspace.projectsError) || issues.error.value)
 function refresh() {
@@ -50,7 +53,12 @@ function refresh() {
   if (!props.project && workspace.projectsError) void workspace.loadProjects()
   if (projectIds.value) issues.reload()
 }
-useVisibleRefresh(15_000, refresh)
+function silentRefresh() {
+  if (pending.value) return
+  if (!props.project && workspace.projectsError) void workspace.loadProjects({ silent: true })
+  if (projectIds.value) issues.reloadSilent()
+}
+useVisibleRefresh(15_000, silentRefresh)
 
 const search = shallowRef('')
 const projectStatus = shallowRef('')
@@ -138,7 +146,7 @@ function reset() {
         <h1 id="workspace-issues-title">问题列表</h1>
         <p class="quiet">所有可见项目</p>
       </div>
-      <button class="button button-secondary" type="button" :disabled="pending" @click="refresh">
+      <button class="button button-secondary" type="button" :disabled="reloading" @click="refresh">
         <RefreshCw :size="15" /> 刷新
       </button>
     </header>
@@ -154,7 +162,12 @@ function reset() {
             显示 {{ filtered.length }} / {{ issues.data.value.length }} 条
           </p>
         </div>
-        <button class="button button-secondary" type="button" :disabled="pending" @click="refresh">
+        <button
+          class="button button-secondary"
+          type="button"
+          :disabled="reloading"
+          @click="refresh"
+        >
           <RefreshCw :size="15" /> 刷新
         </button>
       </div>
