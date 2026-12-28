@@ -39,6 +39,21 @@ const FILE_TOOLS = new Set(["read", "edit", "write", "grep", "find", "ls"]);
 const STATUSES = new Set(["modified", "more", "manual"]);
 const CWD = process.cwd();
 const EXIT_GRACE_MS = 2000;
+const DEFAULT_BASH_TIMEOUT_SEC = Math.max(
+  1,
+  Number.parseInt(process.env.BUGPILOT_BASH_DEFAULT_TIMEOUT || "180", 10) || 180,
+);
+const MAX_BASH_TIMEOUT_SEC = Math.max(
+  DEFAULT_BASH_TIMEOUT_SEC,
+  Number.parseInt(process.env.BUGPILOT_BASH_MAX_TIMEOUT || "420", 10) || 420,
+);
+const SOFT_TURN_LIMIT = Math.max(
+  1,
+  Number.parseInt(process.env.BUGPILOT_SOFT_TURN_LIMIT || "30", 10) || 30,
+);
+const SOFT_DEADLINE_MS = Number.parseInt(process.env.BUGPILOT_SOFT_DEADLINE_MS || "0", 10) || 0;
+const WRAP_UP_NOTICE =
+  "\n\n[BugPilot 时间与轮次预算提醒] 当前修复剩余时间或轮次即将耗尽，请立即停止发起新的耗时构建或发散尝试；若已完成修复请立即调用 bugpilot_report(status=\"modified\")，若仍无法安全解决请立即调用 bugpilot_report(status=\"manual\") 并写明目前已定位的根因与排查结论。";
 
 if (!TASK_ROOT || !PROFILE) {
   throw new Error("BugPilot 守卫缺少 BUGPILOT_TASK_ROOT 或 BUGPILOT_BASH_PROFILE");
@@ -152,20 +167,29 @@ const operations: BashOperations = {
           /* already gone */
         }
       };
+      const onAbort = () => stop();
+      const effectiveTimeoutSec =
+        typeof timeout === "number" && Number.isFinite(timeout) && timeout > 0
+          ? Math.min(timeout, MAX_BASH_TIMEOUT_SEC)
+          : DEFAULT_BASH_TIMEOUT_SEC;
       const finish = (exitCode: number | null) => {
         clearTimeout(timer);
         clearTimeout(idle);
         signal?.removeEventListener("abort", onAbort);
-        if (timedOut) reject(new Error(`timeout:${timeout}`));
-        else resolve({ exitCode });
+        if (timedOut) {
+          reject(
+            new Error(
+              `BugPilot：单条命令执行超过 ${effectiveTimeoutSec} 秒已终止（请检查是否误启动了 watch 监听模式、常驻开发服或交互等待；请改用单次非交互命令，例如 vitest run）`,
+            ),
+          );
+        } else {
+          resolve({ exitCode });
+        }
       };
-      const onAbort = () => stop();
-      const timer = timeout === undefined
-        ? undefined
-        : setTimeout(() => {
-            timedOut = true;
-            stop();
-          }, timeout * 1000);
+      const timer = setTimeout(() => {
+        timedOut = true;
+        stop();
+      }, effectiveTimeoutSec * 1000);
       signal?.addEventListener("abort", onAbort, { once: true });
       // Background processes the command left behind keep the pipes open; once the shell
       // has exited, release when the pipes fall idle instead of waiting for them.
@@ -194,10 +218,47 @@ const operations: BashOperations = {
 };
 
 export default function (pi: ExtensionAPI) {
+  let completedTurns = 0;
+  let wrapUpRemindersSent = 0;
+
+  function shouldRemindWrapUp(): boolean {
+    if (wrapUpRemindersSent >= 3) return false;
+    const deadlineReached = SOFT_DEADLINE_MS > 0 && Date.now() >= SOFT_DEADLINE_MS;
+    const turnReached = completedTurns >= SOFT_TURN_LIMIT;
+    return deadlineReached || turnReached;
+  }
+
+  pi.on("turn_end", () => {
+    completedTurns += 1;
+  });
+
   const bashTool = createBashTool(CWD, { operations });
   pi.registerTool({
     ...bashTool,
-    execute: async (id, params, signal, onUpdate) => bashTool.execute(id, params, signal, onUpdate),
+    execute: async (id, params, signal, onUpdate) => {
+      const result = await bashTool.execute(id, params, signal, onUpdate);
+      if (shouldRemindWrapUp() && Array.isArray(result.content)) {
+        wrapUpRemindersSent += 1;
+        return {
+          ...result,
+          content: [...result.content, { type: "text", text: WRAP_UP_NOTICE }],
+        };
+      }
+      return result;
+    },
+  });
+
+  pi.on("tool_result", (event) => {
+    if (event.type !== "tool_result" || event.toolName === "bash" || event.toolName === "bugpilot_report") {
+      return;
+    }
+    if (shouldRemindWrapUp() && Array.isArray(event.content)) {
+      wrapUpRemindersSent += 1;
+      return {
+        content: [...event.content, { type: "text", text: WRAP_UP_NOTICE }],
+      };
+    }
+    return undefined;
   });
 
   pi.on("tool_call", (event) => {

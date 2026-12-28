@@ -39,4 +39,43 @@ describe('截图选择', () => {
       fileError(new File([new Uint8Array(IMAGE_BYTES + 1)], 'big.png', { type: 'image/png' })),
     ).toContain('10 MiB')
   })
+
+  it('支持 clipboardData.items 多图连续粘贴并对匿名 image.png 自动编号', async () => {
+    vi.stubGlobal(
+      'URL',
+      class extends URL {
+        static createObjectURL = vi.fn(() => 'blob:item')
+        static revokeObjectURL = vi.fn()
+      },
+    )
+    const files: File[] = []
+    const view = mount(ImagePicker, {
+      props: {
+        modelValue: files,
+        'onUpdate:modelValue': (next: File[]) => {
+          files.splice(0, files.length, ...next)
+          void view.setProps({ modelValue: [...files] })
+        },
+        limit: 4,
+        disabled: false,
+      },
+    })
+    const first = new File(['a'], 'image.png', { type: 'image/png' })
+    const second = new File(['b'], 'image.png', { type: 'image/png' })
+    const pasteEvent = new Event('paste', { cancelable: true })
+    Object.defineProperty(pasteEvent, 'clipboardData', {
+      value: {
+        files: [],
+        items: [
+          { kind: 'string', type: 'text/plain', getAsFile: () => null },
+          { kind: 'file', type: 'image/png', getAsFile: () => first },
+          { kind: 'file', type: 'image/png', getAsFile: () => second },
+        ],
+      },
+    })
+    window.dispatchEvent(pasteEvent)
+    await flushPromises()
+    expect(files.map((item) => item.name)).toEqual(['image.png', '粘贴截图-2.png'])
+    view.unmount()
+  })
 })

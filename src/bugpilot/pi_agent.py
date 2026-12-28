@@ -176,6 +176,19 @@ def invoke(
         )
     )
     profile.chmod(0o600)
+    run_timeout = (
+        int(runtime.timeout_minutes) * 60
+        if getattr(runtime, "timeout_minutes", None) is not None
+        else isolation.AGENT_TIMEOUT
+    )
+    effective_thinking = getattr(runtime, "effective_thinking", "medium")
+    now_epoch_ms = int(time.time() * 1000)
+    lead_sec = min(120, max(30, run_timeout // 5))
+    soft_deadline_ms = (
+        now_epoch_ms + max(1, run_timeout - lead_sec) * 1000
+        if run_timeout >= 180
+        else 0
+    )
     env = {
         "HOME": str(Path.home()),
         "PATH": os.environ.get("PATH", SYSTEM_PATH),
@@ -185,6 +198,10 @@ def invoke(
         "NODE_EXTRA_CA_CERTS": "/private/etc/ssl/cert.pem",
         "BUGPILOT_TASK_ROOT": str(Path(root).resolve()),
         "BUGPILOT_BASH_PROFILE": str(profile),
+        "BUGPILOT_BASH_DEFAULT_TIMEOUT": str(isolation.DEFAULT_BASH_TIMEOUT),
+        "BUGPILOT_BASH_MAX_TIMEOUT": str(isolation.MAX_BASH_TIMEOUT),
+        "BUGPILOT_SOFT_TURN_LIMIT": str(isolation.SOFT_TURN_LIMIT),
+        "BUGPILOT_SOFT_DEADLINE_MS": str(soft_deadline_ms),
         "BUGPILOT_BASH_ENV": json.dumps(
             isolation.bash_env(
                 session, repositories=[root / source.name for source in sources]
@@ -205,6 +222,8 @@ def invoke(
         runtime.profile.provider,
         "--model",
         runtime.profile.model,
+        "--thinking",
+        effective_thinking,
         *(f"@{image}" for image in images),
     ]
     # Piped stdin and @file text are concatenated without a separator; end the prompt with a newline.
@@ -246,7 +265,7 @@ def invoke(
                 (prompt if prompt.endswith("\n") else prompt + "\n").encode()
             )
             process.stdin.close()
-            process.wait(timeout=isolation.AGENT_TIMEOUT)
+            process.wait(timeout=run_timeout)
         except subprocess.TimeoutExpired:
             timed_out = True
             _terminate(process)
@@ -265,6 +284,7 @@ def invoke(
                     pipe.close()
         output.seek(0)
         report, failure, stats = _parse(output, started)
+        stats["thinking"] = effective_thinking
         if log is not None:
             output.write(stderr)
     finally:
@@ -278,7 +298,7 @@ def invoke(
         return AgentResult(
             exit_code=process.returncode,
             error="timeout",
-            detail=f"超过 {isolation.AGENT_TIMEOUT} 秒",
+            detail=f"超过 {run_timeout} 秒",
             stats=stats,
         )
     if process.returncode:

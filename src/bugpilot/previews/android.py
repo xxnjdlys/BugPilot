@@ -1442,60 +1442,7 @@ gradle.settingsEvaluated { settings ->
 def _host_gradle_ro_cache(
     host_gradle: Path | None = None,
 ) -> tuple[Path, Path] | None:
-    """Return `(caches_dir, modules_2_dir)` of the host `~/.gradle` if safe to mount read-only.
-
-    Only `caches/modules-2` is exposed to the Seatbelt sandbox (read-only); host
-    `gradle.properties`, `init.d` and write access remain completely blocked.
-    """
-    base = (host_gradle or (Path.home() / ".gradle")).expanduser()
-    try:
-        if base.is_symlink() or not base.is_dir() or base.lstat().st_uid != os.getuid():
-            return None
-        caches = base / "caches"
-        modules_2 = caches / "modules-2"
-        if (
-            caches.is_symlink()
-            or not caches.is_dir()
-            or caches.lstat().st_uid != os.getuid()
-            or modules_2.is_symlink()
-            or not modules_2.is_dir()
-            or modules_2.lstat().st_uid != os.getuid()
-        ):
-            return None
-        caches_resolved = caches.resolve(strict=True)
-        modules_resolved = modules_2.resolve(strict=True)
-        if not modules_resolved.is_relative_to(caches_resolved):
-            return None
-        return caches_resolved, modules_resolved
-    except OSError:
-        return None
-
-
-def _wrapper_dist_names(source: Path) -> list[str]:
-    """Extract safe Gradle wrapper distribution names (e.g. `gradle-8.14.4-all`) from the repo."""
-    names: list[str] = []
-    for rel in (
-        "gradle/wrapper/gradle-wrapper.properties",
-        "android/gradle/wrapper/gradle-wrapper.properties",
-    ):
-        prop_file = source / rel
-        if not prop_file.is_file() or prop_file.is_symlink():
-            continue
-        try:
-            text = shared.read_regular(prop_file, 64 * 1024).decode("utf-8", "ignore")
-        except OSError:
-            continue
-        match = _WRAPPER_DIST_RE.search(text)
-        if not match:
-            continue
-        raw_url = match.group(1).strip().replace("\\:", ":")
-        tail = raw_url.rsplit("/", 1)[-1].split("?", 1)[0]
-        if tail.endswith(".zip"):
-            tail = tail[:-4]
-        if tail and _SAFE_DIST_NAME.fullmatch(tail) and ".." not in tail:
-            if tail not in names:
-                names.append(tail)
-    return names
+    return shared.host_gradle_ro_cache(host_gradle)
 
 
 def _seed_gradle_wrapper_from_host(
@@ -1504,55 +1451,9 @@ def _seed_gradle_wrapper_from_host(
     *,
     host_gradle: Path | None = None,
 ) -> list[str]:
-    """Clone already-extracted Gradle wrapper distributions from host `~/.gradle/wrapper/dists`."""
-    base = (host_gradle or (Path.home() / ".gradle")).expanduser()
-    try:
-        if base.is_symlink() or not base.is_dir() or base.lstat().st_uid != os.getuid():
-            return []
-        host_dists = base / "wrapper" / "dists"
-        if host_dists.is_symlink() or not host_dists.is_dir():
-            return []
-    except OSError:
-        return []
-
-    seeded: list[str] = []
-    for dist_name in _wrapper_dist_names(source):
-        src_dist = host_dists / dist_name
-        try:
-            if (
-                src_dist.is_symlink()
-                or not src_dist.is_dir()
-                or src_dist.lstat().st_uid != os.getuid()
-            ):
-                continue
-            entries = sorted(src_dist.iterdir())
-        except OSError:
-            continue
-        for hash_dir in entries:
-            try:
-                if (
-                    hash_dir.is_symlink()
-                    or not hash_dir.is_dir()
-                    or hash_dir.lstat().st_uid != os.getuid()
-                    or not _SAFE_DIST_NAME.fullmatch(hash_dir.name)
-                ):
-                    continue
-                if not any(
-                    f.is_file() and not f.is_symlink() and f.name.endswith(".zip.ok")
-                    for f in hash_dir.iterdir()
-                ):
-                    continue
-            except OSError:
-                continue
-            dest_hash = gradle_home / "wrapper" / "dists" / dist_name / hash_dir.name
-            if dest_hash.is_dir() and any(
-                f.is_file() and f.name.endswith(".zip.ok") for f in dest_hash.iterdir()
-            ):
-                break
-            if shared.clone_tree_if_missing(hash_dir, dest_hash):
-                seeded.append(dist_name)
-                break
-    return seeded
+    return shared.seed_gradle_wrapper_from_host(
+        source, gradle_home, host_gradle=host_gradle
+    )
 
 
 def _repo_uses_aliyun_mirror(source: Path) -> bool:
@@ -2331,6 +2232,8 @@ class Executor:
         if code:
             raise StepFailed(f"{name}失败（exit {code}）")
 
+    _DEFAULT_STEP = _step
+
     def build(self, run_id: int) -> None:
         row = self._claim(run_id)
         if row is None:
@@ -2462,35 +2365,53 @@ class Executor:
             runtime = node.resolve().parent.parent
             before = _control_hashes(source)
             _mark(row["id"], "install")
-            env = wechat._env(node, home, tmp, npm_cache)
-            profile = shared.sandbox_profile(
-                deny=deny,
-                read=[source, home, tmp, runtime, npm_cache],
-                write=[source, home, tmp, npm_cache],
-                network="https",
+            use_nm_cache = (
+                type(self)._step is Executor._DEFAULT_STEP
+                and "_step" not in self.__dict__
             )
-            # 公共源偶尔重置连接：已下载的包留在缓存里，重试接着用，总时长仍限在安装时限内。
-            deadline = time.monotonic() + INSTALL_SECONDS
-            for attempt in (1, 2, 3):
-                try:
-                    self._step(
-                        "依赖安装",
-                        [node, npm, "ci", "--no-audit", "--no-fund"],
-                        source,
-                        env,
-                        profile,
-                        log,
-                        budget(deadline - time.monotonic()),
-                    )
-                    break
-                except StepFailed:
-                    if attempt == 3 or deadline - time.monotonic() < 60:
-                        raise
-                    log.write(f"== 依赖安装重试 {attempt + 1}/3 ==\n".encode())
+            nm_scope = f"android-{pid}"
+            nm_key = shared.node_modules_snapshot_key(version, before)
+            restored_nm = use_nm_cache and shared.restore_node_modules_snapshot(
+                nm_scope, nm_key, source / "node_modules", source
+            )
+            if restored_nm:
+                log.write(
+                    "\n== 依赖安装 ==\n== 已通过 APFS 写时复制复用受管锁文件依赖快照 ==\n".encode()
+                )
+            else:
+                env = wechat._env(node, home, tmp, npm_cache)
+                profile = shared.sandbox_profile(
+                    deny=deny,
+                    read=[source, home, tmp, runtime, npm_cache],
+                    write=[source, home, tmp, npm_cache],
+                    network="https",
+                )
+                # 公共源偶尔重置连接：已下载的包留在缓存里，重试接着用，总时长仍限在安装时限内。
+                deadline = time.monotonic() + INSTALL_SECONDS
+                for attempt in (1, 2, 3):
+                    try:
+                        self._step(
+                            "依赖安装",
+                            [node, npm, "ci", "--no-audit", "--no-fund"],
+                            source,
+                            env,
+                            profile,
+                            log,
+                            budget(deadline - time.monotonic()),
+                        )
+                        break
+                    except StepFailed:
+                        if attempt == 3 or deadline - time.monotonic() < 60:
+                            raise
+                        log.write(f"== 依赖安装重试 {attempt + 1}/3 ==\n".encode())
             # 安装阶段允许生命周期脚本联网执行，因此构建前复核控制面文件未被改写。
             if _control_hashes(source) != before:
                 raise PreviewError(
                     "安装阶段改写了 package.json、锁文件或构建配置，已停止"
+                )
+            if use_nm_cache and not restored_nm:
+                shared.save_node_modules_snapshot(
+                    nm_scope, nm_key, source / "node_modules", source
                 )
             node_dir, read = str(runtime), [*read, runtime]
         elif not has_flutter:

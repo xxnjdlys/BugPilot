@@ -5,6 +5,8 @@ export const IMAGE_LIMIT = 8
 export const IMAGE_BYTES = 10 * 1024 * 1024
 export const IMAGE_PIXELS = 24_000_000
 export const IMAGE_TYPES = ['image/png', 'image/jpeg', 'image/webp']
+export const CLIENT_NORMALIZE_BYTES = 2 * 1024 * 1024
+export const CLIENT_NORMALIZE_MAX_SIDE = 2560
 
 /** 安装包的选择器只认 .apk / .ipa。 */
 export const APK_TYPES = '.apk,application/vnd.android.package-archive'
@@ -43,6 +45,63 @@ export function validateDimensions(url: string): Promise<string> {
     img.onerror = () => resolve('无法读取图片，请重新导出后再试。')
     img.src = url
   })
+}
+
+/**
+ * 浏览器端对超大剪贴板无损截图（>2 MiB，如 4K/5K Retina 全屏截图）预归一化至 <=2560px，
+ * 保留人工查看的 2.5K 高清分辨率，同时避免超出 10 MiB 上限并加速多图连续粘贴上传。
+ */
+export async function normalizeImageForUpload(file: File): Promise<File> {
+  if (
+    !IMAGE_TYPES.includes(file.type) ||
+    file.size <= CLIENT_NORMALIZE_BYTES ||
+    typeof document === 'undefined'
+  ) {
+    return file
+  }
+  const url = URL.createObjectURL(file)
+  try {
+    const img = await new Promise<HTMLImageElement>((resolve, reject) => {
+      const element = new Image()
+      element.onload = () => resolve(element)
+      element.onerror = () => reject(new Error('decode-failed'))
+      element.src = url
+    })
+    const origW = img.naturalWidth
+    const origH = img.naturalHeight
+    if (!origW || !origH) return file
+    const aspect = Math.max(origW, origH) / Math.max(1, Math.min(origW, origH))
+    // 手机超长滚动截图放宽长边上限，保护短边文字可读性。
+    const maxSide = aspect > 2.5 ? 4096 : CLIENT_NORMALIZE_MAX_SIDE
+    const scale = Math.min(
+      1,
+      maxSide / Math.max(origW, origH),
+      Math.sqrt(12_000_000 / (origW * origH)),
+    )
+    const targetW = Math.max(1, Math.round(origW * scale))
+    const targetH = Math.max(1, Math.round(origH * scale))
+    const canvas = document.createElement('canvas')
+    canvas.width = targetW
+    canvas.height = targetH
+    const ctx = canvas.getContext('2d')
+    if (!ctx) return file
+    ctx.drawImage(img, 0, 0, targetW, targetH)
+    const outType = file.type === 'image/png' ? 'image/webp' : file.type
+    const blob = await new Promise<Blob | null>((resolve) =>
+      canvas.toBlob((result) => resolve(result), outType, 0.9),
+    )
+    if (!blob || blob.size >= file.size) return file
+    const ext = blob.type === 'image/webp' ? '.webp' : blob.type === 'image/jpeg' ? '.jpg' : '.png'
+    const baseName = file.name.replace(/\.(png|jpe?g|webp)$/i, '') || 'screenshot'
+    return new File([blob], `${baseName}${ext}`, {
+      type: blob.type || outType,
+      lastModified: file.lastModified,
+    })
+  } catch {
+    return file
+  } finally {
+    URL.revokeObjectURL(url)
+  }
 }
 
 export function uploadAttachment(pid: string, number: number, file: File) {

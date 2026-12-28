@@ -1810,19 +1810,48 @@ class Supervisor:
             ]
             sandbox = [isolation.SANDBOX, "-p", profile]
             log = self.root / "logs/build.log"
-            for arguments in (
-                (node, npm, "ci", "--no-audit", "--no-fund"),
-                (node, npm, "run", "build"),
-            ):
+            web_dir = self.root / "source/web"
+            self_controls = {
+                rel: shared.digest((self.root / "source" / rel).read_bytes())
+                for rel in (
+                    "web/package.json",
+                    "web/package-lock.json",
+                    ".node-version",
+                )
+                if (self.root / "source" / rel).is_file()
+            }
+            nm_scope = f"self-{self.req.project_id}"
+            nm_key = shared.node_modules_snapshot_key(
+                NODE_VERSION, self_controls, extra="web"
+            )
+            restored_nm = shared.restore_node_modules_snapshot(
+                nm_scope, nm_key, web_dir / "node_modules", self.root / "source"
+            )
+            build_steps: tuple[tuple, ...] = (
+                ((node, npm, "run", "build"),)
+                if restored_nm
+                else (
+                    (node, npm, "ci", "--no-audit", "--no-fund"),
+                    (node, npm, "run", "build"),
+                )
+            )
+            for arguments in build_steps:
                 if self.stopping:
                     result = "stopped"
                     return
                 self._command(
                     [*sandbox, *arguments],
-                    self.root / "source/web",
+                    web_dir,
                     env,
                     log,
                 )
+                if not restored_nm and arguments[2:3] == ("ci",):
+                    shared.save_node_modules_snapshot(
+                        nm_scope,
+                        nm_key,
+                        web_dir / "node_modules",
+                        self.root / "source",
+                    )
             if self.stopping:
                 result = "stopped"
                 return

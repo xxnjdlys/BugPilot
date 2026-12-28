@@ -833,6 +833,156 @@ echo ok
                     self.original["alpha"],
                 )
 
+    def test_apfs_clones_matching_node_modules_and_rejects_mismatched_or_escaping_trees(
+        self,
+    ):
+        root = self.add_repo(
+            extra={
+                ".gitignore": "node_modules/\nweb/node_modules/\n",
+                "package.json": '{"name":"root-pkg","version":"1.0.0"}\n',
+                "package-lock.json": '{"name":"root-pkg","lockfileVersion":3}\n',
+                "web/package.json": '{"name":"web-pkg","version":"1.0.0"}\n',
+                "web/package-lock.json": '{"name":"web-pkg","lockfileVersion":3}\n',
+            }
+        )
+        # Populate untrusted/host node_modules in both root and web/ (including internal .bin relative link).
+        (root / "node_modules/pkg-a/bin").mkdir(parents=True)
+        (root / "node_modules/pkg-a/bin/cli.js").write_text("#!/usr/bin/env node\n")
+        (root / "node_modules/.bin").mkdir(parents=True)
+        (root / "node_modules/.bin/pkg-a").symlink_to("../pkg-a/bin/cli.js")
+        (root / "web/node_modules/vue").mkdir(parents=True)
+        (root / "web/node_modules/vue/index.js").write_text("export default {};\n")
+
+        with self.agent({"alpha": {"value.py": "value = 2\n"}}):
+            res1 = self.run_repair(round=1)
+        self.assertEqual(res1["result"], "modified", res1)
+        wt1 = self.trees / "T-1/alpha"
+        self.assertTrue((wt1 / "node_modules/pkg-a/bin/cli.js").is_file())
+        self.assertTrue((wt1 / "node_modules/.bin/pkg-a").is_symlink())
+        self.assertTrue((wt1 / "web/node_modules/vue/index.js").is_file())
+        payload1 = json.loads(self.prompts[0].split("JSON payload follows:\n", 1)[1])
+        self.assertEqual(
+            payload1["repositories"][0]["preseeded_node_modules"],
+            ["node_modules", "web/node_modules"],
+        )
+        # Never committed into the repair branch.
+        committed_tree = git(wt1, "ls-tree", "-r", "--name-only", "HEAD").splitlines()
+        self.assertFalse(any("node_modules" in p for p in committed_tree))
+
+        # Uncommitted lockfile edit in working tree (`root/package-lock.json`) skips root clone;
+        # escaping symlink (`npm link`) in `web/node_modules` rolls back `web/node_modules` clone.
+        (root / "package-lock.json").write_text(
+            '{"name":"root-pkg","lockfileVersion":3,"dirty":true}\n'
+        )
+        outside = self.root / "outside-linked-pkg"
+        outside.mkdir()
+        (outside / "index.js").write_text("export const linked = 1;\n")
+        (root / "web/node_modules/escaped").symlink_to(
+            outside, target_is_directory=True
+        )
+
+        with self.agent({"alpha": {"value.py": "value = 3\n"}}):
+            res2 = self.run_repair(round=2)
+        self.assertEqual(res2["result"], "modified", res2)
+        wt2 = self.trees / "T-2/alpha"
+        self.assertFalse((wt2 / "node_modules").exists())
+        self.assertFalse((wt2 / "web/node_modules").exists())
+        payload2 = json.loads(self.prompts[0].split("JSON payload follows:\n", 1)[1])
+        self.assertNotIn("preseeded_node_modules", payload2["repositories"][0])
+
+    def test_managed_node_modules_snapshot_roundtrip_and_pruning(self):
+        from bugpilot.previews import shared
+
+        cache_dir = self.root / "nm-cache"
+        with patch.dict(os.environ, {"BUGPILOT_CACHE": str(cache_dir)}):
+            src_root = self.root / "snap-src"
+            nm = src_root / "node_modules"
+            (nm / "vite/bin").mkdir(parents=True)
+            (nm / ".package-lock.json").write_text('{"lockfileVersion":3}\n')
+            (nm / "vite/bin/vite.js").write_text("console.log('vite');\n")
+            (nm / ".bin").mkdir()
+            (nm / ".bin/vite").symlink_to("../vite/bin/vite.js")
+
+            key1 = shared.node_modules_snapshot_key(
+                "24.20.0", {"package-lock.json": "a" * 64}
+            )
+            key2 = shared.node_modules_snapshot_key(
+                "24.20.0", {"package-lock.json": "b" * 64}
+            )
+            key3 = shared.node_modules_snapshot_key(
+                "24.20.0", {"package-lock.json": "c" * 64}
+            )
+            self.assertTrue(
+                shared.save_node_modules_snapshot("static-P0001", key1, nm, src_root)
+            )
+
+            dest_root = self.root / "snap-dest"
+            dest_root.mkdir()
+            self.assertTrue(
+                shared.restore_node_modules_snapshot(
+                    "static-P0001", key1, dest_root / "node_modules", dest_root
+                )
+            )
+            self.assertTrue((dest_root / "node_modules/vite/bin/vite.js").is_file())
+            self.assertTrue((dest_root / "node_modules/.bin/vite").is_symlink())
+
+            # Saving 2 newer keys prunes the oldest key beyond max_entries=2.
+            import time as _time
+
+            _time.sleep(0.02)
+            self.assertTrue(
+                shared.save_node_modules_snapshot("static-P0001", key2, nm, src_root)
+            )
+            _time.sleep(0.02)
+            self.assertTrue(
+                shared.save_node_modules_snapshot("static-P0001", key3, nm, src_root)
+            )
+            scope_entries = {
+                p.name for p in (cache_dir / "nm-snapshots/static-P0001").iterdir()
+            }
+            self.assertEqual(scope_entries, {key2, key3})
+
+    def test_large_and_tall_screenshots_use_adaptive_444_vision_compression(self):
+        import io
+        import random
+        from PIL import Image, ImageDraw
+
+        self.add_repo()
+        rng = random.Random(42)
+        # 1. Large 2000x1400 UI screenshot (>220 KiB, <10 MiB & >1600px) shrinks to <=1600px and smaller byte size.
+        big = Image.frombytes("RGB", (2000, 1400), rng.randbytes(2000 * 1400 * 3))
+        draw = ImageDraw.Draw(big)
+        draw.rectangle((100, 100, 1900, 500), fill=(245, 246, 250))
+        big_path = self.root / "big-ui.png"
+        big.save(big_path, format="PNG", compress_level=1)
+        self.assertGreater(big_path.stat().st_size, 220 * 1024)
+        self.assertLess(big_path.stat().st_size, 10 * 1024 * 1024)
+
+        # 2. Tall mobile scroll screenshot (1080x2600, aspect=2.41 > 2.2) keeps short edge >= 640px and long <= 2000px.
+        tall = Image.frombytes("RGB", (1080, 2600), rng.randbytes(1080 * 2600 * 3))
+        tall_path = self.root / "tall-scroll.png"
+        tall.save(tall_path, format="PNG", compress_level=1)
+        self.assertLess(tall_path.stat().st_size, 10 * 1024 * 1024)
+
+        with self.agent({"alpha": {"value.py": "value = 2\n"}}):
+            res = self.run_repair(images=[big_path, tall_path], round=1)
+        self.assertEqual(res["result"], "modified", res)
+        self.assertEqual(len(self.images), 2)
+        with Image.open(io.BytesIO(self.images[0])) as out_big:
+            self.assertLessEqual(max(out_big.size), 1600)
+            self.assertLess(len(self.images[0]), big_path.stat().st_size)
+        with Image.open(io.BytesIO(self.images[1])) as out_tall:
+            self.assertLessEqual(max(out_tall.size), 2000)
+            self.assertGreaterEqual(min(out_tall.size), 640)
+
+        # 3. 6-image multi-paste session tightens normal max side to <= 1152px.
+        six = [big_path] * 6
+        with self.agent({"alpha": {"value.py": "value = 3\n"}}):
+            res6 = self.run_repair(images=six, round=2)
+        self.assertEqual(res6["result"], "modified", res6)
+        with Image.open(io.BytesIO(self.images[0])) as out_multi:
+            self.assertLessEqual(max(out_multi.size), 1152)
+
 
 class CleanWorktreesTests(unittest.TestCase):
     def test_clean_removes_only_closed_and_idle_worktrees_and_merged_branches(self):

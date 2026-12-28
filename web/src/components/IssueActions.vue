@@ -28,10 +28,11 @@ const props = withDefaults(
     error: string
     /** 各端是否已登记构建命令；没登记时对应端不出构建按钮 */
     buildReady?: BuildReady
+    attachmentCount?: number | undefined
   }>(),
-  { preview: undefined, buildReady: true },
+  { preview: undefined, buildReady: true, attachmentCount: undefined },
 )
-const emit = defineEmits<{ transition: [body: Transition] }>()
+const emit = defineEmits<{ transition: [body: Transition, files?: File[]] }>()
 const actions = computed(() => issueActions(props.bug, props.user, props.preview, props.buildReady))
 const busy = computed(() => props.pending || props.refreshing)
 const acceptanceRunId = computed(() => props.preview?.acceptance_run_id ?? null)
@@ -135,9 +136,10 @@ function dismissDialog() {
   dialogTrigger = undefined
 }
 
-function confirmDialog(body: Transition) {
+function confirmDialog(body: Transition, files?: File[]) {
   if (busy.value || !canDialogAction.value) return
-  emit('transition', body)
+  if (files?.length) emit('transition', body, files)
+  else emit('transition', body)
 }
 
 // 统一卡里的按钮也打开同一个确认弹窗；event 用来在关闭弹窗后把焦点还给触发它的元素。
@@ -180,6 +182,7 @@ defineExpose({ choose })
     :error="error"
     :snapshot-run-id="snapshotRunId"
     :acceptance-run-id="acceptanceRunId"
+    :attachment-count="attachmentCount"
     @confirm="confirmDialog"
     @dismiss="dismissDialog"
   />

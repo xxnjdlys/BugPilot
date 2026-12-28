@@ -117,6 +117,9 @@ function toggleFavorite() {
           {{ selected.ready ? 'Pi 已就绪' : '服务商未就绪' }}
         </span>
         <span class="badge">{{ selected.images ? '支持图片' : '不支持图片' }}</span>
+        <span v-if="selected.thinking !== undefined" class="badge">{{
+          selected.thinking ? '支持思考档位' : '无思考模式'
+        }}</span>
       </div>
       <p class="quiet small">
         就绪状态来自 <code>pi auth check</code>，未实际调用模型。

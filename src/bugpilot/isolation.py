@@ -16,7 +16,10 @@ from . import host
 
 SANDBOX = host.MACOS_SANDBOX
 SYSTEM_PATH = "/usr/bin:/bin:/usr/sbin:/sbin"
-AGENT_TIMEOUT = 1800
+AGENT_TIMEOUT = 900
+DEFAULT_BASH_TIMEOUT = 180
+MAX_BASH_TIMEOUT = 420
+SOFT_TURN_LIMIT = 30
 # Readable everywhere else, a tool-enabled Agent still never sees these.
 _AGENT_SECRETS = (
     ".ssh",
@@ -320,14 +323,25 @@ def bash_env(session, *, repositories=(), toolchains=None):
                 + "\n",
                 encoding="utf-8",
             )
+    from .previews import shared
+
+    gradle_extra: dict[str, str] = {}
+    host_ro = shared.host_gradle_ro_cache()
+    if host_ro is not None:
+        gradle_extra["GRADLE_RO_DEP_CACHE"] = str(host_ro[0])
     return {
         **_manager_roots_env(),
         **tools,
         **flutter_extra,
+        **gradle_extra,
         "PATH": os.pathsep.join(filter(None, (tools["PATH"], _agent_path()))),
         "HOME": str(sandbox_home),
         "TMPDIR": str(Path(session) / "tmp"),
         "LANG": "en_US.UTF-8",
+        "CI": "true",
+        "CONTINUOUS_INTEGRATION": "true",
+        "npm_config_yes": "true",
+        "PW_TEST_HTML_REPORT_OPEN": "never",
         "SSL_CERT_FILE": "/private/etc/ssl/cert.pem",
         # No user or system Git configuration: no credentials, no identity to push with.
         "GIT_CONFIG_NOSYSTEM": "1",

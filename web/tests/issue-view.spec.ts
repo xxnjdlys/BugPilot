@@ -734,3 +734,58 @@ describe('管理员顶部关闭问题按钮', () => {
     )
   })
 })
+
+it('补充信息支持粘贴截图与评论图文一体一键发送', async () => {
+  vi.stubGlobal(
+    'URL',
+    class extends URL {
+      static createObjectURL = vi.fn(() => 'blob:reply')
+      static revokeObjectURL = vi.fn()
+    },
+  )
+  vi.spyOn(HTMLImageElement.prototype, 'naturalWidth', 'get').mockReturnValue(200)
+  vi.spyOn(HTMLImageElement.prototype, 'naturalHeight', 'get').mockReturnValue(120)
+  const origImage = globalThis.Image
+  vi.stubGlobal(
+    'Image',
+    class {
+      naturalWidth = 200
+      naturalHeight = 120
+      onload: (() => void) | null = null
+      set src(_val: string) {
+        queueMicrotask(() => this.onload?.())
+      }
+    },
+  )
+
+  const view = openIssue([], [], { bug: { ...bug, status: 'more' } })
+  const post = vi
+    .spyOn(api, 'POST')
+    .mockResolvedValueOnce({ response: new Response(), data: { id: 9 } })
+    .mockResolvedValueOnce({ response: new Response(), data: null })
+  await flushPromises()
+
+  const reply = view.get('[data-od-id="issue-reply"]')
+  await reply.get('textarea').setValue('在 /settings 顶栏复现')
+  const pasted = new File(['pixels'], 'shot.png', { type: 'image/png' })
+  const pasteEvent = new Event('paste', { cancelable: true })
+  Object.defineProperty(pasteEvent, 'clipboardData', { value: { files: [pasted] } })
+  window.dispatchEvent(pasteEvent)
+  await flushPromises()
+
+  expect(reply.get('button[type="submit"]').text()).toBe('发送评论并上传截图')
+  await reply.get('form').trigger('submit')
+  await flushPromises()
+
+  expect(post).toHaveBeenNthCalledWith(
+    1,
+    '/api/projects/{pid}/bugs/{number}/attachments',
+    expect.anything(),
+  )
+  expect(post).toHaveBeenNthCalledWith(
+    2,
+    '/api/projects/{pid}/bugs/{number}/comments',
+    expect.objectContaining({ body: { text: '在 /settings 顶栏复现' } }),
+  )
+  vi.stubGlobal('Image', origImage)
+})

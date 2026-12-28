@@ -19,11 +19,29 @@ import time
 
 from . import db, host, schedule
 from .isolation import SYSTEM_PATH
-from .models import AgentConfig, AgentOption, AgentSettings, AgentUpdate
+from .models import AgentConfig, AgentOption, AgentSettings, AgentUpdate, ThinkingLevel
 
 
 CLI = "Pi"
 PREFIX = "pi/"
+THINKING_LEVELS: tuple[ThinkingLevel, ...] = (
+    "off",
+    "minimal",
+    "low",
+    "medium",
+    "high",
+    "xhigh",
+    "max",
+)
+FALLBACK_THINKING_LEVELS: tuple[ThinkingLevel, ...] = (
+    "off",
+    "minimal",
+    "low",
+    "medium",
+    "high",
+)
+DEFAULT_THINKING: ThinkingLevel = "medium"
+DEFAULT_TIMEOUT_MINUTES = 15
 _CHECK_TIMEOUT = 15
 _CACHE_SECONDS = 300
 _MAX_CHECK_WORKERS = 8
@@ -53,11 +71,42 @@ class Unavailable(Exception):
     pass
 
 
+def resolve_thinking_level(
+    supported: tuple[str, ...] | list[str],
+    requested: str = DEFAULT_THINKING,
+) -> ThinkingLevel:
+    """Resolve `requested` against a model's actual supported levels, preferring lighter levels on mismatch.
+
+    Pi's built-in `clampThinkingLevel` searches upward first (e.g. clamping `medium` up to
+    `high` on models that only offer `low, high, max`). Preferring the nearest lighter
+    non-`off` level first prevents accidental slowdowns while respecting models without `off`.
+    """
+    valid: list[ThinkingLevel] = [
+        lvl for lvl in THINKING_LEVELS if lvl in supported
+    ] or ["off"]
+    if requested in valid:
+        return requested  # type: ignore[return-value]
+    if valid == ["off"]:
+        return "off"
+    if requested == "off":
+        return valid[0]
+    idx = THINKING_LEVELS.index(requested) if requested in THINKING_LEVELS else 3  # type: ignore[arg-type]
+    for cand in reversed(THINKING_LEVELS[1:idx]):
+        if cand in valid:
+            return cand
+    for cand in THINKING_LEVELS[idx + 1 :]:
+        if cand in valid:
+            return cand
+    return valid[0]
+
+
 @dataclass(frozen=True)
 class Profile:
     provider: str
     model: str
     images: bool = True
+    thinking: bool = True
+    thinking_levels: tuple[ThinkingLevel, ...] = FALLBACK_THINKING_LEVELS
 
     @property
     def id(self):
@@ -71,6 +120,12 @@ class Runtime:
     executable: Path
     script: Path
     agent_dir: Path
+    thinking_level: ThinkingLevel = DEFAULT_THINKING
+    timeout_minutes: int | None = None
+
+    @property
+    def effective_thinking(self) -> ThinkingLevel:
+        return resolve_thinking_level(self.profile.thinking_levels, self.thinking_level)
 
 
 def agent_dir() -> Path:
@@ -325,12 +380,14 @@ def config(conn: sqlite3.Connection, *, refresh: bool = False) -> AgentConfig:
         )
     current = AgentConfig.model_validate_json(value)
     # Catalogue entries of the retired CLIs are dropped; a stale active ID is reported by resolve().
-    return AgentConfig(
-        active=current.active,
-        favorites=[
-            favorite for favorite in current.favorites if favorite.startswith(PREFIX)
-        ],
-        interval_minutes=current.interval_minutes,
+    return current.model_copy(
+        update={
+            "favorites": [
+                favorite
+                for favorite in current.favorites
+                if favorite.startswith(PREFIX)
+            ]
+        }
     )
 
 
@@ -379,12 +436,33 @@ def _sync_shared_snapshot(directory: str) -> None:
                 for item in raw_models:
                     if (
                         isinstance(item, list)
-                        and len(item) == 3
+                        and len(item) in (3, 5)
                         and isinstance(item[0], str)
                         and isinstance(item[1], str)
                         and isinstance(item[2], bool)
                     ):
-                        profile = Profile(item[0], item[1], item[2])
+                        if (
+                            len(item) == 5
+                            and isinstance(item[3], bool)
+                            and isinstance(item[4], list)
+                        ):
+                            lvls = tuple(
+                                lvl for lvl in THINKING_LEVELS if lvl in item[4]
+                            ) or ("off",)
+                            has_think = bool(item[3]) and any(
+                                lvl != "off" for lvl in lvls
+                            )
+                            profile = Profile(
+                                item[0], item[1], item[2], has_think, lvls
+                            )
+                        else:
+                            profile = Profile(
+                                item[0],
+                                item[1],
+                                item[2],
+                                False,
+                                ("off",),
+                            )
                         parsed[profile.id] = profile
                 current = _models.get(directory)
                 if parsed and (current is None or float(models_at) > current[0]):
@@ -429,7 +507,13 @@ def _write_shared_snapshot(directory: str) -> None:
         if cached_models is not None:
             entry["models_at"] = cached_models[0]
             entry["models"] = [
-                [profile.provider, profile.model, profile.images]
+                [
+                    profile.provider,
+                    profile.model,
+                    profile.images,
+                    profile.thinking,
+                    list(profile.thinking_levels),
+                ]
                 for profile in cached_models[1].values()
             ]
         states_map: dict[str, list] = (
@@ -460,6 +544,78 @@ def _write_shared_snapshot(directory: str) -> None:
                 pass
 
 
+def _probe_pi_thinking_levels(
+    directory: str,
+) -> dict[str, tuple[ThinkingLevel, ...]]:
+    """Read exact per-model supported thinking levels from Pi's local ModelRuntime offline.
+
+    Never passes `authPath` or reads `auth.json`; only inspects Pi's static model registry
+    and the non-secret `models.json` file when present. Returns `{}` under test stand-ins.
+    """
+    program = _program()
+    if not program:
+        return {}
+    node_exe, cli_script = program
+    try:
+        pi_root = cli_script.resolve().parents[2]
+        mr_js = pi_root / "dist/core/model-runtime.js"
+        ai_js = pi_root / "node_modules/@earendil-works/pi-ai/dist/index.js"
+        if not (mr_js.is_file() and ai_js.is_file()):
+            return {}
+    except (OSError, IndexError):
+        return {}
+
+    models_json = Path(directory) / "models.json"
+    probe_js = (
+        "import { pathToFileURL } from 'node:url';\n"
+        "const [mrPath, aiPath, modelsFile] = process.argv.slice(1);\n"
+        "const [{ ModelRuntime }, { getSupportedThinkingLevels }] = await Promise.all([\n"
+        "  import(pathToFileURL(mrPath).href),\n"
+        "  import(pathToFileURL(aiPath).href),\n"
+        "]);\n"
+        "const opts = { allowModelNetwork: false };\n"
+        "if (modelsFile) opts.modelsPath = modelsFile;\n"
+        "const rt = await ModelRuntime.create(opts);\n"
+        "const out = {};\n"
+        "for (const m of rt.getModels()) {\n"
+        "  out[`${m.provider}/${m.id}`] = getSupportedThinkingLevels(m);\n"
+        "}\n"
+        "process.stdout.write(JSON.stringify(out));\n"
+    )
+    try:
+        proc = subprocess.run(
+            [
+                str(node_exe),
+                "--input-type=module",
+                "-e",
+                probe_js,
+                str(mr_js),
+                str(ai_js),
+                str(models_json) if models_json.is_file() else "",
+            ],
+            capture_output=True,
+            text=True,
+            timeout=10,
+            env={**_env(), "PI_OFFLINE": "1"},
+            cwd="/",
+            check=False,
+        )
+        if proc.returncode != 0 or not proc.stdout:
+            return {}
+        raw = json.loads(proc.stdout)
+    except (OSError, subprocess.SubprocessError, ValueError):
+        return {}
+    if not isinstance(raw, dict):
+        return {}
+    result: dict[str, tuple[ThinkingLevel, ...]] = {}
+    for key, val in raw.items():
+        if isinstance(key, str) and isinstance(val, list):
+            lvls = tuple(lvl for lvl in THINKING_LEVELS if lvl in val)
+            if lvls:
+                result[key] = lvls
+    return result
+
+
 def _catalogue(directory=None, refresh=False):
     directory = str(directory or agent_dir())
     if not refresh:
@@ -468,13 +624,28 @@ def _catalogue(directory=None, refresh=False):
             cached = _models.get(directory)
             if cached and time.time() - cached[0] < _CACHE_SECONDS:
                 return dict(cached[1])
+    raw_output = _ask(["--list-models"], directory)
+    probed_levels = _probe_pi_thinking_levels(directory)
     models = {}
     # `pi --list-models` prints a plain table: provider model context max-out thinking images.
-    for line in _ask(["--list-models"], directory).splitlines():
+    for line in raw_output.splitlines():
         row = line.split()
         if len(row) != 6 or row[4] not in ("yes", "no") or row[5] not in ("yes", "no"):
             continue
-        profile = Profile(row[0], row[1], row[5] == "yes")
+        supports_thinking = row[4] == "yes"
+        exact_levels = probed_levels.get(f"{row[0]}/{row[1]}")
+        if exact_levels:
+            levels = exact_levels
+            supports_thinking = any(lvl != "off" for lvl in levels)
+        else:
+            levels = FALLBACK_THINKING_LEVELS if supports_thinking else ("off",)
+        profile = Profile(
+            row[0],
+            row[1],
+            row[5] == "yes",
+            supports_thinking,
+            levels,
+        )
         models[profile.id] = profile
     if not models:
         raise Unavailable(
@@ -604,7 +775,12 @@ def version() -> str:
     return _ask(["--version"]).strip()
 
 
-def resolve(active: str) -> Runtime:
+def resolve(
+    active: str,
+    *,
+    thinking_level: ThinkingLevel = DEFAULT_THINKING,
+    timeout_minutes: int | None = None,
+) -> Runtime:
     if not active:
         if not _program():
             raise Unavailable("未找到 Pi；请安装 Pi 并确认 pi 与 node 在 PATH 中")
@@ -619,7 +795,13 @@ def resolve(active: str) -> Runtime:
         raise Unavailable(
             f"模型 {active.removeprefix(PREFIX)} 不在 Pi 模型目录中，请在 Agents 页面刷新后重新选择"
         )
-    return Runtime(profile, *program, agent_dir=agent_dir())
+    return Runtime(
+        profile,
+        *program,
+        agent_dir=agent_dir(),
+        thinking_level=thinking_level,
+        timeout_minutes=timeout_minutes,
+    )
 
 
 def settings(
@@ -640,8 +822,21 @@ def settings(
             or len(set(new.favorites)) != len(new.favorites)
         ):
             raise ValueError
+        active_profile = models[new.active]
+        if active_profile.thinking:
+            new = new.model_copy(
+                update={
+                    "thinking_level": resolve_thinking_level(
+                        active_profile.thinking_levels, new.thinking_level
+                    )
+                }
+            )
         if new.active != current.active:
-            resolve(new.active)
+            resolve(
+                new.active,
+                thinking_level=new.thinking_level,
+                timeout_minutes=new.timeout_minutes,
+            )
         if new.interval_minutes != current.interval_minutes:
             schedule.reset(conn, new.interval_minutes)
         db.save_setting(conn, "agents", new.model_dump_json())
@@ -651,10 +846,18 @@ def settings(
         (profile.provider for profile in models.values()), refresh=refresh
     )
     if current is None:
+        default_id = _default_active(models, states)
+        default_thinking: ThinkingLevel = DEFAULT_THINKING
+        if default_id in models and models[default_id].thinking:
+            default_thinking = resolve_thinking_level(
+                models[default_id].thinking_levels, DEFAULT_THINKING
+            )
         current = AgentConfig(
-            active=_default_active(models, states),
+            active=default_id,
             favorites=[],
             interval_minutes=30,
+            thinking_level=default_thinking,
+            timeout_minutes=DEFAULT_TIMEOUT_MINUTES,
         )
     options = [
         AgentOption(
@@ -663,6 +866,8 @@ def settings(
             provider=profile.provider,
             model=profile.model,
             images=profile.images,
+            thinking=profile.thinking,
+            thinking_levels=list(profile.thinking_levels),
             ready=states[profile.provider][0],
         )
         for profile in models.values()

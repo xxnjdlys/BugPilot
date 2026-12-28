@@ -1525,6 +1525,9 @@ def _run_step(
         raise PreviewError(f"{name}失败（exit {code}）")
 
 
+_DEFAULT_RUN_STEP = _run_step
+
+
 # ---- 构建 --------------------------------------------------------------------------------------------
 
 
@@ -1844,48 +1847,65 @@ def build(
             install_argv = [node, npm, "ci", "--no-audit", "--no-fund"]
 
         before = _node_control_hashes(source)
+        use_nm_cache = install_net == "https" and _run_step is _DEFAULT_RUN_STEP
+        nm_scope = f"static-{pid or 'shared'}"
+        nm_key = shared.node_modules_snapshot_key(
+            version, before, extra=install_root.relative_to(source).as_posix()
+        )
         with shared.RunLog(log) as run_log:
             run_log.write(
                 f"== 静态预览构建 · Node.js {version} · npm run {script_name} · 产物 {rel_dist} ==\n".encode()
             )
-            install_profile = shared.sandbox_profile(
-                deny=deny,
-                read=[source, home, tmp, runtime, cache],
-                write=[source, home, tmp, cache],
-                network=install_net,
+            restored_nm = use_nm_cache and shared.restore_node_modules_snapshot(
+                nm_scope, nm_key, install_root / "node_modules", source
             )
-            attempts = 1 if install_net == "none" else INSTALL_ATTEMPTS
-            last_error: PreviewError | None = None
-            for attempt in range(1, attempts + 1):
-                try:
-                    label = (
-                        "依赖安装"
-                        if attempt == 1
-                        else f"依赖安装（第 {attempt} 次重试）"
-                    )
-                    _run_step(
-                        run_log,
-                        label,
-                        install_argv,
-                        install_root,
-                        wechat._env(node, home, tmp, cache),
-                        install_profile,
-                        INSTALL_SECONDS,
-                        cancel=cancel,
-                        on_start=on_start,
-                    )
-                    last_error = None
-                    break
-                except PreviewError as exc:
-                    last_error = exc
-                    if attempt == attempts:
-                        raise
-            if last_error is not None:
-                raise last_error
+            if restored_nm:
+                run_log.write(
+                    "\n== 依赖安装 ==\n== 已通过 APFS 写时复制复用受管锁文件依赖快照 ==\n".encode()
+                )
+            else:
+                install_profile = shared.sandbox_profile(
+                    deny=deny,
+                    read=[source, home, tmp, runtime, cache],
+                    write=[source, home, tmp, cache],
+                    network=install_net,
+                )
+                attempts = 1 if install_net == "none" else INSTALL_ATTEMPTS
+                last_error: PreviewError | None = None
+                for attempt in range(1, attempts + 1):
+                    try:
+                        label = (
+                            "依赖安装"
+                            if attempt == 1
+                            else f"依赖安装（第 {attempt} 次重试）"
+                        )
+                        _run_step(
+                            run_log,
+                            label,
+                            install_argv,
+                            install_root,
+                            wechat._env(node, home, tmp, cache),
+                            install_profile,
+                            INSTALL_SECONDS,
+                            cancel=cancel,
+                            on_start=on_start,
+                        )
+                        last_error = None
+                        break
+                    except PreviewError as exc:
+                        last_error = exc
+                        if attempt == attempts:
+                            raise
+                if last_error is not None:
+                    raise last_error
 
             if _node_control_hashes(source) != before:
                 raise PreviewError(
                     "安装阶段改写了 package.json、锁文件或构建配置，已停止"
+                )
+            if use_nm_cache and not restored_nm:
+                shared.save_node_modules_snapshot(
+                    nm_scope, nm_key, install_root / "node_modules", source
                 )
 
             build_reads = [source, home, tmp, runtime]

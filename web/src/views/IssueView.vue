@@ -23,6 +23,7 @@ import { useVisibleRefresh } from '../composables/useVisibleRefresh'
 import { copyIssueDetail } from '../issueCopy'
 import { canAdminClose, dateText, priorityLabels } from '../presentation'
 import { useWorkspace } from '../stores/workspace'
+import { uploadAttachment } from '../uploads'
 
 const props = defineProps<{ project: Project }>()
 const route = useRoute()
@@ -125,8 +126,13 @@ watch(
     }, 900)
   },
 )
-function change(body: Transition) {
+function change(body: Transition, files?: File[]) {
   void transition.run(async () => {
+    if (files?.length) {
+      for (const file of files) {
+        await uploadAttachment(props.project.id, number.value, file)
+      }
+    }
     const bug = await checked(
       api.POST('/api/projects/{pid}/bugs/{number}/transition', {
         params: { path: { pid: props.project.id, number: number.value } },
@@ -302,6 +308,7 @@ async function copyDetail() {
             :refreshing="detail.pending.value"
             :error="transition.error.value"
             :build-ready="buildReady"
+            :attachment-count="attachments"
             @transition="change"
           />
           <IssueTimeline :events="detail.data.value.events" />

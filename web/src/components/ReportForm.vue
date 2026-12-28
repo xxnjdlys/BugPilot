@@ -24,6 +24,26 @@ const checking = shallowRef(false)
 const longText = 12_000
 const shortText = 160
 
+function insertHint(snippet: string) {
+  const el = field.value
+  const current = form.description
+  if (!el) {
+    form.description = current ? `${current}\n${snippet}` : snippet
+    return
+  }
+  const start = el.selectionStart ?? current.length
+  const end = el.selectionEnd ?? current.length
+  const prefix = start > 0 && current[start - 1] !== '\n' ? '\n' : ''
+  const inserted = `${prefix}${snippet}`
+  form.description = current.slice(0, start) + inserted + current.slice(end)
+  invalid.value = false
+  requestAnimationFrame(() => {
+    const pos = start + inserted.length
+    el.focus()
+    el.setSelectionRange(pos, pos)
+  })
+}
+
 function submit() {
   if (props.pending || checking.value) return
   if (props.created) {
@@ -59,15 +79,32 @@ function submit() {
           class="input report-description"
           name="description"
           maxlength="12000"
-          placeholder="发生了什么？例如：保存设置后，页面没有更新。"
+          placeholder="发生了什么？若已知所在页面/路由（如 /settings）、按钮原文或图标/组件文件名，顺手写一句可大幅加快修复。"
           :aria-invalid="invalid"
-          :aria-describedby="invalid ? 'description-error' : undefined"
+          :aria-describedby="invalid ? 'description-error' : 'description-hint'"
           aria-required="true"
           @input="invalid = false"
         />
         <small v-if="invalid" id="description-error" class="inline-error" role="alert"
           >请填写问题描述（最多 12,000 字符）。</small
         >
+        <div v-else id="description-hint" class="location-hints">
+          <span class="quiet small">快捷补充定位线索（选填）：</span>
+          <button
+            type="button"
+            class="button button-minimal hint-chip"
+            @click="insertHint('所在页面/路由：')"
+          >
+            + 页面/路由
+          </button>
+          <button
+            type="button"
+            class="button button-minimal hint-chip"
+            @click="insertHint('涉及文案/图标/组件：')"
+          >
+            + 文案/图标资源
+          </button>
+        </div>
       </label>
       <div class="form-grid">
         <label class="field"
@@ -79,12 +116,12 @@ function submit() {
           </select></label
         >
         <label class="field"
-          ><span>模块 <span class="quiet small">选填</span></span
+          ><span>模块 / 页面路径 <span class="quiet small">选填</span></span
           ><input
             v-model="form.module"
             class="input"
             :maxlength="shortText"
-            placeholder="如：项目设置"
+            placeholder="如：项目设置、/settings 或 logo.svg"
         /></label>
       </div>
       <details class="report-optional">
@@ -144,6 +181,17 @@ function submit() {
 <style scoped>
 .report-description {
   min-height: 125px;
+}
+.location-hints {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+.hint-chip {
+  font-size: 12px;
+  min-height: 26px;
+  padding: 2px 8px;
 }
 .report-optional {
   border: 2px solid var(--ink);

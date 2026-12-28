@@ -11,6 +11,8 @@ import {
   readyPlatforms,
 } from '../buildPlatforms'
 import { actionLabel, issueTitle, wechatTargetLabels } from '../presentation'
+import { IMAGE_LIMIT } from '../uploads'
+import ImagePicker from './ImagePicker.vue'
 import PackageUploadField from './PackageUploadField.vue'
 
 export type DialogAction = Transition['action']
@@ -27,9 +29,10 @@ const props = defineProps<{
   error: string
   snapshotRunId?: number | null | undefined
   acceptanceRunId: number | null
+  attachmentCount?: number | undefined
 }>()
 const emit = defineEmits<{
-  confirm: [body: Transition]
+  confirm: [body: Transition, files?: File[]]
   dismiss: []
 }>()
 
@@ -297,6 +300,14 @@ const apkWaiting = shallowRef(false)
 const ipaToken = shallowRef('')
 const ipaUploading = shallowRef(false)
 const ipaWaiting = shallowRef(false)
+const noteFiles = shallowRef<File[]>([])
+const noteImagesChecking = shallowRef(false)
+const remainingImages = computed(() =>
+  props.attachmentCount === undefined ? 0 : Math.max(0, IMAGE_LIMIT - props.attachmentCount),
+)
+const offersInlineImages = computed(
+  () => (props.action === 'reopen' || props.action === 'retry') && remainingImages.value > 0,
+)
 
 function resetUploads() {
   apkToken.value = ''
@@ -305,6 +316,8 @@ function resetUploads() {
   ipaToken.value = ''
   ipaUploading.value = false
   ipaWaiting.value = false
+  noteFiles.value = []
+  noteImagesChecking.value = false
 }
 
 watch(
@@ -335,8 +348,13 @@ function dismiss(event?: Event) {
   emit('dismiss')
 }
 
+function emitConfirm(body: Transition) {
+  if (noteFiles.value.length) emit('confirm', body, [...noteFiles.value])
+  else emit('confirm', body)
+}
+
 function submit() {
-  if (!props.action || props.busy || replaced.value) return
+  if (!props.action || props.busy || replaced.value || noteImagesChecking.value) return
   const tag = version.value.trim()
   invalidVersion.value = props.action === 'release' && (!tag || tag.length > 160)
   if (invalidVersion.value) return
@@ -349,7 +367,7 @@ function submit() {
   submitted.value = true
   const text = note.value.trim()
   if (props.action === 'close') {
-    emit('confirm', {
+    emitConfirm({
       action: 'close',
       expected_run_id: props.snapshotRunId ?? null,
       ...(canChooseMerge.value ? { merge: mergeOnClose.value } : {}),
@@ -358,7 +376,7 @@ function submit() {
     return
   }
   if (props.action === 'reopen') {
-    emit('confirm', {
+    emitConfirm({
       action: 'reopen',
       ...(props.snapshotRunId != null ? { expected_run_id: props.snapshotRunId } : {}),
       ...(text ? { text } : {}),
@@ -366,7 +384,7 @@ function submit() {
     return
   }
   if (props.action === 'start_preview') {
-    emit('confirm', {
+    emitConfirm({
       action: 'start_preview',
       ...(props.snapshotRunId != null ? { expected_run_id: props.snapshotRunId } : {}),
       // 作用于某个端的生成与停止带上端，服务端据此找到那一个端的运行；只登记微信的不带。
@@ -376,7 +394,7 @@ function submit() {
     return
   }
   if (props.action === 'stop_preview' || props.action === 'refresh_qr') {
-    emit('confirm', {
+    emitConfirm({
       action: props.action,
       ...(props.snapshotRunId != null ? { expected_run_id: props.snapshotRunId } : {}),
       ...(props.action === 'stop_preview' && props.platform && !legacyWechat.value
@@ -387,7 +405,7 @@ function submit() {
   }
   if (props.action === 'release') {
     // 带上已通过校验的安装包；没选文件就是纯文字发布。
-    emit('confirm', {
+    emitConfirm({
       action: 'release',
       version: tag,
       ...(text ? { text } : {}),
@@ -396,7 +414,7 @@ function submit() {
     })
     return
   }
-  emit('confirm', {
+  emitConfirm({
     action: props.action,
     ...(text ? { text } : {}),
   })
@@ -478,6 +496,13 @@ function submit() {
           />
           <p id="action-dialog-note-hint" class="quiet small">{{ noteHint }}</p>
         </div>
+        <ImagePicker
+          v-if="offersInlineImages"
+          v-model="noteFiles"
+          :limit="remainingImages"
+          :disabled="pending"
+          @checking="noteImagesChecking = $event"
+        />
         <p
           v-if="acceptanceReplaced"
           id="action-dialog-effect"
@@ -733,7 +758,11 @@ function submit() {
         >
           取消
         </button>
-        <button class="button button-primary" type="submit" :disabled="busy || replaced">
+        <button
+          class="button button-primary"
+          type="submit"
+          :disabled="busy || replaced || noteImagesChecking"
+        >
           {{ submitLabel }}
         </button>
       </footer>

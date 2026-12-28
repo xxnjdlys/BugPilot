@@ -1047,6 +1047,13 @@ export interface components {
             provider: string;
             /** Ready */
             ready: boolean;
+            /**
+             * Thinking
+             * @default false
+             */
+            thinking?: boolean;
+            /** Thinking Levels */
+            thinking_levels?: ("off" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max")[];
         };
         /**
          * AgentPluginInfo
@@ -1101,6 +1108,17 @@ export interface components {
             next_scan_at: string;
             /** Options */
             options: components["schemas"]["AgentOption"][];
+            /**
+             * Thinking Level
+             * @default medium
+             * @enum {string}
+             */
+            thinking_level?: "off" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max";
+            /**
+             * Timeout Minutes
+             * @default 15
+             */
+            timeout_minutes?: number;
         };
         /** AgentUpdate */
         AgentUpdate: {
@@ -1110,6 +1128,10 @@ export interface components {
             favorites?: string[] | null;
             /** Interval Minutes */
             interval_minutes?: number | null;
+            /** Thinking Level */
+            thinking_level?: ("off" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max") | null;
+            /** Timeout Minutes */
+            timeout_minutes?: number | null;
         };
         /** AndroidPreview */
         AndroidPreview: {

@@ -175,9 +175,12 @@ def claim(pid: str | None = None, scheduled: bool = False) -> dict | None:
                             "toolchains": dict(extra.get("toolchains") or {}),
                         }
                     )
+                agent_cfg = agents.config(conn)
                 claimed = dict(
                     id=rid,
-                    active=agents.config(conn).active,
+                    active=agent_cfg.active,
+                    thinking_level=agent_cfg.thinking_level,
+                    timeout_minutes=agent_cfg.timeout_minutes,
                     repos=claimed_repos,
                     task=task,
                     branch=branch,
@@ -337,7 +340,11 @@ def execute(job: dict) -> Outcome:
             error="提单涉及敏感规则、权限或高影响操作，请人工确认；未调用模型",
         )
     try:
-        runtime = agents.resolve(job["active"])
+        runtime = agents.resolve(
+            job["active"],
+            thinking_level=job.get("thinking_level", agents.DEFAULT_THINKING),
+            timeout_minutes=job.get("timeout_minutes"),
+        )
     except agents.Unavailable as exc:
         return Outcome(
             result="manual",
@@ -353,7 +360,9 @@ def execute(job: dict) -> Outcome:
     timer.start()
     try:
         details = {
-            key: value for key, value in job.items() if key not in ("id", "active")
+            key: value
+            for key, value in job.items()
+            if key not in ("id", "active", "thinking_level", "timeout_minutes")
         }
         report = repair(
             **details,

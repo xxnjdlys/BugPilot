@@ -320,18 +320,24 @@ class WecomBindResult(BaseModel):
 
 
 ScanMinutes = Annotated[int, Field(strict=True, ge=1, le=1440)]
+ThinkingLevel = Literal["off", "minimal", "low", "medium", "high", "xhigh", "max"]
+RepairTimeoutMinutes = Annotated[int, Field(strict=True, ge=5, le=30)]
 
 
 class AgentConfig(Input):
     active: str
     favorites: list[str]
     interval_minutes: ScanMinutes
+    thinking_level: ThinkingLevel = "medium"
+    timeout_minutes: RepairTimeoutMinutes = 15
 
 
 class AgentUpdate(Input):
     active: str | None = None
     favorites: list[str] | None = None
     interval_minutes: ScanMinutes | None = None
+    thinking_level: ThinkingLevel | None = None
+    timeout_minutes: RepairTimeoutMinutes | None = None
 
 
 class AgentOption(BaseModel):
@@ -340,6 +346,8 @@ class AgentOption(BaseModel):
     provider: str
     model: str
     images: bool
+    thinking: bool = False
+    thinking_levels: list[ThinkingLevel] = Field(default_factory=lambda: ["off"])
     # Pi reports the provider as ready; no credential ever reaches BugPilot.
     ready: bool
 

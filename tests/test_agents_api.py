@@ -722,6 +722,66 @@ class AgentsApiWorkerTest(unittest.TestCase):
                 pass
             starter.assert_not_called()
 
+    def test_thinking_levels_downward_mapping_and_timeout_settings(self):
+        # 1. Downward-preferring fallback prevents upward escalation to slow `high`.
+        self.assertEqual(
+            agents.resolve_thinking_level(("off", "low", "high"), "medium"), "low"
+        )
+        self.assertEqual(
+            agents.resolve_thinking_level(("low", "high", "max"), "medium"), "low"
+        )
+        self.assertEqual(
+            agents.resolve_thinking_level(("minimal", "high"), "medium"), "minimal"
+        )
+        self.assertEqual(
+            agents.resolve_thinking_level(("off", "high"), "medium"), "high"
+        )
+        self.assertEqual(agents.resolve_thinking_level(("off",), "medium"), "off")
+        self.assertEqual(
+            agents.resolve_thinking_level(("minimal", "low", "medium"), "off"),
+            "minimal",
+        )
+
+        # 2. API exposes per-model thinking capabilities and persists thinking_level & timeout_minutes.
+        initial = self.admin.get(self.url).json()
+        self.assertEqual(initial["thinking_level"], "medium")
+        self.assertEqual(initial["timeout_minutes"], 15)
+        opts = {o["id"]: o for o in initial["options"]}
+        self.assertTrue(opts[self.default]["thinking"])
+        self.assertIn("medium", opts[self.default]["thinking_levels"])
+        self.assertFalse(opts["pi/mock/mock-plain"]["thinking"])
+        self.assertEqual(opts["pi/mock/mock-plain"]["thinking_levels"], ["off"])
+
+        for bad in (
+            {"thinking_level": "ultra"},
+            {"timeout_minutes": 4},
+            {"timeout_minutes": 31},
+            {"timeout_minutes": True},
+        ):
+            self.assertEqual(self.admin.patch(self.url, json=bad).status_code, 422)
+
+        updated = self.admin.patch(
+            self.url, json={"thinking_level": "low", "timeout_minutes": 12}
+        )
+        self.assertEqual(updated.status_code, 200, updated.text)
+        self.assertEqual(updated.json()["thinking_level"], "low")
+        self.assertEqual(updated.json()["timeout_minutes"], 12)
+
+        self.submit()
+        job = worker.claim()
+        self.assertEqual((job["thinking_level"], job["timeout_minutes"]), ("low", 12))
+        captured = []
+
+        def stub(**kwargs):
+            rt = kwargs["runtime"]
+            captured.append((rt.effective_thinking, rt.timeout_minutes))
+            return {"result": "manual", "summary": "stub"}
+
+        with patch.object(worker, "repair", side_effect=stub):
+            outcome = worker.execute(job)
+            worker.finish(job["id"], outcome)
+        self.assertEqual(captured, [("low", 12)])
+
 
 class MultiManagerPiDiscoveryTests(unittest.TestCase):
     def test_program_discovers_pi_under_volta_and_nvm_without_n(self):

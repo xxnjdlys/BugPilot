@@ -1471,3 +1471,34 @@ class ApiTest(unittest.TestCase):
             third = preview_shared.project_head(repos)
             self.assertEqual(third.base, new_head)
             self.assertEqual(spy.call_count, 2)
+
+    def test_clean_image_bytes_applies_exif_orientation_and_avoids_opaque_rgba(self):
+        import io
+        from PIL import Image
+        from bugpilot.api import clean_image_bytes
+
+        # 1. JPEG with EXIF Orientation=6 (90 deg CW) is transposed to upright 40x100 before stripping EXIF.
+        raw_jpg = Image.new("RGB", (100, 40), (200, 50, 50))
+        exif = Image.Exif()
+        exif[0x0112] = 6  # Orientation = Rotate 90 CW
+        buf_jpg = io.BytesIO()
+        raw_jpg.save(buf_jpg, format="JPEG", exif=exif.tobytes())
+        cleaned_jpg, fmt_jpg = clean_image_bytes(buf_jpg.getvalue())
+        self.assertEqual(fmt_jpg, "jpeg")
+        with Image.open(io.BytesIO(cleaned_jpg)) as out_jpg:
+            self.assertEqual(out_jpg.size, (40, 100))
+            self.assertNotIn(0x0112, out_jpg.getexif())
+
+        # 2. Opaque WebP converts to 24-bit RGB PNG instead of 32-bit RGBA PNG; transparent PNG keeps RGBA.
+        opaque_webp = io.BytesIO()
+        Image.new("RGB", (80, 60), (20, 120, 220)).save(opaque_webp, format="WEBP")
+        cleaned_png, fmt_png = clean_image_bytes(opaque_webp.getvalue())
+        self.assertEqual(fmt_png, "png")
+        with Image.open(io.BytesIO(cleaned_png)) as out_png:
+            self.assertEqual(out_png.mode, "RGB")
+
+        alpha_png = io.BytesIO()
+        Image.new("RGBA", (32, 32), (20, 120, 220, 128)).save(alpha_png, format="PNG")
+        cleaned_alpha, _ = clean_image_bytes(alpha_png.getvalue())
+        with Image.open(io.BytesIO(cleaned_alpha)) as out_alpha:
+            self.assertEqual(out_alpha.mode, "RGBA")

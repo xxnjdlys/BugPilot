@@ -319,4 +319,89 @@ describe('Agent 设置表单', () => {
     expect(patch).toHaveBeenCalledTimes(2)
     expect(view.get('[role=status]').text()).toContain('已保存')
   })
+
+  it('按所选模型动态展示真实思考档位，切换不支持 medium 的模型时自动向下匹配到 low，并校验修复时限', async () => {
+    const richSettings: AgentSettings = {
+      ...settings,
+      thinking_level: 'medium',
+      timeout_minutes: 15,
+      options: [
+        {
+          id: glm,
+          cli: 'Pi',
+          provider: 'zai-coding-cn',
+          model: 'glm-5.4',
+          images: true,
+          thinking: true,
+          thinking_levels: ['off', 'low', 'medium', 'high'],
+          ready: true,
+        },
+        {
+          id: glmNoImages,
+          cli: 'Pi',
+          provider: 'zai-coding-cn',
+          model: 'glm-5.3',
+          images: false,
+          thinking: true,
+          thinking_levels: ['low', 'high', 'max'],
+          ready: true,
+        },
+        {
+          id: flash,
+          cli: 'Pi',
+          provider: 'deepseek',
+          model: 'deepseek-flash',
+          images: true,
+          thinking: false,
+          thinking_levels: ['off'],
+          ready: true,
+        },
+      ],
+    }
+    const patch = vi.spyOn(api, 'PATCH').mockResolvedValueOnce(
+      response({
+        ...richSettings,
+        active: glmNoImages,
+        thinking_level: 'low',
+        timeout_minutes: 10,
+      }),
+    )
+    const view = mount(AgentSettingsForm, { props: { settings: richSettings } })
+    const levelButtons = () =>
+      view.findAll('[aria-label="设置模型思考强度"] button').map((b) => b.text())
+    expect(levelButtons()).toEqual(['关闭 (off)', '轻量 (low)', '标准 (medium)', '深度 (high)'])
+
+    const combination = view.get<HTMLSelectElement>('select[name=combination]')
+    // 切到不支持思考的模型：隐藏档位按钮并显示无思考说明。
+    await combination.setValue(flash)
+    expect(view.find('[aria-label="设置模型思考强度"]').exists()).toBe(false)
+    expect(view.text()).toContain('不提供思考档位')
+
+    // 切回仅支持 low / high / max 的模型：原来的 medium 自动向下匹配为 low（绝不升到 high）。
+    await combination.setValue(glmNoImages)
+    expect(levelButtons()).toEqual(['轻量 (low)', '深度 (high)', '最大 (max)'])
+    expect(
+      view
+        .findAll('[aria-label="设置模型思考强度"] button')
+        .find((b) => b.attributes('aria-pressed') === 'true')
+        ?.text(),
+    ).toBe('轻量 (low)')
+    expect(view.text()).toContain('已自动匹配为接近的「轻量 (low)」')
+
+    const timeout = view.get<HTMLInputElement>('input[name=timeout_minutes]')
+    await timeout.setValue('4')
+    await view.get('form').trigger('submit')
+    expect(timeout.attributes('aria-invalid')).toBe('true')
+    expect(patch).not.toHaveBeenCalled()
+
+    await view.get('[aria-label="快速设置单轮修复时限"] button:first-child').trigger('click')
+    await view.get('form').trigger('submit')
+    await flushPromises()
+    expect(patch).toHaveBeenCalledExactlyOnceWith(
+      '/api/agents',
+      expect.objectContaining({
+        body: { active: glmNoImages, thinking_level: 'low', timeout_minutes: 10 },
+      }),
+    )
+  })
 })

@@ -966,6 +966,7 @@ def generate_default_guide(
             "",
             "## 隔离工作树自动化验证",
             "- 修复完成后必须在当前隔离工作树内执行单次非交互（non-watch）验证，严禁启动常驻监听进程。",
+            "- 若当前工作树或子目录已预克隆依赖目录（如 `node_modules/` 已存在），请直接跳过 `npm ci` / `pnpm install` / `yarn install` 安装前缀、仅运行后续检查与测试命令，避免清空已克隆依赖。",
         ]
     )
     if verify_command.strip():

@@ -1979,3 +1979,321 @@ def seed_pub_cache_from_host(
                 seeded += 1
                 break
     return seeded
+
+
+_WRAPPER_DIST_RE = re.compile(r"^\s*distributionUrl\s*=\s*(.+)$", re.MULTILINE)
+_SAFE_DIST_NAME = re.compile(r"[A-Za-z0-9._-]+\Z")
+_NM_SNAPSHOT_SCOPE_RE = re.compile(r"[A-Za-z0-9._-]{1,96}\Z")
+
+
+def verify_tree_symlinks_contained(tree: Path, boundary: Path) -> bool:
+    """Verify `tree` is a current-user directory and every internal symlink resolves inside `boundary`."""
+    try:
+        boundary_real = boundary.resolve(strict=True)
+        if tree.is_symlink() or not tree.is_dir():
+            return False
+        st_root = tree.lstat()
+        if st_root.st_uid != os.getuid():
+            return False
+        tree_real = tree.resolve(strict=True)
+        if not tree_real.is_relative_to(boundary_real):
+            return False
+    except (OSError, RuntimeError):
+        return False
+
+    uid = os.getuid()
+    stack = [tree_real]
+    while stack:
+        current = stack.pop()
+        try:
+            with os.scandir(current) as entries:
+                for entry in entries:
+                    st = entry.stat(follow_symlinks=False)
+                    if st.st_uid != uid:
+                        return False
+                    if stat.S_ISLNK(st.st_mode):
+                        link_path = Path(entry.path)
+                        raw_target = os.readlink(link_path)
+                        candidate = (
+                            Path(raw_target)
+                            if os.path.isabs(raw_target)
+                            else (link_path.parent / raw_target)
+                        )
+                        resolved = candidate.resolve(strict=False)
+                        if not resolved.is_relative_to(boundary_real):
+                            return False
+                    elif stat.S_ISDIR(st.st_mode):
+                        stack.append(Path(entry.path))
+                    elif not stat.S_ISREG(st.st_mode) or st.st_nlink != 1:
+                        # Reject devices/FIFOs/hard-linked files inside cloned dependency trees.
+                        return False
+        except (OSError, RuntimeError):
+            return False
+    return True
+
+
+def _has_nested_workspace_node_modules(source_root: Path, primary_nm: Path) -> bool:
+    """Return True if another `node_modules` directory exists outside `primary_nm` under `source_root`."""
+    try:
+        root_real = source_root.resolve(strict=True)
+        primary_real = primary_nm.resolve(strict=True)
+    except (OSError, RuntimeError):
+        return True
+    stack = [root_real]
+    while stack:
+        current = stack.pop()
+        try:
+            with os.scandir(current) as entries:
+                for entry in entries:
+                    if entry.is_symlink() or not entry.is_dir(follow_symlinks=False):
+                        continue
+                    child = Path(entry.path)
+                    if child == primary_real or entry.name == ".git":
+                        continue
+                    if entry.name == "node_modules":
+                        return True
+                    stack.append(child)
+        except OSError:
+            return True
+    return False
+
+
+def node_modules_snapshot_key(
+    node_version: str,
+    control_hashes: dict[str, str],
+    *,
+    extra: str = "",
+) -> str:
+    """Deterministic SHA-256 key over runtime ABI and all lockfile/manifest control hashes."""
+    machine = getattr(os.uname(), "machine", "") if hasattr(os, "uname") else ""
+    payload = {
+        "platform": sys.platform,
+        "machine": machine,
+        "node": node_version.strip(),
+        "extra": extra,
+        "controls": sorted(control_hashes.items()),
+    }
+    raw = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    return hashlib.sha256(raw).hexdigest()
+
+
+def restore_node_modules_snapshot(
+    scope: str,
+    key: str,
+    dest_nm: Path,
+    boundary: Path,
+) -> bool:
+    """APFS copy-on-write restore a sandbox-verified `node_modules` snapshot if matching `key` exists."""
+    if (
+        not _NM_SNAPSHOT_SCOPE_RE.fullmatch(scope)
+        or not _HEX_SHA256.fullmatch(key)
+        or dest_nm.exists()
+        or dest_nm.is_symlink()
+    ):
+        return False
+    entry_dir = isolation.cache_home() / "nm-snapshots" / scope / key.lower()
+    snap_nm = entry_dir / "node_modules"
+    try:
+        if (
+            entry_dir.is_symlink()
+            or snap_nm.is_symlink()
+            or not (snap_nm / ".package-lock.json").is_file()
+        ):
+            return False
+    except OSError:
+        return False
+    if not clone_tree_if_missing(snap_nm, dest_nm):
+        return False
+    if not verify_tree_symlinks_contained(dest_nm, boundary):
+        shutil.rmtree(dest_nm, ignore_errors=True)
+        return False
+    try:
+        os.utime(entry_dir, None)
+    except OSError:
+        pass
+    return True
+
+
+def save_node_modules_snapshot(
+    scope: str,
+    key: str,
+    src_nm: Path,
+    source_root: Path,
+    *,
+    max_entries: int = 2,
+) -> bool:
+    """Persist a verified sandbox-installed `node_modules` tree via APFS clone and prune old keys."""
+    if not _NM_SNAPSHOT_SCOPE_RE.fullmatch(scope) or not _HEX_SHA256.fullmatch(key):
+        return False
+    key_low = key.lower()
+    try:
+        if (
+            src_nm.is_symlink()
+            or not src_nm.is_dir()
+            or not (src_nm / ".package-lock.json").is_file()
+        ):
+            return False
+    except OSError:
+        return False
+    if _has_nested_workspace_node_modules(source_root, src_nm):
+        return False
+    if not verify_tree_symlinks_contained(src_nm, source_root):
+        return False
+
+    scope_dir = isolation.cache_home() / "nm-snapshots" / scope
+    entry_dir = scope_dir / key_low
+    snap_nm = entry_dir / "node_modules"
+    try:
+        private_dir(isolation.cache_home() / "nm-snapshots")
+        private_dir(scope_dir)
+        if snap_nm.is_dir() and not snap_nm.is_symlink():
+            os.utime(entry_dir, None)
+            return True
+        private_dir(entry_dir)
+        ok = clone_tree_if_missing(src_nm, snap_nm)
+        if not ok:
+            shutil.rmtree(entry_dir, ignore_errors=True)
+            return False
+        os.utime(entry_dir, None)
+    except (PreviewError, OSError):
+        return False
+
+    # Prune older lockfile snapshots beyond `max_entries` (LRU by mtime).
+    try:
+        siblings: list[tuple[float, Path]] = []
+        for child in scope_dir.iterdir():
+            if child.is_symlink() or not child.is_dir():
+                continue
+            siblings.append((child.lstat().st_mtime, child))
+        siblings.sort(key=lambda item: item[0], reverse=True)
+        for _, stale in siblings[max(1, max_entries) :]:
+            if stale.name != key_low:
+                shutil.rmtree(stale, ignore_errors=True)
+    except OSError:
+        pass
+    return True
+
+
+def host_gradle_ro_cache(
+    host_gradle: Path | None = None,
+) -> tuple[Path, Path] | None:
+    """Return `(caches_dir, modules_2_dir)` of the host `~/.gradle` if safe to mount read-only."""
+    base = (host_gradle or (Path.home() / ".gradle")).expanduser()
+    try:
+        if base.is_symlink() or not base.is_dir() or base.lstat().st_uid != os.getuid():
+            return None
+        caches = base / "caches"
+        modules_2 = caches / "modules-2"
+        if (
+            caches.is_symlink()
+            or not caches.is_dir()
+            or caches.lstat().st_uid != os.getuid()
+            or modules_2.is_symlink()
+            or not modules_2.is_dir()
+            or modules_2.lstat().st_uid != os.getuid()
+        ):
+            return None
+        caches_resolved = caches.resolve(strict=True)
+        modules_resolved = modules_2.resolve(strict=True)
+        if not modules_resolved.is_relative_to(caches_resolved):
+            return None
+        return caches_resolved, modules_resolved
+    except OSError:
+        return None
+
+
+def _gradle_wrapper_dist_names(source: Path) -> list[str]:
+    """Extract safe Gradle wrapper distribution names (e.g. `gradle-8.14.4-all`) from `source`."""
+    candidates = [
+        source / "gradle/wrapper/gradle-wrapper.properties",
+        source / "android/gradle/wrapper/gradle-wrapper.properties",
+    ]
+    try:
+        for sub in sorted(source.iterdir()):
+            if (
+                not sub.is_symlink()
+                and sub.is_dir()
+                and sub.name not in (".git", "node_modules")
+            ):
+                extra = sub / "gradle/wrapper/gradle-wrapper.properties"
+                if extra not in candidates:
+                    candidates.append(extra)
+    except OSError:
+        pass
+
+    names: list[str] = []
+    for prop_file in candidates:
+        if not prop_file.is_file() or prop_file.is_symlink():
+            continue
+        try:
+            text = read_regular(prop_file, 64 * 1024).decode("utf-8", "ignore")
+        except OSError:
+            continue
+        match = _WRAPPER_DIST_RE.search(text)
+        if not match:
+            continue
+        raw_url = match.group(1).strip().replace("\\:", ":")
+        tail = raw_url.rsplit("/", 1)[-1].split("?", 1)[0]
+        if tail.endswith(".zip"):
+            tail = tail[:-4]
+        if tail and _SAFE_DIST_NAME.fullmatch(tail) and ".." not in tail:
+            if tail not in names:
+                names.append(tail)
+    return names
+
+
+def seed_gradle_wrapper_from_host(
+    source: Path,
+    gradle_home: Path,
+    *,
+    host_gradle: Path | None = None,
+) -> list[str]:
+    """Clone already-extracted Gradle wrapper distributions from host `~/.gradle/wrapper/dists`."""
+    base = (host_gradle or (Path.home() / ".gradle")).expanduser()
+    try:
+        if base.is_symlink() or not base.is_dir() or base.lstat().st_uid != os.getuid():
+            return []
+        host_dists = base / "wrapper" / "dists"
+        if host_dists.is_symlink() or not host_dists.is_dir():
+            return []
+    except OSError:
+        return []
+
+    seeded: list[str] = []
+    for dist_name in _gradle_wrapper_dist_names(source):
+        src_dist = host_dists / dist_name
+        try:
+            if (
+                src_dist.is_symlink()
+                or not src_dist.is_dir()
+                or src_dist.lstat().st_uid != os.getuid()
+            ):
+                continue
+            entries = sorted(src_dist.iterdir())
+        except OSError:
+            continue
+        for hash_dir in entries:
+            try:
+                if (
+                    hash_dir.is_symlink()
+                    or not hash_dir.is_dir()
+                    or hash_dir.lstat().st_uid != os.getuid()
+                    or not _SAFE_DIST_NAME.fullmatch(hash_dir.name)
+                ):
+                    continue
+                if not any(
+                    f.is_file() and not f.is_symlink() and f.name.endswith(".zip.ok")
+                    for f in hash_dir.iterdir()
+                ):
+                    continue
+            except OSError:
+                continue
+            dest_hash = gradle_home / "wrapper" / "dists" / dist_name / hash_dir.name
+            if dest_hash.is_dir() and any(
+                f.is_file() and f.name.endswith(".zip.ok") for f in dest_hash.iterdir()
+            ):
+                break
+            if clone_tree_if_missing(hash_dir, dest_hash):
+                seeded.append(dist_name)
+                break
+    return seeded

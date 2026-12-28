@@ -1,16 +1,24 @@
 <script setup lang="ts">
 import { ImagePlus, X } from 'lucide-vue-next'
 import { computed, onMounted, onUnmounted, shallowRef, useTemplateRef, watch } from 'vue'
-import { fileError, IMAGE_TYPES, validateDimensions } from '../uploads'
+import {
+  CLIENT_NORMALIZE_BYTES,
+  fileError,
+  IMAGE_TYPES,
+  normalizeImageForUpload,
+  validateDimensions,
+} from '../uploads'
 
 const props = defineProps<{ limit: number; disabled: boolean }>()
 const emit = defineEmits<{ checking: [value: boolean] }>()
 const files = defineModel<File[]>({ required: true })
+const root = useTemplateRef<HTMLDivElement>('root')
 const input = useTemplateRef<HTMLInputElement>('input')
 const message = shallowRef('')
 const checking = shallowRef(false)
 const urls = new Map<File, string>()
 let mounted = true
+let pasteSeq = 0
 const items = computed(() => files.value.map((file) => ({ file, url: urls.get(file) })))
 const locked = computed(() => props.disabled || checking.value || files.value.length >= props.limit)
 
@@ -27,32 +35,54 @@ watch(
   { flush: 'post' },
 )
 
-async function add(incoming: File[]) {
+function distinctClipboardFile(file: File, existing: File[]): File {
+  const generic = /^(?:image)?\.(png|jpe?g|webp)$/i.exec(file.name.trim())
+  if (!generic) return file
+  const hasSameName = existing.some((item) => item.name === file.name)
+  if (!hasSameName && pasteSeq === 0) {
+    pasteSeq += 1
+    return file
+  }
+  pasteSeq += 1
+  const ext = generic[1]?.toLowerCase() ?? 'png'
+  return new File([file], `粘贴截图-${pasteSeq}.${ext}`, {
+    type: file.type,
+    lastModified: file.lastModified,
+  })
+}
+
+async function add(incoming: File[], fromClipboard = false) {
   if (locked.value || !incoming.length) return
   checking.value = true
   emit('checking', true)
   const failures: string[] = []
   const next = [...files.value]
   try {
-    for (const file of incoming) {
+    for (const rawFile of incoming) {
       if (next.length >= props.limit) {
         failures.push(`最多可选择 ${props.limit} 张图片。`)
         break
       }
-      const invalid = fileError(file)
+      const named = fromClipboard ? distinctClipboardFile(rawFile, next) : rawFile
+      const candidate =
+        named.size > CLIENT_NORMALIZE_BYTES && IMAGE_TYPES.includes(named.type)
+          ? await normalizeImageForUpload(named)
+          : named
+      if (!mounted) return
+      const invalid = fileError(candidate)
       if (invalid) {
-        failures.push(`${file.name}：${invalid}`)
+        failures.push(`${rawFile.name || candidate.name}：${invalid}`)
         continue
       }
-      const url = URL.createObjectURL(file)
-      urls.set(file, url)
+      const url = URL.createObjectURL(candidate)
+      urls.set(candidate, url)
       const dimensions = await validateDimensions(url)
       if (!mounted) return
       if (dimensions) {
-        failures.push(`${file.name}：${dimensions}`)
+        failures.push(`${rawFile.name || candidate.name}：${dimensions}`)
         URL.revokeObjectURL(url)
-        urls.delete(file)
-      } else next.push(file)
+        urls.delete(candidate)
+      } else next.push(candidate)
     }
     if (mounted) {
       files.value = next
@@ -66,6 +96,20 @@ async function add(incoming: File[]) {
   }
 }
 
+function extractClipboardImages(data: DataTransfer | null | undefined): File[] {
+  if (!data) return []
+  const direct = Array.from(data.files ?? []).filter((file) => file.type.startsWith('image/'))
+  if (direct.length) return direct
+  const fromItems: File[] = []
+  for (const item of Array.from(data.items ?? [])) {
+    if (item.kind === 'file' && item.type.startsWith('image/')) {
+      const blob = item.getAsFile()
+      if (blob) fromItems.push(blob)
+    }
+  }
+  return fromItems
+}
+
 function pick(event: Event) {
   const field = event.currentTarget
   if (!(field instanceof HTMLInputElement)) return
@@ -73,12 +117,13 @@ function pick(event: Event) {
   field.value = ''
 }
 function paste(event: ClipboardEvent) {
-  const pasted = Array.from(event.clipboardData?.files ?? []).filter((file) =>
-    file.type.startsWith('image/'),
-  )
+  // 顶层确认弹窗打开时，只由弹窗内的 ImagePicker 响应粘贴，避免同时贴进底层详情面板。
+  const openDialog = document.querySelector('dialog[open]')
+  if (openDialog && root.value && !openDialog.contains(root.value)) return
+  const pasted = extractClipboardImages(event.clipboardData)
   if (!pasted.length || locked.value) return
   event.preventDefault()
-  void add(pasted)
+  void add(pasted, true)
 }
 function remove(file: File) {
   files.value = files.value.filter((item) => item !== file)
@@ -93,7 +138,7 @@ onUnmounted(() => {
 </script>
 
 <template>
-  <div class="picker stack">
+  <div ref="root" class="picker stack">
     <input ref="input" type="file" :accept="IMAGE_TYPES.join(',')" multiple hidden @change="pick" />
     <div class="picker-top">
       <div>

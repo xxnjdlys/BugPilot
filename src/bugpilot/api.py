@@ -26,7 +26,7 @@ from fastapi import (
 )
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
-from PIL import Image, UnidentifiedImageError
+from PIL import Image, ImageOps, UnidentifiedImageError
 from starlette.concurrency import run_in_threadpool
 
 from . import (
@@ -2174,6 +2174,16 @@ def ipa_forget(
     return {"removed": stale is not None}
 
 
+def _image_has_transparency(image: Image.Image) -> bool:
+    if image.mode in ("RGBA", "LA"):
+        alpha = image.getchannel("A")
+        return alpha.getextrema()[0] < 255
+    if image.mode == "P" and "transparency" in image.info:
+        rgba = image.convert("RGBA")
+        return rgba.getchannel("A").getextrema()[0] < 255
+    return False
+
+
 def clean_image_bytes(raw: bytes) -> tuple[bytes, str]:
     if not raw or len(raw) > 10 * 1024 * 1024:
         raise HTTPException(413, "每张截图须在 10 MiB 内")
@@ -2183,11 +2193,20 @@ def clean_image_bytes(raw: bytes) -> tuple[bytes, str]:
                 image, "is_animated", False
             ):
                 raise HTTPException(422, "仅接受不超过 2400 万像素的静态截图")
-            stream = io.BytesIO()
             fmt = "JPEG" if image.format == "JPEG" else "PNG"
-            clean = image.convert("RGB" if fmt == "JPEG" else "RGBA")
+            oriented = ImageOps.exif_transpose(image)
+            target_mode = (
+                "RGB"
+                if fmt == "JPEG" or not _image_has_transparency(oriented)
+                else "RGBA"
+            )
+            clean = oriented.convert(target_mode)
             clean.info.clear()
-            clean.save(stream, format=fmt, quality=95)
+            stream = io.BytesIO()
+            if fmt == "JPEG":
+                clean.save(stream, format="JPEG", quality=90)
+            else:
+                clean.save(stream, format="PNG", optimize=True)
             if stream.tell() > 10 * 1024 * 1024:
                 raise HTTPException(413, "解码后截图过大，请压缩后重试")
             return stream.getvalue(), fmt.lower()

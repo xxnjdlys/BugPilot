@@ -20,8 +20,9 @@ description: 与 BugPilot 多项目问题管理及后台隔离 Agent 自动修�
 
 ### 第二步：提报问题与上传截图（必查脱敏）
 1. **脱敏检查**：提报正文、报错日志和本地截图会发送给该项目配置的模型服务商。调用工具前先核对文本与截图**不含真实密码、API Key、私钥、会话令牌或未脱敏隐私数据**；若发现疑似密钥，先提醒用户脱敏。
-2. **无截图提报**：调用 `bugpilot_submit_bug(project_id=..., description=..., ...)`。若当前身份为管理员且用户希望马上修复（不等定时扫描），可同时传 `run_now=true`。
-3. **带本地截图提报**：
+2. **顺手附带定位线索（提速关键）**：若当前对话上下文或本地代码库已知该问题对应的**页面路由/URL、界面按钮或报错原文、关联组件路径、图标/静态资源文件名**，提报时务必在 `description` 或 `module` 中顺手写上一句（例如 `页面 /settings 顶栏 logo.svg 偏移`），可为后台隔离 Pi 省去 10+ 轮目录摸索。
+3. **无截图提报**：调用 `bugpilot_submit_bug(project_id=..., description=..., ...)`。若当前身份为管理员且用户希望马上修复（不等定时扫描），可同时传 `run_now=true`。
+4. **带本地截图提报**：
    - 先调 `bugpilot_submit_bug(..., has_attachments=true)`（此时问题暂处 `more`，不会提前被后台认领）；
    - 再逐张调用 `bugpilot_upload_attachment(project_id=..., number=..., file_path="<本机图片路径>", finalize=<最后一张传 true>, run_now=<管理员需立即修复时传 true>)`（单条问题最多 8 张静态 PNG/JPEG/WebP，每张 ≤ 10 MiB）。
 

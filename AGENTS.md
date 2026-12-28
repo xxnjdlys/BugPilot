@@ -39,12 +39,19 @@
 
 ## 4. 检查
 
-- 开发调试阶段：交互式 Agent 改完代码并通过检查后，默认按 `README.md` 与 `docs/INSTALL.md` 的流程升级本机安装，让改动生效（提交仍需用户明确要求）；仅修改文档且不影响运行时行为时，默认不执行打包与本机重装升级，除非用户明确要求。
-- 后端：`PYTHONPATH=src .venv/bin/python -m unittest discover -s tests`，以及 `ruff check`、`ruff format --check`。
-- 前端（Node 24.20.0）：`npm --prefix web run check`（OpenAPI 一致性、ESLint、Prettier、vue-tsc、Vitest）和 `npm --prefix web run build`。
-- 外网入口：`node --test tests/site.test.mjs`。浏览器验收见 README（`tests/browser.py`）。
-- `BUGPILOT_LIVE_TEST=1` 或 `--live` 会消耗真实模型额度，须用户明确要求才能用。隔离替身测试不算真实模型或真实公网验收。
-- 小范围改动，先复现再修；优先跑最小检查，再做集成验收。未验证的行为要明确说明。
+小范围改动，先复现再修；按改动范围执行对应级别检查，未跑全量或未验证的行为须在回复/报告中如实说明：
+
+- **L0 免测**：仅修改文档且不影响运行时行为时，不跑测试，也不打包或重装升级（用户明确要求除外）。
+- **L1 定向检查（日常改动与本机调试默认）**：L1 场景禁止顺手追加全量 `unittest discover`。
+  - 后端局部改动：只跑受影响模块对应的测试文件及其关联集成测试（如预览端联跑 `test_build_preview.py` / `test_apk.py` / `test_ipa.py` / `test_install_link.py`，合入联跑 `test_release_merge.py`，定时扫描联跑 `test_scan_schedule_api.py`，成员权限联跑 `test_team.py`，安装/打包脚本跑 `test_install.py`），并对改动文件执行 `ruff check` 与 `ruff format --check`。若改动 `api.py` 或 `models.py` 影响 HTTP 路由或模型，须补跑 `npm --prefix web run schema:check`（schema 变更时先 `npm --prefix web run generate` 并跑完前端 `check` 与 `build`）。
+  - 纯前端改动（仅 `web/`，Node 24.20.0）：跑 `npm --prefix web run check`（OpenAPI 一致性、ESLint、Prettier、vue-tsc、Vitest）和 `npm --prefix web run build`，不跑后端单测。
+  - 外网入口改动（`site.mjs` / `site.py`）：跑 `node --test tests/site.test.mjs` 与 `PYTHONPATH=src .venv/bin/python -m unittest tests.test_site`。
+- **L2 全量回归（仅满足其一时执行）**：① 改动公共底座（`db.py`、`models.py`、`security.py`、`api.py` 公共契约/鉴权、`host.py`、`isolation.py`、`repair.py`、`worker.py`、`detect.py`、`projects.py`、`preview.py`、`previews/shared.py`）；② 单次跨 `>= 3` 个后端模块改动；③ 准备提交或发版；④ 用户明确要求。
+  - 后端全量：`PYTHONPATH=src .venv/bin/python -m unittest discover -s tests`，以及 `ruff check`、`ruff format --check`；涉及接口/前端时补跑前端 `check` 与 `build`，涉及外网入口时补跑 `node --test tests/site.test.mjs`。
+- **本机生效与角色差异**：
+  - **交互式 Agent**：开发调试阶段通过 L1 或 L2 检查后，默认按 `README.md` 与 `docs/INSTALL.md` 的流程升级本机安装让改动生效（提交仍需用户明确要求）。
+  - **修复 Agent**：不升级本机服务；worktree 无 `.venv` 时，纯前端改动可跳过依赖 `.venv` 的 `schema:check` 而执行其余前端检查，建不起环境则在 `bugpilot_report` 如实写“未运行”。
+- **浏览器与真实模型验收**：浏览器验收见 README（`tests/browser.py`）。`BUGPILOT_LIVE_TEST=1` 或 `--live` 会消耗真实模型额度，须用户明确要求才能用；隔离替身测试不算真实模型或真实公网验收。
 
 ## 5. 文档地图
 

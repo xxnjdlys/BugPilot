@@ -98,12 +98,21 @@ class SubmitBugArgs(_ToolInput):
         min_length=1, max_length=32, description="目标项目编号（如 P0001）"
     )
     description: str = Field(
-        min_length=1, max_length=12000, description="问题现象与核心报错描述（必填）"
+        min_length=1,
+        max_length=12000,
+        description=(
+            "问题现象与核心报错描述（必填）。若当前对话或本地工作区已知对应页面路由/URL、精确界面文案、"
+            "组件路径或图标/样式资源文件名，请顺手写上一句定位线索（勿含密钥），可帮后台隔离 Pi 省去 10+ 轮搜索"
+        ),
     )
     priority: Literal[0, 1, 2, 3] = Field(
         default=2, description="优先级：0 紧急(P0)、1 高(P1)、2 中(P2，默认)、3 低(P3)"
     )
-    module: str = Field(default="", max_length=160, description="所属功能模块（可选）")
+    module: str = Field(
+        default="",
+        max_length=160,
+        description="所属功能模块、页面路由或组件/资源标识（可选，如 /settings 或 TopBar）",
+    )
     device: str = Field(
         default="", max_length=160, description="复现设备、系统或浏览器环境（可选）"
     )

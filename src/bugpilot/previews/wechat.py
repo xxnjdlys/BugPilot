@@ -2021,6 +2021,8 @@ class Executor:
         if code:
             raise _StepFailed(f"{name}失败（exit {code}）")
 
+    _DEFAULT_STEP = _step
+
     # -- 构建 --------------------------------------------------------------------------------------------
 
     def build(self, run_id: int) -> None:
@@ -2123,31 +2125,50 @@ class Executor:
         shared.private_dir(cache)
         runtime = node.resolve().parent.parent
         home, tmp = run / "home", run / "tmp"
-        install_deadline = time.monotonic() + INSTALL_SECONDS
-        for attempt in (1, 2, 3):
-            try:
-                self._step(
-                    "依赖安装",
-                    [node, npm, "ci", "--no-audit", "--no-fund"],
-                    work_root,
-                    _env(node, home, tmp, cache),
-                    shared.sandbox_profile(
-                        deny=deny,
-                        read=[source, home, tmp, runtime, cache],
-                        write=[source, home, tmp, cache],
-                        network="https",
-                    ),
-                    log,
-                    budget(install_deadline - time.monotonic()),
-                )
-                break
-            except _StepFailed:
-                if attempt == 3 or install_deadline - time.monotonic() < 60:
-                    raise
-                log.write(f"== 依赖安装重试 {attempt + 1}/3 ==\n".encode())
+        use_nm_cache = (
+            type(self)._step is Executor._DEFAULT_STEP and "_step" not in self.__dict__
+        )
+        nm_key = shared.node_modules_snapshot_key(
+            version, before, extra=project_dir or "."
+        )
+        nm_scope = f"wechat-{pid}"
+        restored_nm = use_nm_cache and shared.restore_node_modules_snapshot(
+            nm_scope, nm_key, work_root / "node_modules", source
+        )
+        if restored_nm:
+            log.write(
+                "\n== 依赖安装 ==\n== 已通过 APFS 写时复制复用受管锁文件依赖快照 ==\n".encode()
+            )
+        else:
+            install_deadline = time.monotonic() + INSTALL_SECONDS
+            for attempt in (1, 2, 3):
+                try:
+                    self._step(
+                        "依赖安装",
+                        [node, npm, "ci", "--no-audit", "--no-fund"],
+                        work_root,
+                        _env(node, home, tmp, cache),
+                        shared.sandbox_profile(
+                            deny=deny,
+                            read=[source, home, tmp, runtime, cache],
+                            write=[source, home, tmp, cache],
+                            network="https",
+                        ),
+                        log,
+                        budget(install_deadline - time.monotonic()),
+                    )
+                    break
+                except _StepFailed:
+                    if attempt == 3 or install_deadline - time.monotonic() < 60:
+                        raise
+                    log.write(f"== 依赖安装重试 {attempt + 1}/3 ==\n".encode())
         # 安装阶段允许生命周期脚本联网执行，因此编译前复核入口脚本未被改写。
         if _control_hashes(source) != before:
             raise PreviewError("安装阶段改写了 package.json、锁文件或构建配置，已停止")
+        if use_nm_cache and not restored_nm:
+            shared.save_node_modules_snapshot(
+                nm_scope, nm_key, work_root / "node_modules", source
+            )
         # 托管输入在依赖安装之后才挂回：允许生命周期脚本联网的那一步读不到它们。
         restore = shared.listed_json(cfg.get("restore") or "[]")
         restored_reads = (

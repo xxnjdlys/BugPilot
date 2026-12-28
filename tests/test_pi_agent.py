@@ -631,6 +631,51 @@ class PiAgentTest(unittest.TestCase):
         # Pi trims piped stdin itself; the report still arrives.
         self.assertTrue(text.startswith("Fix it. SCENARIO:report"), text)
 
+    def test_ci_env_explicit_thinking_bash_timeout_and_soft_wrapup_reminder(self):
+        # Write a heavy global thinking setting in ~/.pi/agent/settings.json and prove --thinking overrides it.
+        (self.runtime.agent_dir / "settings.json").write_text(
+            '{"defaultThinkingLevel":"xhigh"}'
+        )
+        self.server.script["guard-fast"] = [
+            {
+                "bash": {
+                    "command": "echo CI=$CI PW=$PW_TEST_HTML_REPORT_OPEN YES=$npm_config_yes"
+                }
+            },
+            {"bash": {"command": "sleep 10"}},
+            {"read": {"path": "in-task.txt"}},
+            {"bugpilot_report": REPORT},
+        ]
+        fast_runtime = agents.Runtime(
+            agents.Profile("mock", "mock-1", True, True, ("off", "low", "high")),
+            self.runtime.executable,
+            self.runtime.script,
+            agent_dir=self.runtime.agent_dir,
+            thinking_level="medium",
+            timeout_minutes=5,
+        )
+        self.assertEqual(fast_runtime.effective_thinking, "low")
+        with (
+            patch.object(isolation, "DEFAULT_BASH_TIMEOUT", 1),
+            patch.object(isolation, "SOFT_TURN_LIMIT", 2),
+        ):
+            result = pi_agent.invoke(
+                fast_runtime,
+                self.session,
+                [],
+                "Fix it.\nSCENARIO:guard-fast\n",
+                task=(self.task, []),
+                log=self.log,
+            )
+        self.assertEqual(result.report, REPORT, (result.error, result.detail))
+        self.assertEqual(result.stats["thinking"], "low")
+        # Request sent to mock OpenAI endpoint carries reasoning_effort="low" (not settings.json's "xhigh").
+        self.assertEqual(self.server.requests[0].get("reasoning_effort"), "low")
+        results = self.tool_results()
+        self.assertIn("CI=true PW=never YES=true", results[0][1])
+        self.assertIn("单条命令执行超过 1 秒已终止", results[1][1])
+        self.assertIn("时间与轮次预算提醒", results[2][1])
+
 
 if __name__ == "__main__":
     unittest.main()
