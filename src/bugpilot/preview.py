@@ -45,6 +45,7 @@ _NODE_SEMVER = re.compile(r"v?(\d+)\.(\d+)\.(\d+)\Z")
 _PREVIEW = shared.MARKER
 _STATIC_QUEUE_LABEL = "本机静态预览"
 _STATIC_LAN_QUEUE_LABEL = "静态预览"
+ADMIN_MERGE_NOTE = "管理员关闭时确认合入"
 PreviewError = shared.PreviewError
 
 
@@ -946,6 +947,24 @@ def settle(conn, pid: str, number: int) -> None:
         )
 
 
+def mergeable(conn, pid: str, number: int) -> dict[str, str] | None:
+    """Single-repository unique repair commit eligible for explicit admin merge on close."""
+    if os.getenv("BUGPILOT_PREVIEW_ID"):
+        return None
+    project = conn.execute("SELECT repos FROM projects WHERE id=?", (pid,)).fetchone()
+    repos = json.loads(project["repos"]) if project else []
+    if len(repos) != 1 or not repos[0].get("branch"):
+        return None
+    run = _latest_repair(conn, pid, number)
+    if not run or not run["branch"]:
+        return None
+    commits = json.loads(run["commits"])
+    fix = _fix_oid(commits, repos[0]["name"])
+    if not fix:
+        return None
+    return {"branch": run["branch"], "commits": run["commits"]}
+
+
 def accepted(conn, pid: str, number: int):
     """The acceptance a close may merge: the newest ready preview of any platform, or
     the released test version, that still stands for the latest repair commit."""
@@ -1415,6 +1434,14 @@ def view(conn, pid: str, number: int, user_id: int, *, admin: bool) -> Preview:
         and not os.getenv("BUGPILOT_PREVIEW_ID")
         and fix
     )
+    can_merge_on_close = bool(
+        not os.getenv("BUGPILOT_PREVIEW_ID")
+        and fix
+        and run
+        and run["branch"]
+        and len(repos) == 1
+        and repos[0].get("branch")
+    )
     acceptance = (
         accepted(conn, pid, number) if bug and bug["status"] == "retest" else None
     )
@@ -1432,6 +1459,7 @@ def view(conn, pid: str, number: int, user_id: int, *, admin: bool) -> Preview:
         target_branch=repos[0]["branch"] if len(repos) == 1 else "",
         auto_merge=auto_merge,
         merge_on_close=auto_merge and acceptance is not None,
+        can_merge_on_close=can_merge_on_close,
         platforms=_platform_views(conn, pid, number, wechat_view),
     )
     if not row:

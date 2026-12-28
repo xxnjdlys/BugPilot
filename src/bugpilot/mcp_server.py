@@ -182,7 +182,7 @@ class TransitionBugArgs(_ToolInput):
         "refresh_qr",
     ] = Field(
         description=(
-            "流转或预览动作：close 确认修复并关闭（若开启自动合入将排入本地合入）、"
+            "流转或预览动作：close 关闭问题（管理员默认不合入本地主分支，传 merge=true 可合入；成员待复测关闭按项目自动合入设置）、"
             "reopen 复测未通过打回重修、retry 补充完毕重新排队、release 发布复测版本、"
             "manual 转人工确认、more 请求补充信息、start_preview 启动或重建隔离预览、"
             "stop_preview 停止预览、refresh_qr 刷新微信二维码"
@@ -209,6 +209,14 @@ class TransitionBugArgs(_ToolInput):
     target: WechatTarget | None = Field(
         default=None,
         description="仅微信预览 start_preview 可选：test（默认测试构建）或 prod",
+    )
+    merge: bool | None = Field(
+        default=None,
+        strict=True,
+        description=(
+            "仅管理员执行 action=close 时可选：是否将单仓库唯一修复提交排入本地主分支合入队列"
+            "（默认不合入；传 true 时合入本地主分支，不推送不部署；普通成员不可传入）"
+        ),
     )
 
 
@@ -309,7 +317,7 @@ TOOL_DEFINITIONS: tuple[tuple[str, str, type[_ToolInput]], ...] = (
     ),
     (
         "bugpilot_transition_bug",
-        "执行问题复测与状态流转：确认关闭（close，可触发自动合入本地主分支）、打回重修（reopen，附原因驱动下一轮 Pi 迭代）、补充完毕重排队（retry）、发布复测版本（release）及启动/停止多端预览。",
+        "执行问题复测与状态流转：关闭问题（close，管理员默认不合入本地主分支、传 merge=true 可合入；成员待复测关闭按项目自动合入设置）、打回重修（reopen，附原因驱动下一轮 Pi 迭代）、补充完毕重排队（retry）、发布复测版本（release）及启动/停止多端预览。",
         TransitionBugArgs,
     ),
     (
@@ -625,6 +633,8 @@ def _execute_tool(
                     trans_kwargs["expected_run_id"] = parsed.expected_run_id
                 if parsed.target is not None:
                     trans_kwargs["target"] = parsed.target
+                if parsed.merge is not None:
+                    trans_kwargs["merge"] = parsed.merge
                 updated = api.transition(
                     parsed.project_id,
                     parsed.number,

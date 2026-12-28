@@ -450,6 +450,47 @@ class ReleaseMergeTest(unittest.TestCase):
             {"branches": ["develop", "main", "release"], "default": "develop"},
         )
 
+    def test_admin_can_explicitly_merge_on_close_even_without_auto_merge_or_retest(
+        self,
+    ):
+        # 项目 auto_merge 默认关闭且问题停留在 modified（未发布复测）：
+        # 管理员传 merge=True 关闭后，Worker 仍能把单仓唯一修复提交合入本地主分支。
+        self.assertFalse(self.client.get("/api/projects/P0001").json()["auto_merge"])
+        info = self.client.get(self.detail).json()["preview"]
+        self.assertTrue(info["can_merge_on_close"])
+        self.assertFalse(info["auto_merge"])
+        with patch("bugpilot.worker.wake_requests") as wake:
+            closed = self.client.post(
+                self.transition,
+                json={"action": "close", "expected_run_id": None, "merge": True},
+            )
+        self.assertEqual(closed.status_code, 200, closed.text)
+        self.assertEqual(closed.json()["status"], "closed")
+        wake.assert_called_once()
+        results = worker.drain_requests(wait=False)
+        self.assertEqual([item["result"] for item in results], ["merged"])
+        self.assertEqual(self.git(self.repo, "rev-parse", "main"), self.fix)
+        self.assertEqual((self.repo / "pagination.py").read_text(), self.draft)
+
+    def test_admin_retest_close_defaults_to_no_merge_even_with_auto_merge_enabled(
+        self,
+    ):
+        self.enable()
+        self.release()
+        before = self.git(self.repo, "rev-parse", "main")
+        acceptance_id = self.client.get(self.detail).json()["preview"][
+            "acceptance_run_id"
+        ]
+        with patch("bugpilot.worker.wake_requests") as wake:
+            closed = self.client.post(
+                self.transition,
+                json={"action": "close", "expected_run_id": acceptance_id},
+            )
+        self.assertEqual(closed.status_code, 200, closed.text)
+        wake.assert_not_called()
+        self.assertEqual(self.merges(), [])
+        self.assertEqual(self.git(self.repo, "rev-parse", "main"), before)
+
 
 class AutoMergeMigrationTest(unittest.TestCase):
     def setUp(self):

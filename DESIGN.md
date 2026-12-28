@@ -13,8 +13,10 @@ colors:
   rail-dim: "#A8A29A"
   lamp-yellow: "#FFD60A"
   paper-yellow: "#FFF3C4"
+  lamp-orange: "#FF9F1C"
   lamp-pink: "#FF5D8F"
   lamp-cyan: "#4CC9F0"
+  blue-soft: "#E1F0FA"
   ok-lime: "#C6F432"
   danger-red: "#C42B33"
   danger-hover: "#A8232B"
@@ -107,7 +109,8 @@ components:
 - **Ink Black** (#111111): 全部文字、描边、硬阴影、侧栏、主按钮底。
 - **Lamp Yellow** (#FFD60A): 「等你处理」——待复测、已修改的灯与强调块、当前页块、图标瓦片、邀请码块、选中文本。
 ### Secondary
-- **Lamp Pink** (#FF5D8F): 「需要人工」——待人工确认与运行中断的灯、P0 优先级。
+- **Lamp Orange** (#FF9F1C): P1 高优先级小牌底色（黑字，高对比）。
+- **Lamp Pink** (#FF5D8F): 「需要人工」——待人工确认与运行中断的灯。
 - **Lamp Cyan** (#4CC9F0): 「Agent 在跑」——修复中的灯、登录页「修复」步骤灯。
 - **Ok Lime** (#C6F432): 保留的正面结果色（badge-positive 底）。
 ### Neutral
@@ -116,7 +119,8 @@ components:
 - **Paper Yellow** (#FFF3C4): 输入悬停、提示条底。
 - **Hairline** (#E5DFD2): 卡内列表软分隔线、禁用按钮底。
 - **Dim** (#6B6B6B) / **Ink Soft** (#3D3D3D): 辅助文字。
-- **Danger Red** (#C42B33): 危险按钮底（白字，对比 5.6:1）、错误文字、P0 之外的人工语义文字；悬停 #A8232B。
+- **Danger Red** (#C42B33): 危险按钮底与 P0 紧急优先级小牌底（白字，对比 5.6:1）、错误文字、人工语义文字；悬停 #A8232B。
+- **Blue Soft** (#E1F0FA): P2 普通优先级小牌底色（黑字）。
 - **Amber Ink** (#8A5400): 黄底上的长文与已修改/待复测计数；**Blue Ink** (#1D5F8A): 保留的链接类文字色。
 - **Rail Dim** (#A8A29A): 黑侧栏上的辅助文字。
 
@@ -154,7 +158,7 @@ components:
 **Buttons** — 2px 黑边白底硬阴影；主按钮黑底米白字；危险按钮深红底白字；禁用实底浅灰无阴影不位移；最小 44px 触达高度只在手机断点出现。
 **Inputs** — 2px 黑边白底 4px 圆角，悬停转纸黄；aria-invalid 转深红边；select 自带黑描边箭头；checkbox/radio 用 accent-color #111。问题列表筛选下拉栏在 ≤620px 手机端为 2 列（状态 + 优先级）且「模块」占满第二行（`grid-column: 1 / -1`），收紧下拉框左右内边距并维持 14px 字号，避免文字被箭头截断。
 **Badges（状态灯）** — 白底 2px 黑边 2px 硬阴影小牌，左侧 10px 方块灯按状态填色：pending 白、fixing 青、modified/retest 黄、more 半黄、manual/negative 粉、closed 白；文字保持黑。
-**Priority chip** — 黑体 P0–P3 小牌：P0 粉底、P1 黄底、其余白底。
+**Priority chip** — 黑体 P0–P3 小牌（2px 黑边）：P0 深红底白字（#C42B33）、P1 亮橙底黑字（#FF9F1C）、P2 浅蓝底黑字（#E1F0FA）、P3 暖灰底柔黑字（#E5DFD2 / #3D3D3D）。
 **Panels** — 3px 黑边白卡 6px 圆角 5px 硬阴影，panel-head 下边 2px 黑线；空态左对齐（黑体小标题 + 说明 + 按钮）。
 **Navigation** — 黑侧栏白字，悬停转黄字；当前页黄底黑字加粗；键盘焦点环在黑底上转黄。
 **Tabs** — 3px 黑底边的页签条，当前页黄底黑字带边框，圆角只在顶部。
@@ -171,5 +175,5 @@ components:
 ### Don't:
 - Don't 使用模糊阴影、发光、渐变背景或循环动画。
 - Don't 在正文里使用展示黑体；不让状态色承担 4.5:1 以下的长文对比。
-- Don't 把侧栏或危险按钮做成粉色系（粉色仅用于 P0 与人工确认语义，危险按钮固定深红 #C42B33）。
+- Don't 把侧栏或危险按钮做成粉色系（粉色仅用于人工确认状态灯，危险按钮与 P0 固定深红 #C42B33）。
 - Don't 让按钮悬停位移超过 1px、按下位移超过 3px，或忘记禁用态去阴影。

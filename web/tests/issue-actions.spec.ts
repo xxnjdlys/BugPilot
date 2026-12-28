@@ -339,6 +339,60 @@ describe('问题处理权限及表单', () => {
     ])
   })
 
+  it('管理员关闭时默认不合入，可切换合入本地主分支且重开恢复默认；普通成员不显示该选项', async () => {
+    const mergeablePreview: Preview = {
+      ...preview,
+      auto_merge: false,
+      merge_on_close: false,
+      can_merge_on_close: true,
+    }
+    const view = mount(IssueActions, {
+      props: {
+        bug: { ...bug, status: 'retest' },
+        user: admin,
+        preview: mergeablePreview,
+        pending: false,
+        error: '',
+      },
+    })
+    let dialog = await openCloseDialog(view)
+    const radios = dialog.findAll<HTMLInputElement>('input[type="radio"][name="close-merge"]')
+    expect(radios).toHaveLength(2)
+    expect(radios[0]?.element.checked).toBe(true)
+    expect(radios[1]?.element.checked).toBe(false)
+    expect(dialog.text()).toContain('不合入本地主分支')
+    expect(dialog.text()).toContain('关闭只更新问题状态，不会自动合入本地基线分支。')
+
+    await dialog.get('form').trigger('submit')
+    expect(view.emitted('transition')).toEqual([
+      [{ action: 'close', expected_run_id: 15, merge: false }],
+    ])
+
+    await radios[1]?.setValue(true)
+    expect(dialog.text()).toContain('关闭后将排队合入本地主分支')
+    expect(dialog.text()).toContain('develop')
+    expect(dialog.text()).toContain('12345678')
+    await dialog.get('form').trigger('submit')
+    expect(view.emitted('transition')?.[1]).toEqual([
+      { action: 'close', expected_run_id: 15, merge: true },
+    ])
+
+    await cancelCloseDialog(view)
+    dialog = await openCloseDialog(view)
+    const reopenedRadios = dialog.findAll<HTMLInputElement>(
+      'input[type="radio"][name="close-merge"]',
+    )
+    expect(reopenedRadios[0]?.element.checked).toBe(true)
+    await cancelCloseDialog(view)
+
+    await view.setProps({ user: reporter, preview })
+    const memberDialog = await openCloseDialog(view)
+    expect(memberDialog.findAll('input[type="radio"][name="close-merge"]')).toHaveLength(0)
+    expect(memberDialog.text()).toContain('关闭后将排队自动合入')
+    await memberDialog.get('form').trigger('submit')
+    expect(view.emitted('transition')?.[2]).toEqual([{ action: 'close', expected_run_id: 15 }])
+  })
+
   it('有效预览的关闭提示包含合并目标', async () => {
     const view = mount(IssueActions, {
       props: {
@@ -609,6 +663,20 @@ describe('微信预览动作', () => {
   })
 
   it('关闭弹窗显示微信预览的目标、运行编号、提交与本地基线分支，正式构建另加风险提示', async () => {
+    const memberView = mountActions(reporter, retest, ready)
+    const memberDialog = await openCloseDialog(memberView)
+    for (const expected of [
+      '微信预览',
+      '#101',
+      '测试构建',
+      'a7c91f2',
+      'develop',
+      '关闭后将排队自动合入',
+    ])
+      expect(memberDialog.text()).toContain(expected)
+    expect(memberDialog.findAll('input[type="radio"][name="close-merge"]')).toHaveLength(0)
+    memberView.unmount()
+
     const view = mountActions(admin, retest, ready)
     let dialog = await openCloseDialog(view)
     const text = dialog.text()
@@ -618,7 +686,8 @@ describe('微信预览动作', () => {
       '测试构建',
       'a7c91f2',
       'develop',
-      '关闭后将排队自动合入',
+      '不合入本地主分支',
+      '关闭只更新问题状态，不会自动合入本地基线分支。',
     ])
       expect(text).toContain(expected)
     expect(text).not.toContain('可能操作正式服务端数据')
@@ -635,7 +704,7 @@ describe('微信预览动作', () => {
     expect(findButton(dialog, '确认并关闭')).toBeDefined()
     await dialog.get('form').trigger('submit')
     await flushPromises()
-    expect(last(view)).toEqual({ action: 'close', expected_run_id: 101 })
+    expect(last(view)).toEqual({ action: 'close', expected_run_id: 101, merge: false })
     view.unmount()
   })
 

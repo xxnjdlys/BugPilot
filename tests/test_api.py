@@ -487,6 +487,81 @@ class ApiTest(unittest.TestCase):
             ).fetchone()
         self.assertEqual(row["result"], "stopped")
 
+    def test_admin_close_merge_option_defaults_false_and_enforces_permissions(self):
+        # 项目开启 auto_merge 时，管理员在 retest 态省略 merge 默认也不合入。
+        number, detail = self.modified_issue()
+        url = detail + "/transition"
+        with db.connect(write=True) as conn:
+            conn.execute("UPDATE projects SET auto_merge=1 WHERE id='A'")
+        released = self.admin.post(
+            url, json={"action": "release", "version": "1.0.0-rc.1"}
+        )
+        self.assertEqual(released.status_code, 200, released.text)
+        info = self.admin.get(detail).json()["preview"]
+        self.assertTrue(info["can_merge_on_close"])
+        self.assertTrue(info["merge_on_close"])
+        acceptance_id = info["acceptance_run_id"]
+        # 非 close 动作传 merge 返回 422；成员传 merge 返回 403。
+        bad_action = self.admin.post(
+            url,
+            json={"action": "reopen", "expected_run_id": acceptance_id, "merge": True},
+        )
+        self.assertEqual(bad_action.status_code, 422, bad_action.text)
+        member_merge = self.user.post(
+            url,
+            json={"action": "close", "expected_run_id": acceptance_id, "merge": False},
+        )
+        self.assertEqual(member_merge.status_code, 403, member_merge.text)
+        with patch("bugpilot.worker.wake_requests") as wake:
+            closed = self.admin.post(
+                url, json={"action": "close", "expected_run_id": acceptance_id}
+            )
+            self.assertEqual(closed.status_code, 200, closed.text)
+            wake.assert_not_called()
+        self.assertFalse(
+            any(r["stage"] == "merge" for r in self.admin.get(detail).json()["runs"])
+        )
+
+        # 项目未开启 auto_merge、处于 modified 状态时，管理员传 merge=True 可直接排入合并队列。
+        with db.connect(write=True) as conn:
+            conn.execute("UPDATE projects SET auto_merge=0 WHERE id='A'")
+        num2, detail2 = self.modified_issue()
+        url2 = detail2 + "/transition"
+        self.assertTrue(self.admin.get(detail2).json()["preview"]["can_merge_on_close"])
+        with patch.dict(os.environ, {"BUGPILOT_PREVIEW_ID": "99"}):
+            self.assertFalse(
+                self.admin.get(detail2).json()["preview"]["can_merge_on_close"]
+            )
+            blocked = self.admin.post(
+                url2, json={"action": "close", "expected_run_id": None, "merge": True}
+            )
+            self.assertEqual(blocked.status_code, 409, blocked.text)
+        with patch("bugpilot.worker.wake_requests") as wake:
+            closed2 = self.admin.post(
+                url2, json={"action": "close", "expected_run_id": None, "merge": True}
+            )
+            self.assertEqual(closed2.status_code, 200, closed2.text)
+            wake.assert_called_once()
+        runs2 = [
+            r for r in self.admin.get(detail2).json()["runs"] if r["stage"] == "merge"
+        ]
+        self.assertEqual(len(runs2), 1)
+        self.assertEqual(runs2[0]["result"], "queued")
+        self.assertEqual(runs2[0]["analysis"], "管理员关闭时确认合入")
+
+        # 无修复提交的 pending 问题传 merge=True 返回 409 拒绝。
+        pending = self.user.post(self.bugs, json={"description": "尚未修复"}).json()
+        self.assertFalse(
+            self.admin.get(f"{self.bugs}/{pending['number']}").json()["preview"][
+                "can_merge_on_close"
+            ]
+        )
+        no_commit = self.admin.post(
+            f"{self.bugs}/{pending['number']}/transition",
+            json={"action": "close", "expected_run_id": None, "merge": True},
+        )
+        self.assertEqual(no_commit.status_code, 409, no_commit.text)
+
     def test_reset_member_code_keeps_identity_and_revokes_old_code(self):
         path = f"/api/projects/A/members/{self.uid}/code"
         number = self.user.post(self.bugs, json={"description": "旧码提交"}).json()[

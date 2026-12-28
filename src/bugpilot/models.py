@@ -412,6 +412,9 @@ class Transition(Input):
     # 只用于 release：发布复测时附带的安装包，值为上传接口返回的凭证。
     apk: str = Field(default="", pattern=r"^[A-Za-z0-9_-]{0,64}$")
     ipa: str = Field(default="", pattern=r"^[A-Za-z0-9_-]{0,64}$")
+    # 仅管理员执行 close 时可用：是否把单仓库唯一修复提交排入本地主分支合入队列；
+    # 省略或为 False 时默认不合入；普通成员不允许传入此字段。
+    merge: bool | None = Field(default=None, strict=True)
 
 
 class Event(BaseModel):
@@ -697,8 +700,10 @@ class Preview(BaseModel):
     error: str = ""
     # 项目开启确认后自动合入，且本单是单仓库、唯一修复提交
     auto_merge: bool = False
-    # 现在确认关闭就会合入：已有与当前修复提交绑定的预览或测试版本
+    # 成员在待复测态确认关闭就会合入：已有与当前修复提交绑定的预览或测试版本
     merge_on_close: bool = False
+    # 管理员关闭时是否可选合入本地主分支：非隔离预览实例、单仓库且存在唯一修复提交
+    can_merge_on_close: bool = False
     # 已登记的端，固定顺序：微信、Android、iOS
     platforms: list[BuildPreview] = Field(default_factory=list)
 

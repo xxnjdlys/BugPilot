@@ -1167,6 +1167,11 @@ def transition(
         raise HTTPException(422, "只有微信预览的生成操作接受构建目标")
     if (data.apk or data.ipa) and action != "release":
         raise HTTPException(422, "只有发布复测可以附安装包")
+    if "merge" in data.model_fields_set:
+        if action != "close":
+            raise HTTPException(422, "只有关闭问题可以指定是否合入本地主分支")
+        if not ctx.user.admin:
+            raise HTTPException(403, "只有管理员可以指定关闭时是否合入本地主分支")
     if action == "refresh_qr" and not is_wechat:
         raise HTTPException(409, "项目未启用微信预览")
     prod = (
@@ -1305,34 +1310,52 @@ def transition(
         version = ""
     merge_id = None
     unmerged = ""
-    accepted = None
-    wants_merge = (
-        action == "close"
-        and bug.status == "retest"
-        and bool(ctx.require(pid)["auto_merge"])
-        and not os.getenv("BUGPILOT_PREVIEW_ID")
-    )
-    if wants_merge and current.auto_merge:
-        accepted = preview.accepted(ctx.conn, pid, number)
-        if accepted is None and current.branch:
-            unmerged = (
-                "未自动合入：没有与当前修复提交绑定的预览或测试版本，"
-                f"请手动合并分支 {current.branch}"
+    merge_target = None
+    merge_analysis = ""
+    if action == "close":
+        if ctx.user.admin:
+            # 管理员关闭始终默认不合入；仅显式传入 merge=True 时排入本地主分支合入。
+            if data.merge is True:
+                if os.getenv("BUGPILOT_PREVIEW_ID"):
+                    raise HTTPException(409, "隔离预览实例不能合入本地主分支")
+                merge_target = (
+                    preview.accepted(ctx.conn, pid, number)
+                    if bug.status == "retest"
+                    else None
+                ) or preview.mergeable(ctx.conn, pid, number)
+                if merge_target is None:
+                    raise HTTPException(
+                        409, "找不到单仓库的唯一修复提交，无法合入本地主分支"
+                    )
+                merge_analysis = preview.ADMIN_MERGE_NOTE
+        else:
+            wants_merge = (
+                bug.status == "retest"
+                and bool(ctx.require(pid)["auto_merge"])
+                and not os.getenv("BUGPILOT_PREVIEW_ID")
             )
-    elif wants_merge and current.branch:
-        unmerged = "未自动合入：多仓库或多提交的工单需手动合并修复分支"
-    if accepted is not None:
+            if wants_merge and current.auto_merge:
+                merge_target = preview.accepted(ctx.conn, pid, number)
+                if merge_target is None and current.branch:
+                    unmerged = (
+                        "未自动合入：没有与当前修复提交绑定的预览或测试版本，"
+                        f"请手动合并分支 {current.branch}"
+                    )
+            elif wants_merge and current.branch:
+                unmerged = "未自动合入：多仓库或多提交的工单需手动合并修复分支"
+    if merge_target is not None:
         merge_id = ctx.conn.execute(
-            "INSERT INTO runs(project_id,number,stage,result,started_at,heartbeat,summary,branch,commits) "
-            "VALUES(?,?,'merge','queued',?,?,?,?,?)",
+            "INSERT INTO runs(project_id,number,stage,result,started_at,heartbeat,analysis,summary,branch,commits) "
+            "VALUES(?,?,'merge','queued',?,?,?,?,?,?)",
             (
                 pid,
                 number,
                 db.now(),
                 int(time.time()),
+                merge_analysis,
                 f"等待合入本地 {current.target_branch}",
-                accepted["branch"],
-                accepted["commits"],
+                merge_target["branch"],
+                merge_target["commits"],
             ),
         ).lastrowid
     ctx.conn.execute(
@@ -1423,7 +1446,11 @@ def transition(
             else f"已由 {ctx.user.name} 直接关闭"
         )
         merge_note = (
-            f"已排入本地自动合入（{current.target_branch}）"
+            (
+                f"已排入本地主分支合入（{current.target_branch}）"
+                if ctx.user.admin
+                else f"已排入本地自动合入（{current.target_branch}）"
+            )
             if merge_id is not None
             else (unmerged or default_close_note)
         )

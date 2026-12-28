@@ -406,9 +406,11 @@ async function copyInvite() {
     @confirm="removeMember"
     @dismiss="dismissConfirm"
   >
-    <p v-if="selection" class="notice notice-warn">
-      移除 <strong>{{ selection.name }}</strong>？对方将无法再访问这个项目。
-    </p>
+    <div v-if="selection" class="notice notice-warn">
+      <p>
+        移除 <strong>{{ selection.name }}</strong>？对方将无法再访问这个项目。
+      </p>
+    </div>
   </ConfirmDialog>
   <ConfirmDialog
     :open="Boolean(resetting)"
@@ -421,11 +423,13 @@ async function copyInvite() {
     @confirm="resetMember"
     @dismiss="dismissConfirm"
   >
-    <p v-if="resetting" class="notice notice-warn">
-      为
-      <strong>{{ resetting.name }}</strong>
-      重置邀请码？旧邀请码立即失效，对方已登录的会话会退出；成员身份和历史记录保留。
-    </p>
+    <div v-if="resetting" class="notice notice-warn">
+      <p>
+        为
+        <strong>{{ resetting.name }}</strong>
+        重置邀请码？旧邀请码立即失效，对方已登录的会话会退出；成员身份和历史记录保留。
+      </p>
+    </div>
   </ConfirmDialog>
 </template>
 

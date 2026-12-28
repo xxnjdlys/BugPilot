@@ -1922,6 +1922,11 @@ export interface components {
              */
             branch?: string;
             /**
+             * Can Merge On Close
+             * @default false
+             */
+            can_merge_on_close?: boolean;
+            /**
              * Commit
              * @default
              */
@@ -2474,6 +2479,8 @@ export interface components {
              * @default
              */
             ipa?: string;
+            /** Merge */
+            merge?: boolean | null;
             /** Platform */
             platform?: ("wechat" | "android" | "ios") | null;
             /** Target */

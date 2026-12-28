@@ -29,6 +29,7 @@
   --field: #fff;
   --yellow: #ffd60a;
   --yellow-soft: #fff3c4;
+  --orange: #ff9f1c;
   --pink: #ff5d8f;
   --pink-soft: #ffe4e6;
   --cyan: #4cc9f0;
@@ -484,10 +485,18 @@ img {
   padding: 1px 7px;
 }
 .priority-0 {
-  background: var(--pink);
+  background: var(--red-ink);
+  color: var(--surface);
 }
 .priority-1 {
-  background: var(--yellow);
+  background: var(--orange);
+}
+.priority-2 {
+  background: var(--blue-soft);
+}
+.priority-3 {
+  background: var(--line-soft);
+  color: var(--ink-2);
 }
 
 .form-stack {
@@ -590,6 +599,7 @@ legend {
   overflow-wrap: anywhere;
 }
 .notice svg {
+  flex-shrink: 0;
   margin-top: 4px;
   color: var(--amber-ink);
 }
@@ -605,8 +615,11 @@ legend {
   background: var(--yellow-soft);
 }
 .notice-good {
-  color: var(--good);
+  color: var(--ink-2);
   background: #f2fbe0;
+}
+.notice-good svg {
+  color: var(--good);
 }
 .notice strong {
   color: var(--ink);

@@ -88,21 +88,34 @@ onMounted(() => {
         <div class="cert-overview">
           <div class="stack cert-info-col">
             <div v-if="info.loopback_only" class="notice small">
-              当前服务仅绑定本机回环（127.0.0.1），暂未开放局域网。可在运行 BugPilot
-              服务的宿主机终端升级时指定 <code class="mono">--lan-ip</code> 开放局域网访问。
+              <p>
+                当前服务仅绑定本机回环（127.0.0.1），暂未开放局域网。可在运行 BugPilot
+                服务的宿主机终端升级时指定 <code class="mono">--lan-ip</code> 开放局域网访问。
+              </p>
             </div>
-            <div v-else-if="info.trusted_domain" class="notice small trusted-domain-notice">
-              <strong
-                >已启用公共受信任证书（<code class="mono">{{ info.trusted_domain }}</code
-                >）</strong
-              >：通过该自有域名访问 BugPilot
-              与手机直装页时，所有设备<strong>无需安装根证书</strong>；下方自签根证书仅供纯局域网 IP
-              访问或本机隔离预览端口备用。
+            <div
+              v-else-if="info.trusted_domain"
+              class="notice notice-good small trusted-domain-notice"
+            >
+              <ShieldCheck :size="17" aria-hidden="true" />
+              <div class="notice-body">
+                <div class="trusted-domain-head">
+                  <strong>已启用公共受信任证书</strong>
+                  <code class="trusted-domain-chip mono">{{ info.trusted_domain }}</code>
+                </div>
+                <p>
+                  通过该自有域名访问 BugPilot
+                  与手机直装页时，所有设备<strong>无需安装根证书</strong>；下方自签根证书仅供纯局域网
+                  IP 访问或本机隔离预览端口备用。
+                </p>
+              </div>
             </div>
             <div v-else class="notice small">
-              <strong>首次扫码跳过一次提示</strong
-              >：用手机系统相机或默认浏览器扫码（微信内请点右上角「···」选在默认浏览器打开）。首次进入遇浏览器安全警告时，iPhone
-              Safari 点「显示详细信息 → 访问此网站」，Android/Chrome 点「高级 → 继续前往」。
+              <p>
+                <strong>首次扫码跳过一次提示</strong
+                >：用手机系统相机或默认浏览器扫码（微信内请点右上角「···」选在默认浏览器打开）。首次进入遇浏览器安全警告时，iPhone
+                Safari 点「显示详细信息 → 访问此网站」，Android/Chrome 点「高级 → 继续前往」。
+              </p>
             </div>
 
             <dl class="cert-meta small">
@@ -164,18 +177,18 @@ onMounted(() => {
 
       <div v-else class="inset">
         <div class="notice small">
-          <template v-if="info && !info.setup_url">
+          <p v-if="info && !info.setup_url">
             当前正通过外网入口访问，浏览器已使用公网受信任证书，无需安装局域网根证书；如需给局域网设备装证书，请通过局域网地址访问本页，或在宿主机终端运行
             <code class="mono">bugpilot cert</code>。
-          </template>
-          <template v-else-if="info?.trusted_domain">
+          </p>
+          <p v-else-if="info?.trusted_domain">
             当前局域网已启用公共受信任证书（<code class="mono">{{ info.trusted_domain }}</code
             >），访问该域名无需安装根证书。
-          </template>
-          <template v-else>
+          </p>
+          <p v-else>
             尚未检测到局域网根证书。请先在运行 BugPilot 服务的宿主机上启动服务并运行
             <code class="mono">bugpilot doctor</code> 确认 Caddy 已生成根证书。
-          </template>
+          </p>
         </div>
       </div>
     </section>
@@ -346,6 +359,29 @@ onMounted(() => {
 }
 .cert-info-col {
   min-width: 0;
+}
+.notice-body {
+  min-width: 0;
+}
+.trusted-domain-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 8px;
+  margin-bottom: 4px;
+}
+.trusted-domain-chip {
+  display: inline-block;
+  max-width: 100%;
+  padding: 1px 7px;
+  background: var(--surface);
+  color: var(--ink);
+  border: 1.5px solid var(--ink);
+  border-radius: var(--r);
+  font-size: 12.5px;
+  font-weight: 700;
+  line-height: 1.45;
+  overflow-wrap: anywhere;
 }
 .cert-meta {
   display: grid;

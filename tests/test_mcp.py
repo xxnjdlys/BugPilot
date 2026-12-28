@@ -553,6 +553,105 @@ class McpServerTests(unittest.TestCase):
         self.assertTrue(static_res["isError"])
         self.assertIn("尚未登记网页静态预览", static_text)
 
+    def test_mcp_admin_close_merge_defaults_off_and_supports_explicit_merge(self):
+        # P0002 默认 auto_merge=0；造一条带唯一修复提交的 modified 问题。
+        _, _, created = self.call_tool(
+            self.admin_code,
+            "bugpilot_submit_bug",
+            {"project_id": "P0002", "description": "MCP 管理员合入测试"},
+        )
+        num1 = created["bug"]["number"]
+        _, _, created2 = self.call_tool(
+            self.admin_code,
+            "bugpilot_submit_bug",
+            {"project_id": "P0002", "description": "MCP 管理员默认不合入测试"},
+        )
+        num2 = created2["bug"]["number"]
+        with db.connect(write=True) as conn:
+            for idx, num in enumerate((num1, num2), start=1):
+                conn.execute(
+                    "INSERT INTO runs(project_id,number,stage,result,started_at,heartbeat,finished_at,branch,commits) "
+                    "VALUES('P0002',?,'repair','modified',?,1,?,?,?)",
+                    (
+                        num,
+                        db.now(),
+                        db.now(),
+                        f"bugpilot/bug-P0002-{idx}",
+                        json.dumps([f"p0002: {'b' * 40}"]),
+                    ),
+                )
+                conn.execute(
+                    "UPDATE bugs SET status='modified' WHERE project_id='P0002' AND number=?",
+                    (num,),
+                )
+
+        # 管理员省略 merge 关闭 num2 -> 默认不合入。
+        res_default, _, data_default = self.call_tool(
+            self.admin_code,
+            "bugpilot_transition_bug",
+            {"project_id": "P0002", "number": num2, "action": "close"},
+        )
+        self.assertFalse(res_default["isError"], data_default)
+        self.assertEqual(data_default["bug"]["status"], "closed")
+        with db.connect(write=False) as conn:
+            self.assertEqual(
+                conn.execute(
+                    "SELECT COUNT(*) FROM runs WHERE project_id='P0002' AND number=? AND stage='merge'",
+                    (num2,),
+                ).fetchone()[0],
+                0,
+            )
+
+        # 管理员显式传 merge=True 关闭 num1 -> 排入 stage='merge' 且记录管理员确认标记。
+        with patch("bugpilot.worker.wake_requests") as wake:
+            res_merge, _, data_merge = self.call_tool(
+                self.admin_code,
+                "bugpilot_transition_bug",
+                {
+                    "project_id": "P0002",
+                    "number": num1,
+                    "action": "close",
+                    "merge": True,
+                },
+            )
+            self.assertFalse(res_merge["isError"], data_merge)
+            self.assertEqual(data_merge["bug"]["status"], "closed")
+            wake.assert_called_once()
+        with db.connect(write=False) as conn:
+            row = conn.execute(
+                "SELECT result, analysis, branch FROM runs WHERE project_id='P0002' AND number=? AND stage='merge'",
+                (num1,),
+            ).fetchone()
+        self.assertIsNotNone(row)
+        self.assertEqual(row["result"], "queued")
+        self.assertEqual(row["analysis"], "管理员关闭时确认合入")
+        self.assertEqual(row["branch"], "bugpilot/bug-P0002-1")
+
+        # 普通成员在 P0001 传 merge=True 应被拒绝（403）。
+        _, _, member_bug = self.call_tool(
+            self.member_code,
+            "bugpilot_submit_bug",
+            {"project_id": "P0001", "description": "成员禁止指定 merge"},
+        )
+        member_num = member_bug["bug"]["number"]
+        with db.connect(write=True) as conn:
+            conn.execute(
+                "UPDATE bugs SET status='retest' WHERE project_id='P0001' AND number=?",
+                (member_num,),
+            )
+        denied, denied_msg, _ = self.call_tool(
+            self.member_code,
+            "bugpilot_transition_bug",
+            {
+                "project_id": "P0001",
+                "number": member_num,
+                "action": "close",
+                "merge": True,
+            },
+        )
+        self.assertTrue(denied["isError"])
+        self.assertIn("403", denied_msg)
+
 
 if __name__ == "__main__":
     unittest.main()

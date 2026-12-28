@@ -18,6 +18,7 @@ export type DialogAction = Transition['action']
 const props = defineProps<{
   action: DialogAction | null
   bug: Bug
+  admin?: boolean
   preview?: Preview | undefined
   // 动作作用于某个端时传入；单槽预览没有端。
   platform?: BuildPreview | undefined
@@ -37,6 +38,7 @@ const note = shallowRef('')
 const version = shallowRef('')
 const invalidVersion = shallowRef(false)
 const target = shallowRef<WechatTarget>('test')
+const mergeOnClose = shallowRef(false)
 const submitted = shallowRef(false)
 
 const wechat = computed(() => (props.platform?.platform === 'wechat' ? props.platform : undefined))
@@ -57,6 +59,16 @@ const rebuilding = computed(
   () => props.action === 'start_preview' && Boolean(props.platform) && props.snapshotRunId != null,
 )
 const directClose = computed(() => props.action === 'close' && props.bug.status !== 'retest')
+const canChooseMerge = computed(
+  () =>
+    props.action === 'close' &&
+    Boolean(props.admin) &&
+    Boolean(
+      (props.preview?.can_merge_on_close || props.preview?.merge_on_close) &&
+      props.preview?.commit &&
+      props.preview?.target_branch,
+    ),
+)
 const webPreviewActive = computed(
   () => props.preview?.status === 'starting' || props.preview?.status === 'ready',
 )
@@ -308,6 +320,7 @@ watch(
     version.value = ''
     invalidVersion.value = false
     target.value = props.platform?.wechat?.target ?? 'test'
+    mergeOnClose.value = false
     submitted.value = false
     await nextTick()
     if (props.action !== action) return
@@ -339,6 +352,7 @@ function submit() {
     emit('confirm', {
       action: 'close',
       expected_run_id: props.snapshotRunId ?? null,
+      ...(canChooseMerge.value ? { merge: mergeOnClose.value } : {}),
       ...(text ? { text } : {}),
     })
     return
@@ -579,57 +593,116 @@ function submit() {
           >
           <template v-else>发布后问题进入「待复测」，</template>由提报人或管理员验证并确认关闭。
         </p>
-        <div v-else-if="action === 'close'" id="action-dialog-effect" class="notice notice-warn">
-          <div class="close-facts">
-            <template v-if="directClose">
-              <p>
-                直接关闭只更新问题状态，不会自动合入本地基线分支。{{
-                  webPreviewActive ? '当前隔离预览会随之停止。' : ''
-                }}
-              </p>
-            </template>
-            <template v-else>
-              <div v-if="prodReady" class="close-production" role="alert">
-                <AlertTriangle :size="16" aria-hidden="true" />
-                <div>
-                  <strong>可能操作正式服务端数据</strong>
-                  <p>本次验收的是正式构建，真机上的操作可能影响正式数据。</p>
+        <template v-else-if="action === 'close'">
+          <fieldset v-if="canChooseMerge" class="merge-choices">
+            <legend>本地主分支处理</legend>
+            <label class="merge-option" :class="{ 'is-selected': !mergeOnClose }">
+              <input
+                v-model="mergeOnClose"
+                type="radio"
+                name="close-merge"
+                :value="false"
+                :disabled="pending"
+              />
+              <span>
+                <strong>不合入本地主分支</strong>
+                <small class="quiet">默认。只更新问题状态，保留修复分支。</small>
+              </span>
+            </label>
+            <label class="merge-option" :class="{ 'is-selected': mergeOnClose }">
+              <input
+                v-model="mergeOnClose"
+                type="radio"
+                name="close-merge"
+                :value="true"
+                :disabled="pending"
+              />
+              <span>
+                <strong>合入本地主分支</strong>
+                <small class="quiet"
+                  >排队将提交 <code class="mono">{{ shortCommit }}</code> 合入本地
+                  <strong class="mono">{{
+                    preview?.target_branch
+                  }}</strong>，不推送、不部署。</small
+                >
+              </span>
+            </label>
+          </fieldset>
+          <div id="action-dialog-effect" class="notice notice-warn">
+            <div class="close-facts">
+              <template v-if="!directClose">
+                <div v-if="prodReady" class="close-production" role="alert">
+                  <AlertTriangle :size="16" aria-hidden="true" />
+                  <div>
+                    <strong>可能操作正式服务端数据</strong>
+                    <p>本次验收的是正式构建，真机上的操作可能影响正式数据。</p>
+                  </div>
                 </div>
-              </div>
-              <!-- 本次验收列出全部就绪的端；端名与运行编号之间的间隔由样式给出，不依赖空白。 -->
-              <p v-if="acceptanceFacts.length" class="close-acceptance">
-                本次验收：<template v-for="(item, index) in acceptanceFacts" :key="item.platform">
-                  <span v-if="index">、</span>
-                  <strong>{{ item.label }}</strong>
-                  <code v-if="item.runId != null" class="mono close-run">#{{ item.runId }}</code>
-                  <span>（{{ item.detail }}）</span> </template
-                >。
-              </p>
-              <div v-if="preview?.merge_on_close && preview.commit && preview.target_branch">
-                <strong>关闭后将排队自动合入</strong>
-                <p>
-                  目标：本地 <strong class="mono">{{ preview.target_branch }}</strong> 分支<span
-                    class="close-effect-part"
-                    >（提交 <code class="mono">{{ preview.commit.slice(0, 8) }}</code>）。</span
-                  ><span class="close-effect-part">不推送、不部署。</span>
+                <!-- 本次验收列出全部就绪的端；端名与运行编号之间的间隔由样式给出，不依赖空白。 -->
+                <p v-if="acceptanceFacts.length" class="close-acceptance">
+                  本次验收：<template v-for="(item, index) in acceptanceFacts" :key="item.platform">
+                    <span v-if="index">、</span>
+                    <strong>{{ item.label }}</strong>
+                    <code v-if="item.runId != null" class="mono close-run">#{{ item.runId }}</code>
+                    <span>（{{ item.detail }}）</span> </template
+                  >。
                 </p>
-              </div>
-              <p v-else-if="preview?.auto_merge">
-                没有与当前修复提交绑定的预览或测试版本；关闭只更新状态，修复分支需手动合并。
+              </template>
+              <template v-if="canChooseMerge">
+                <div v-if="mergeOnClose && preview?.commit && preview?.target_branch">
+                  <strong>关闭后将排队合入本地主分支</strong>
+                  <p>
+                    目标：本地 <strong class="mono">{{ preview.target_branch }}</strong> 分支<span
+                      class="close-effect-part"
+                      >（提交 <code class="mono">{{ preview.commit.slice(0, 8) }}</code>）。</span
+                    ><span class="close-effect-part"
+                      >不推送、不部署。{{
+                        directClose && webPreviewActive ? '当前隔离预览会随之停止。' : ''
+                      }}</span
+                    >
+                  </p>
+                </div>
+                <p v-else-if="directClose">
+                  直接关闭只更新问题状态，不会自动合入本地基线分支。{{
+                    webPreviewActive ? '当前隔离预览会随之停止。' : ''
+                  }}
+                </p>
+                <p v-else>关闭只更新问题状态，不会自动合入本地基线分支。</p>
+              </template>
+              <template v-else-if="directClose">
+                <p>
+                  直接关闭只更新问题状态，不会自动合入本地基线分支。{{
+                    webPreviewActive ? '当前隔离预览会随之停止。' : ''
+                  }}
+                </p>
+              </template>
+              <template v-else>
+                <div v-if="preview?.merge_on_close && preview.commit && preview.target_branch">
+                  <strong>关闭后将排队自动合入</strong>
+                  <p>
+                    目标：本地 <strong class="mono">{{ preview.target_branch }}</strong> 分支<span
+                      class="close-effect-part"
+                      >（提交 <code class="mono">{{ preview.commit.slice(0, 8) }}</code>）。</span
+                    ><span class="close-effect-part">不推送、不部署。</span>
+                  </p>
+                </div>
+                <p v-else-if="preview?.auto_merge">
+                  没有与当前修复提交绑定的预览或测试版本；关闭只更新状态，修复分支需手动合并。
+                </p>
+                <p v-else>关闭只更新状态，不会自动合并或部署。</p>
+              </template>
+              <p v-if="waitingEntries.length" class="close-cancel">
+                <Info :size="16" aria-hidden="true" />
+                <span
+                  >{{
+                    waitingEntries.map((entry) => platformSpecs[entry.platform].name).join('、')
+                  }}
+                  还没就绪，关闭会取消这些构建。</span
+                >
               </p>
-              <p v-else>关闭只更新状态，不会自动合并或部署。</p>
-            </template>
-            <p v-if="waitingEntries.length" class="close-cancel">
-              <Info :size="16" aria-hidden="true" />
-              <span
-                >{{
-                  waitingEntries.map((entry) => platformSpecs[entry.platform].name).join('、')
-                }}
-                还没就绪，关闭会取消这些构建。</span
-              >
-            </p>
+            </div>
           </div>
-        </div>
+        </template>
         <p v-else-if="action === 'retry'" id="action-dialog-effect" class="notice">
           {{
             bug.status === 'more'
@@ -748,6 +821,46 @@ function submit() {
 .close-effect-part {
   display: inline-block;
   max-width: 100%;
+}
+.merge-choices {
+  display: grid;
+  gap: 8px;
+  margin: 0;
+  padding: 0;
+  border: 0;
+  min-width: 0;
+}
+.merge-choices legend {
+  padding: 0;
+  margin-bottom: 6px;
+  font-weight: 700;
+}
+.merge-option {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  padding: 9px 12px;
+  border: 2px solid var(--ink);
+  border-radius: var(--r);
+  background: var(--surface);
+  cursor: pointer;
+  transition: background-color var(--motion);
+}
+.merge-option:hover {
+  background: var(--yellow-soft);
+}
+.merge-option.is-selected {
+  background: var(--yellow-soft);
+}
+.merge-option input {
+  margin-top: 3px;
+  flex-shrink: 0;
+  accent-color: var(--ink);
+}
+.merge-option span {
+  display: grid;
+  gap: 2px;
+  min-width: 0;
 }
 .action-dialog-footer {
   padding-block: 12px 15px;

@@ -172,6 +172,7 @@ defineExpose({ choose })
   <IssueActionDialog
     :action="dialogAction"
     :bug="bug"
+    :admin="user.admin"
     :preview="preview"
     :platform="dialogPlatform"
     :pending="pending"

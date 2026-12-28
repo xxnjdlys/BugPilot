@@ -493,7 +493,8 @@ def _execute_merge(job: dict) -> dict:
     timer = threading.Thread(target=heartbeats, args=(rid, stop), daemon=True)
     timer.start()
     try:
-        if not job["closed"] or not job["auto_merge"]:
+        explicit_admin_merge = job.get("analysis") == preview.ADMIN_MERGE_NOTE
+        if not job["closed"] or (not job["auto_merge"] and not explicit_admin_merge):
             raise ValueError("问题未关闭或项目已停用确认后自动合入")
         commits = json.loads(job["commits"])
         if len(job["repos"]) != 1 or len(commits) != 1:

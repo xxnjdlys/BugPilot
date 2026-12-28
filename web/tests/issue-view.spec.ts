@@ -678,4 +678,59 @@ describe('管理员顶部关闭问题按钮', () => {
     ])
     expect(loadProjects).toHaveBeenCalledOnce()
   })
+
+  it('已修改状态且存在单仓修复提交时，管理员可选择合入本地主分支（默认不合入）', async () => {
+    const modified = { ...bug, status: 'modified' as const }
+    const closed = { ...bug, status: 'closed' as const }
+    const preview: Preview = {
+      enabled: false,
+      status: 'idle',
+      acceptance_run_id: null,
+      auto_merge: false,
+      merge_on_close: false,
+      can_merge_on_close: true,
+      commit: 'a7c91f2c90123456',
+      target_branch: 'develop',
+      platforms: [],
+    }
+    const view = openIssue([], [], { bug: modified, preview })
+    const workspace = useWorkspace()
+    workspace.user = admin
+    vi.spyOn(workspace, 'loadProjects').mockResolvedValue(undefined)
+    const post = vi
+      .spyOn(api, 'POST')
+      .mockResolvedValueOnce({ response: new Response(), data: closed })
+    await flushPromises()
+
+    const closeButton = view
+      .findAll('.toolbar-actions .button')
+      .find((item) => item.text().includes('关闭问题'))
+    await closeButton?.trigger('click')
+    await flushPromises()
+
+    const dialog = view.get('dialog')
+    const radios = dialog.findAll<HTMLInputElement>('input[type="radio"][name="close-merge"]')
+    expect(radios).toHaveLength(2)
+    expect(radios[0]?.element.checked).toBe(true)
+    expect(dialog.text()).toContain('直接关闭只更新问题状态，不会自动合入本地基线分支。')
+
+    await radios[1]?.setValue(true)
+    expect(dialog.text()).toContain('关闭后将排队合入本地主分支')
+    expect(dialog.text()).toContain('develop')
+    expect(dialog.text()).toContain('a7c91f2c')
+
+    vi.mocked(api.GET).mockResolvedValueOnce({
+      response: new Response(),
+      data: { bug: closed, events: [], runs: [], preview },
+    })
+    await dialog.get('form').trigger('submit')
+    await flushPromises()
+
+    expect(post).toHaveBeenCalledWith(
+      '/api/projects/{pid}/bugs/{number}/transition',
+      expect.objectContaining({
+        body: { action: 'close', expected_run_id: null, merge: true },
+      }),
+    )
+  })
 })

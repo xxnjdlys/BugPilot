@@ -107,9 +107,11 @@ defineExpose({ open, close })
         <div class="cert-grid">
           <div class="stack cert-meta-col">
             <div class="notice small">
-              <strong>首次扫码跳过一次提示</strong
-              >：用手机系统相机或浏览器扫码；遇“不安全”拦截时，iPhone Safari 点「显示详细信息 →
-              访问此网站」，Android/Chrome 点「高级 → 继续前往」，进入引导页按步骤安装即可。
+              <p>
+                <strong>首次扫码跳过一次提示</strong
+                >：用手机系统相机或浏览器扫码；遇“不安全”拦截时，iPhone Safari 点「显示详细信息 →
+                访问此网站」，Android/Chrome 点「高级 → 继续前往」，进入引导页按步骤安装即可。
+              </p>
             </div>
             <dl class="cert-dl small">
               <dt>核对码</dt>
@@ -173,13 +175,13 @@ defineExpose({ open, close })
         </div>
       </template>
       <div v-else class="notice small">
-        <template v-if="info && !info.setup_url">
+        <p v-if="info && !info.setup_url">
           当前正通过外网入口访问，无需安装局域网根证书；局域网内扫码复测时请切回局域网地址获取。
-        </template>
-        <template v-else>
+        </p>
+        <p v-else>
           尚未检测到局域网根证书。请确认本机 BugPilot Caddy 服务已启动（可运行
           <code class="mono">bugpilot doctor</code> 查看）。
-        </template>
+        </p>
       </div>
     </div>
     <footer class="form-actions cert-foot">
