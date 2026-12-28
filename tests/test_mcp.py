@@ -612,7 +612,7 @@ class McpServerTests(unittest.TestCase):
             )
 
         # 管理员显式传 merge=True 关闭 num1 -> 排入 stage='merge' 且记录管理员确认标记。
-        with patch("bugpilot.worker.wake_requests") as wake:
+        with patch("bugpilot.worker.wake_merges") as wake:
             res_merge, _, data_merge = self.call_tool(
                 self.admin_code,
                 "bugpilot_transition_bug",

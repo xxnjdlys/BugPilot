@@ -191,7 +191,8 @@ def _pick(conn, run_id, follow):
         return conn.execute(sql + " WHERE r.id=?", (run_id,)).fetchone()
     if follow:
         row = conn.execute(
-            sql + " WHERE r.result='running' ORDER BY r.id DESC LIMIT 1"
+            sql
+            + " WHERE r.result='running' AND r.stage!='merge' ORDER BY r.id DESC LIMIT 1"
         ).fetchone()
         if row is not None:
             return row

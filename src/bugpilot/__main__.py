@@ -518,6 +518,9 @@ def parser(*, json_errors=False) -> argparse.ArgumentParser:
             sub.add_argument(
                 "--drain-requests", action="store_true", help=argparse.SUPPRESS
             )
+            sub.add_argument(
+                "--drain-merges", action="store_true", help=argparse.SUPPRESS
+            )
 
     log_cmd = cmds.add_parser("log", help="查看一次运行的 Agent 修复日志")
     _add_global_flags(log_cmd)
@@ -9201,11 +9204,17 @@ def main(argv: list[str] | None = None) -> int:
         elif args.cmd == "connect":
             return _run_connect_cli(args, ui)
         elif args.cmd == "run":
-            from .worker import drain_requests, run
+            from .worker import drain_merges, drain_requests, run
 
             pid = None
+            if args.drain_merges:
+                if args.project or args.scheduled or args.all or args.drain_requests:
+                    raise ValueError("--drain-merges 不能与项目或调度选项一起使用")
+                results = drain_merges()
+                _format_run_results(results, ui)
+                return int(any(r["error"] for r in results))
             if args.drain_requests:
-                if args.project or args.scheduled or args.all:
+                if args.project or args.scheduled or args.all or args.drain_merges:
                     raise ValueError("--drain-requests 不能与项目或调度选项一起使用")
                 results = drain_requests()
                 _format_run_results(results, ui)

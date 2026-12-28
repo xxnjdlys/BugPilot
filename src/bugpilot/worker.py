@@ -52,10 +52,17 @@ class Outcome(BaseModel):
         return self
 
 
-def recover(conn: sqlite3.Connection) -> bool:
+def recover(
+    conn: sqlite3.Connection, *, scope: Literal["all", "repair", "merge"] = "all"
+) -> bool:
     enqueued = False
+    stage_filter = {
+        "all": "",
+        "repair": " AND stage!='merge'",
+        "merge": " AND stage='merge'",
+    }[scope]
     for row in conn.execute(
-        "SELECT * FROM runs WHERE result='running' AND heartbeat < ?",
+        f"SELECT * FROM runs WHERE result='running'{stage_filter} AND heartbeat < ?",
         (time.time() - LEASE_SECONDS,),
     ):
         if row["stage"] == "merge":
@@ -97,8 +104,10 @@ def claim(pid: str | None = None, scheduled: bool = False) -> dict | None:
     recovered_notify = False
     claimed: dict | None = None
     with db.connect(write=True) as conn:
-        recovered_notify = recover(conn)
-        if not conn.execute("SELECT 1 FROM runs WHERE result='running'").fetchone():
+        recovered_notify = recover(conn, scope="repair")
+        if not conn.execute(
+            "SELECT 1 FROM runs WHERE result='running' AND stage!='merge'"
+        ).fetchone():
             # Let mobile screenshot uploads complete before a scheduled tick.
             before = (
                 datetime.now(UTC) - timedelta(seconds=30 if scheduled else 0)
@@ -453,8 +462,10 @@ def _claim_merge(waiting_id: int | None = None) -> dict | None:
     recovered_notify = False
     job: dict | None = None
     with db.connect(write=True) as conn:
-        recovered_notify = recover(conn)
-        if not conn.execute("SELECT 1 FROM runs WHERE result='running'").fetchone():
+        recovered_notify = recover(conn, scope="merge")
+        if not conn.execute(
+            "SELECT 1 FROM runs WHERE result='running' AND stage='merge'"
+        ).fetchone():
             if waiting_id is None:
                 row = conn.execute(
                     "SELECT * FROM runs WHERE stage='merge' AND result='queued' ORDER BY id LIMIT 1"
@@ -626,14 +637,39 @@ def _drain_requests() -> list[dict]:
     return results
 
 
-def drain_requests(*, wait: bool = True) -> list[dict]:
-    """Consume queued web requests only; never take or move a scheduled turn."""
-    with (db.home() / "worker.lock").open("a") as lock:
+def drain_merges(*, wait: bool = True) -> list[dict]:
+    """Consume queued/waiting local merges under an independent merge lock."""
+    with (db.home() / "merge.lock").open("a") as lock:
         try:
             fcntl.flock(lock, fcntl.LOCK_EX if wait else fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
             return []
-        return [*_drain_merges(), *_drain_requests()]
+        return _drain_merges()
+
+
+def wake_merges() -> subprocess.Popen:
+    """Start a detached merge drainer so local merges never wait behind AI repairs."""
+    log = db.home() / "logs" / "manual-runs.log"
+    log.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    with log.open("ab") as out:
+        return subprocess.Popen(
+            [sys.executable, "-P", "-m", "bugpilot", "run", "--drain-merges"],
+            stdin=subprocess.DEVNULL,
+            stdout=out,
+            stderr=subprocess.STDOUT,
+            start_new_session=True,
+        )
+
+
+def drain_requests(*, wait: bool = True) -> list[dict]:
+    """Consume queued web requests only; never take or move a scheduled turn."""
+    merged = drain_merges(wait=False)
+    with (db.home() / "worker.lock").open("a") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX if wait else fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return merged
+        return [*merged, *_drain_requests()]
 
 
 def wake_requests() -> subprocess.Popen:
@@ -651,6 +687,7 @@ def wake_requests() -> subprocess.Popen:
 
 
 def run(pid: str | None = None, scheduled: bool = False) -> list[dict]:
+    merge_results: list[dict] = []
     if scheduled:
         # 微信、Android 与 iOS 预览的恢复与唤醒先于 worker.lock：一轮长修复不能阻塞预览恢复。
         wechat.tick()
@@ -660,14 +697,18 @@ def run(pid: str | None = None, scheduled: bool = False) -> list[dict]:
         notify.drain()
         # 自有局域网真证书域名到期前静默续期与私网 IP 漂移同步（本地检查毫秒级，不占 worker.lock）。
         domain.maintain_if_needed()
+        # 本地基线合入与 waiting 重试走独立 merge.lock，不被长耗时 AI 修复阻塞。
+        merge_results = drain_merges(wait=False)
     with (db.home() / "worker.lock").open("a") as lock:
         try:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
             if scheduled:
-                return []
+                return merge_results
             raise RuntimeError("全局 Worker 正在执行，本次未重复领取") from None
-        results = _drain_merges()
+        results = list(merge_results)
+        if not scheduled:
+            results.extend(drain_merges(wait=False))
         if scheduled:
             results.extend(_drain_requests())
             with db.connect(write=True) as conn:

@@ -878,7 +878,7 @@ class ExecutorTest(WechatCase):
         # 新一轮修复（新分支、单个提交）后确认关闭：合入绑定的修复提交。
         self.repair("fixed again", round_no=2)
         final = self.ready()
-        with patch("bugpilot.worker.wake_requests") as wake_merge:
+        with patch("bugpilot.worker.wake_merges") as wake_merge:
             closed = self.member.post(
                 self.transition, json={"action": "close", "expected_run_id": final}
             )
@@ -953,7 +953,7 @@ class ExecutorTest(WechatCase):
             ("ready", 29),
         )
         # 关闭第一单不影响第三、四单继续复测。
-        with patch("bugpilot.worker.wake_requests") as wake_merge:
+        with patch("bugpilot.worker.wake_merges") as wake_merge:
             closed = self.member.post(
                 self.transition, json={"action": "close", "expected_run_id": first}
             )
@@ -3622,7 +3622,7 @@ class ApiTest(WechatCase):
         self.wake.reset_mock()
         with (
             patch.object(api_module, "stop_wechat", record_stop),
-            patch("bugpilot.worker.wake_requests") as wake_merge,
+            patch("bugpilot.worker.wake_merges") as wake_merge,
         ):
             closed = self.act(
                 "close", client=self.member, expected_run_id=run_id, check=200
@@ -4063,7 +4063,7 @@ class BoundaryTest(WechatCase):
         self.assertEqual(self.detail()["preview"].get("acceptance_run_id"), None)
         stale = self.act("close", client=self.member, expected_run_id=run_id, check=409)
         self.assertIn("复测版本已变化", stale.json()["detail"])
-        with patch("bugpilot.worker.wake_requests") as wake_merge:
+        with patch("bugpilot.worker.wake_merges") as wake_merge:
             closed = self.act(
                 "close", client=self.member, expected_run_id=None, check=200
             )

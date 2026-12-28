@@ -84,7 +84,7 @@ class ReleaseMergeTest(unittest.TestCase):
         self.assertEqual(response.json()["status"], "retest")
 
     def close(self):
-        with patch("bugpilot.worker.wake_requests") as wake:
+        with patch("bugpilot.worker.wake_merges") as wake:
             response = self.member.post(self.transition, json={"action": "close"})
         self.assertEqual(response.status_code, 200, response.text)
         self.assertEqual(response.json()["status"], "closed")
@@ -459,7 +459,7 @@ class ReleaseMergeTest(unittest.TestCase):
         info = self.client.get(self.detail).json()["preview"]
         self.assertTrue(info["can_merge_on_close"])
         self.assertFalse(info["auto_merge"])
-        with patch("bugpilot.worker.wake_requests") as wake:
+        with patch("bugpilot.worker.wake_merges") as wake:
             closed = self.client.post(
                 self.transition,
                 json={"action": "close", "expected_run_id": None, "merge": True},
@@ -467,7 +467,7 @@ class ReleaseMergeTest(unittest.TestCase):
         self.assertEqual(closed.status_code, 200, closed.text)
         self.assertEqual(closed.json()["status"], "closed")
         wake.assert_called_once()
-        results = worker.drain_requests(wait=False)
+        results = worker.drain_merges(wait=False)
         self.assertEqual([item["result"] for item in results], ["merged"])
         self.assertEqual(self.git(self.repo, "rev-parse", "main"), self.fix)
         self.assertEqual((self.repo / "pagination.py").read_text(), self.draft)
@@ -481,7 +481,7 @@ class ReleaseMergeTest(unittest.TestCase):
         acceptance_id = self.client.get(self.detail).json()["preview"][
             "acceptance_run_id"
         ]
-        with patch("bugpilot.worker.wake_requests") as wake:
+        with patch("bugpilot.worker.wake_merges") as wake:
             closed = self.client.post(
                 self.transition,
                 json={"action": "close", "expected_run_id": acceptance_id},
@@ -490,6 +490,79 @@ class ReleaseMergeTest(unittest.TestCase):
         wake.assert_not_called()
         self.assertEqual(self.merges(), [])
         self.assertEqual(self.git(self.repo, "rev-parse", "main"), before)
+
+    def test_merge_runs_immediately_while_repair_holds_worker_lock(self):
+        self.enable()
+        self.release()
+        # 模拟同一项目的另一个问题正在执行长耗时 AI 修复并长期占用 worker.lock。
+        other = self.base.submit(description="并发修复中的问题")
+        with db.connect(write=True) as conn:
+            conn.execute(
+                "UPDATE bugs SET status='fixing' WHERE project_id='P0001' AND number=?",
+                (other,),
+            )
+            repair_id = conn.execute(
+                "INSERT INTO runs(project_id,number,stage,result,started_at,heartbeat,branch) "
+                "VALUES('P0001',?,'agent','running',?,?,'bugpilot/bug-P0001-99')",
+                (other, db.now(), int(worker.time.time())),
+            ).lastrowid
+        self.close().assert_called_once()
+        # 仅修复在跑时 scan-schedule 为 running=True；即使锁住 worker.lock，合并也能立即执行。
+        with (db.home() / "worker.lock").open("a") as lock:
+            worker.fcntl.flock(lock, worker.fcntl.LOCK_EX | worker.fcntl.LOCK_NB)
+            results = worker.drain_merges(wait=False)
+        self.assertEqual([item["result"] for item in results], ["merged"])
+        self.assertEqual(self.git(self.repo, "rev-parse", "main"), self.fix)
+        with db.connect() as conn:
+            self.assertEqual(
+                conn.execute(
+                    "SELECT result FROM runs WHERE id=?", (repair_id,)
+                ).fetchone()[0],
+                "running",
+            )
+
+    def test_scheduled_run_still_retries_waiting_merge_when_worker_lock_is_busy(self):
+        path, tip, draft = self.queue_nonconflicting_draft()
+        with (db.home() / "worker.lock").open("a") as lock:
+            worker.fcntl.flock(lock, worker.fcntl.LOCK_EX | worker.fcntl.LOCK_NB)
+            first = worker.run(scheduled=True)
+            self.assertEqual([item["result"] for item in first], ["waiting"])
+            self.assertEqual(self.git(self.repo, "rev-parse", "main"), tip)
+            self.git(self.repo, "add", "notes.txt")
+            self.git(self.repo, "commit", "-qm", "Developer commit")
+            second = worker.run(scheduled=True)
+            self.assertEqual([item["result"] for item in second], ["merged"])
+        self.assertEqual(path.read_text(), draft.replace("修复前", "已修复"))
+        self.git(self.repo, "merge-base", "--is-ancestor", self.fix, "main")
+
+    def test_merges_remain_globally_serial_under_merge_lock_and_index(self):
+        self.enable()
+        self.release()
+        self.close().assert_called_once()
+        with (db.home() / "merge.lock").open("a") as lock:
+            worker.fcntl.flock(lock, worker.fcntl.LOCK_EX | worker.fcntl.LOCK_NB)
+            self.assertEqual(worker.drain_merges(wait=False), [])
+        # 手动把合入标记为 running，校验同库无法并发插入第二条 running 合入，且 _claim_merge 返回空。
+        merge_id = self.merges()[0]["id"]
+        with db.connect(write=True) as conn:
+            conn.execute(
+                "UPDATE runs SET result='running', heartbeat=? WHERE id=?",
+                (int(worker.time.time()), merge_id),
+            )
+            with self.assertRaises(worker.sqlite3.IntegrityError):
+                conn.execute(
+                    "INSERT INTO runs(project_id,number,stage,result,started_at,heartbeat,branch) "
+                    "VALUES('P0001',?,'merge','running',?,?,'bugpilot/bug-P0001-1')",
+                    (self.number, db.now(), int(worker.time.time())),
+                )
+        self.assertIsNone(worker._claim_merge())
+        # 仅 merge 处于 running 时，scan-schedule 不误判为修复运行中。
+        self.assertFalse(self.client.get("/api/scan-schedule").json()["running"])
+        # 并且不影响 AI 修复正常领取任务。
+        other = self.base.submit(description="合并运行中仍可领取修复")
+        claimed = worker.claim()
+        self.assertIsNotNone(claimed)
+        self.assertEqual(claimed["ticket"]["number"], other)
 
 
 class AutoMergeMigrationTest(unittest.TestCase):
@@ -571,6 +644,42 @@ class MainBranchMigrationTest(unittest.TestCase):
             self.register_as_legacy("feature/old", path=str(self.repo / "missing")),
             ("", "feature/old"),
         )
+
+    def test_legacy_serial_worker_index_splits_into_repair_and_merge_slots(self):
+        with db.connect(write=True) as conn:
+            conn.execute("DROP INDEX IF EXISTS serial_worker")
+            conn.execute("DROP INDEX IF EXISTS serial_merge")
+            conn.execute(
+                "CREATE UNIQUE INDEX serial_worker ON runs(result) WHERE result='running'"
+            )
+        db.setup()
+        n1 = self.base.submit(description="旧库升级并发校验一")
+        n2 = self.base.submit(description="旧库升级并发校验二")
+        now = db.now()
+        hb = int(worker.time.time())
+        with db.connect(write=True) as conn:
+            conn.execute(
+                "INSERT INTO runs(project_id,number,stage,result,started_at,heartbeat,branch) "
+                "VALUES('P0001',?,'agent','running',?,?,'bugpilot/bug-P0001-1')",
+                (n1, now, hb),
+            )
+            conn.execute(
+                "INSERT INTO runs(project_id,number,stage,result,started_at,heartbeat,branch) "
+                "VALUES('P0001',?,'merge','running',?,?,'bugpilot/bug-P0001-2')",
+                (n2, now, hb),
+            )
+            with self.assertRaises(worker.sqlite3.IntegrityError):
+                conn.execute(
+                    "INSERT INTO runs(project_id,number,stage,result,started_at,heartbeat,branch) "
+                    "VALUES('P0001',?,'agent','running',?,?,'bugpilot/bug-P0001-3')",
+                    (n2, now, hb),
+                )
+            with self.assertRaises(worker.sqlite3.IntegrityError):
+                conn.execute(
+                    "INSERT INTO runs(project_id,number,stage,result,started_at,heartbeat,branch) "
+                    "VALUES('P0001',?,'merge','running',?,?,'bugpilot/bug-P0001-4')",
+                    (n1, now, hb),
+                )
 
 
 if __name__ == "__main__":

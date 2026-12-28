@@ -59,6 +59,11 @@ def main():
                     worker, "wake_requests", lambda: worker.drain_requests(wait=False)
                 )
             )
+            case.enterContext(
+                patch.object(
+                    worker, "wake_merges", lambda: worker.drain_merges(wait=False)
+                )
+            )
         projects.register(case.repo, [], "分页组件 · 验收", allow_model_data=True)
         projects.register(
             case.fixture("service"), [], "消息服务 · 验收", allow_model_data=True

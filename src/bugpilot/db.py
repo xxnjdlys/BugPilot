@@ -104,7 +104,10 @@ CREATE TABLE IF NOT EXISTS events (
 CREATE INDEX IF NOT EXISTS timeline ON events(project_id,number,id);
 """
     + _runs_table("runs")
-    + """CREATE UNIQUE INDEX IF NOT EXISTS serial_worker ON runs(result) WHERE result='running';
+    + """CREATE UNIQUE INDEX IF NOT EXISTS serial_worker ON runs(result)
+    WHERE result='running' AND stage!='merge';
+CREATE UNIQUE INDEX IF NOT EXISTS serial_merge ON runs(result)
+    WHERE result='running' AND stage='merge';
 CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS run_requests (
     project_id TEXT PRIMARY KEY REFERENCES projects, created_at TEXT NOT NULL
@@ -469,6 +472,7 @@ def setup() -> None:
         *wechat_dirs,
         "schema.lock",
         "worker.lock",
+        "merge.lock",
         "notify.lock",
         "bugpilot.sqlite3",
         "bugpilot.sqlite3-shm",
@@ -676,6 +680,26 @@ def setup() -> None:
                             raise sqlite3.IntegrityError(
                                 f"{table} 有 {len(issues)} 处无效关联，请检查旧库；项目预览升级已回滚"
                             )
+            # 旧库升级：将 runs 唯一运行槽拆分为修复（serial_worker）与合入（serial_merge），
+            # 使本地基线合入不再被耗时 AI 修复阻塞，同时各自保持全局串行。
+            serial_sql = (
+                conn.execute(
+                    "SELECT sql FROM sqlite_master WHERE type='index' AND name='serial_worker'"
+                ).fetchone()
+                or ("",)
+            )[0] or ""
+            if "stage!='merge'" not in serial_sql:
+                conn.execute("BEGIN IMMEDIATE")
+                conn.execute("DROP INDEX IF EXISTS serial_worker")
+                conn.execute(
+                    "CREATE UNIQUE INDEX IF NOT EXISTS serial_worker ON runs(result) "
+                    "WHERE result='running' AND stage!='merge'"
+                )
+                conn.execute(
+                    "CREATE UNIQUE INDEX IF NOT EXISTS serial_merge ON runs(result) "
+                    "WHERE result='running' AND stage='merge'"
+                )
+                conn.commit()
         finally:
             conn.close()
 

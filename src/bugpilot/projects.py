@@ -341,7 +341,8 @@ def ensure_idle(
     conn: sqlite3.Connection, pid: str, action: str = "变更关联仓库"
 ) -> None:
     if conn.execute(
-        "SELECT 1 FROM runs WHERE project_id=? AND result='running'", (pid,)
+        "SELECT 1 FROM runs WHERE project_id=? AND (result='running' OR (stage='merge' AND result='queued'))",
+        (pid,),
     ).fetchone():
         raise ValueError(f"项目有运行中的任务，请结束后再{action}")
     if conn.execute(

@@ -2,12 +2,13 @@
 
 ## 版本与安装
 
-- `develop` 版本 `0.1.1`，包含外部 AI 助手插件体系（双 `SKILL.md` + HTTP `/api/mcp` 与本机 `bugpilot mcp` stdio、便携包 `--path` 与动态工具发现）、外网网关 `site.mjs` `/api/mcp` 对齐与 `bugpilot site --update`、主分支项目预览（含网页静态预览与非 npm 锁文件提示）、多管理器识别与自适应补齐（含 `.tool-versions` / `mise.toml`、`asdf`/`mise`/`pnpm` Pi 探测、`pnpm`/`yarn` 验证命令）、局域网根证书五端（含 Linux）引导与自有域名联动、`bugpilot clean` 历史工作树/分支清理、管理员非待复测直接关闭、手机端筛选下拉两列优化及个人别名自助修改（`PATCH /api/me`）。
+- `develop` 版本 `0.1.1`，包含外部 AI 助手插件体系（双 `SKILL.md` + HTTP `/api/mcp` 与本机 `bugpilot mcp` stdio、便携包 `--path` 与动态工具发现）、外网网关 `site.mjs` `/api/mcp` 对齐与 `bugpilot site --update`、主分支项目预览（含网页静态预览与非 npm 锁文件提示）、多管理器识别与自适应补齐（含 `.tool-versions` / `mise.toml`、`asdf`/`mise`/`pnpm` Pi 探测、`pnpm`/`yarn` 验证命令）、局域网根证书五端（含 Linux）引导与自有域名联动、`bugpilot clean` 历史工作树/分支清理、管理员非待复测直接关闭与显式合入、本地基线合并与 AI 修复锁/运行槽解耦、手机端筛选下拉两列优化及个人别名自助修改（`PATCH /api/me`）。
 - 本机已完成数据库一致性备份与受管安装升级，`bugpilot doctor` 与前后端检查通过。
 
 ## 在途未提交
 
 - 无。
+- 已收紧 `repair.py` 修复提示词中的 UI 验证与 Playwright 止损边界（小程序、原生端与需登录/引导/多步状态页面以仓库静态/单测/构建检查和 BugPilot 预览复测为准，Playwright 仅限直达网页或仓库自带脚本且最多失败重试 2 次即止损），并同步补充单测与 `docs/REPAIR.md`；待后台运行空闲后升级本机安装并由用户确认提交。
 
 ## 已知风险
 

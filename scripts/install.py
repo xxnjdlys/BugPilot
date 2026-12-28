@@ -21,7 +21,7 @@ import subprocess
 import sys
 import tempfile
 import time
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 
 
 SOURCE = Path(__file__).resolve().parents[1]
@@ -843,22 +843,27 @@ def installation_lock(root):
 @contextmanager
 def idle_worker(root):
     """Exclude scheduled, manual and merge workers through activation and rollback."""
-    with os.fdopen(
-        os.open(
-            root / "worker.lock",
-            os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK,
-            0o600,
-        ),
-        "r+",
-    ) as lock:
-        if not stat.S_ISREG(os.fstat(lock.fileno()).st_mode):
-            raise InstallError("Refusing a non-regular worker.lock")
-        try:
-            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError as exc:
-            raise InstallError(
-                "Worker 正在运行（worker.lock），请等待修复或合入结束后再升级。"
-            ) from exc
+    with ExitStack() as stack:
+        for name, message in (
+            ("worker.lock", "Worker 正在运行（worker.lock），请等待修复结束后再升级。"),
+            ("merge.lock", "合入任务正在运行（merge.lock），请等待合入结束后再升级。"),
+        ):
+            lock = stack.enter_context(
+                os.fdopen(
+                    os.open(
+                        root / name,
+                        os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK,
+                        0o600,
+                    ),
+                    "r+",
+                )
+            )
+            if not stat.S_ISREG(os.fstat(lock.fileno()).st_mode):
+                raise InstallError(f"Refusing a non-regular {name}")
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError as exc:
+                raise InstallError(message) from exc
         yield
 
 

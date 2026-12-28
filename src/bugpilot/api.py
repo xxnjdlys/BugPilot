@@ -326,7 +326,9 @@ def scan_schedule(ctx: Ctx) -> ScanSchedule:
     if os.getenv("BUGPILOT_PREVIEW_ID"):
         raise HTTPException(409, "隔离预览副本内不能读取扫描计划")
     running = bool(
-        ctx.conn.execute("SELECT 1 FROM runs WHERE result='running' LIMIT 1").fetchone()
+        ctx.conn.execute(
+            "SELECT 1 FROM runs WHERE result='running' AND stage!='merge' LIMIT 1"
+        ).fetchone()
     )
     return ScanSchedule(
         next_scan_at=schedule.next_scan_at(ctx.conn, schedule.saved_interval(ctx.conn)),
@@ -1466,7 +1468,7 @@ def transition(
         background_tasks.add_task(notify.wake)
     if merge_id is not None:
         ctx.event(pid, number, "merge", f"本地合并运行 #{merge_id} 已排队")
-        background_tasks.add_task(worker.wake_requests)
+        background_tasks.add_task(worker.wake_merges)
     elif unmerged:
         ctx.event(pid, number, "merge", unmerged)
     if action in {"close", "reopen"}:

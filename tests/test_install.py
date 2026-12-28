@@ -807,6 +807,10 @@ class InstallerTests(unittest.TestCase):
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
             with self.assertRaisesRegex(install.InstallError, "worker.lock"):
                 self.run_installer(source, tools, "upgrade")
+        with (root / "merge.lock").open("a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            with self.assertRaisesRegex(install.InstallError, "merge.lock"):
+                self.run_installer(source, tools, "upgrade")
         for check in ("web_preview_busy", "wechat_busy", "android_busy"):
             with patch.object(install, check, side_effect=[[], [123]]):
                 with self.assertRaisesRegex(install.InstallError, "123"):

@@ -315,7 +315,7 @@ class ApiTest(unittest.TestCase):
         current_id = current["preview"]["acceptance_run_id"]
         self.assertGreater(current_id, first_id)
         self.assertTrue(current["preview"]["merge_on_close"])
-        with patch("bugpilot.worker.wake_requests") as wake:
+        with patch("bugpilot.worker.wake_merges") as wake:
             for action, run_id in (
                 ("close", first_id),
                 ("reopen", first_id),
@@ -428,7 +428,7 @@ class ApiTest(unittest.TestCase):
                     url, json={"action": "close", "expected_run_id": None}
                 )
                 self.assertEqual(denied.status_code, 403, denied.text)
-                with patch("bugpilot.worker.wake_requests") as wake:
+                with patch("bugpilot.worker.wake_merges") as wake:
                     closed = self.admin.post(
                         url,
                         json={
@@ -521,7 +521,7 @@ class ApiTest(unittest.TestCase):
             json={"action": "close", "expected_run_id": acceptance_id, "merge": False},
         )
         self.assertEqual(member_merge.status_code, 403, member_merge.text)
-        with patch("bugpilot.worker.wake_requests") as wake:
+        with patch("bugpilot.worker.wake_merges") as wake:
             closed = self.admin.post(
                 url, json={"action": "close", "expected_run_id": acceptance_id}
             )
@@ -545,7 +545,7 @@ class ApiTest(unittest.TestCase):
                 url2, json={"action": "close", "expected_run_id": None, "merge": True}
             )
             self.assertEqual(blocked.status_code, 409, blocked.text)
-        with patch("bugpilot.worker.wake_requests") as wake:
+        with patch("bugpilot.worker.wake_merges") as wake:
             closed2 = self.admin.post(
                 url2, json={"action": "close", "expected_run_id": None, "merge": True}
             )

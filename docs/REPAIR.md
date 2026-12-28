@@ -22,7 +22,7 @@
   - `bugpilot_report`：Agent 唯一结束方式，参数（`status`、`analysis`、`summary`、`verification`、`subjects`）即报告，`terminate` 阻止后续模型请求。
 - **Seatbelt 策略与环境白名单**：
   - `isolation.bash_profile()` 为尽力而为的 allow-default 策略：拒绝读取 SSH、GPG、云凭据、各 CLI 私有目录（含 `~/.pi` 与 Pi agent 目录）、登录钥匙串、BugPilot 数据根及 `~/.bugpilot/worktrees` 下其他任务目录；祖先目录仅放行 `lstat` 等只读元数据。可写范围仅限当前任务目录、临时 HOME/TMPDIR、`/private/tmp`、`/private/var/tmp`、`/dev`、`~/.bugpilot/cache`、原仓库 `.git` 下的 `objects`、`worktrees`、`refs/heads/bugpilot` 及其日志，以及受信任 Flutter SDK（含 FVM 与独立安装根）下 `bin/cache/{engine.stamp,engine.realm,lockfile}` 三个启动锁与戳记文件（精确 `literal` 匹配，SDK 可执行文件与快照仍只读）。可读系统大部分文件、可联网、可派生子进程。
-  - 环境变量为白名单：临时 `HOME`/`TMPDIR`，不加载用户/系统 Git 配置，无 Git 凭据和 SSH 密钥；各包管理器缓存（`npm_config_cache`、`PIP_CACHE_DIR`、`GOMODCACHE`、`GOCACHE`、`GRADLE_USER_HOME`、`PUB_CACHE`、`CP_HOME_DIR`、`XDG_CACHE_HOME`）指向持久的 `~/.bugpilot/cache/<工具>`（0700，跨轮复用、不进 Git）。暴露只读的 `N_PREFIX`、`PYENV_ROOT`、`SDKMAN_DIR` 与 `FVM_CACHE_PATH`；Flutter 项目自动注入 `PUB_HOSTED_URL`/`FLUTTER_STORAGE_BASE_URL`（官方 `pub.dev` 握手超时且无代理时回退至官方镜像 `pub.flutter-io.cn`），并在临时 `HOME/.config/flutter/settings` 显式锁定匹配的 `JAVA_HOME`（避免 Flutter CLI 误选 Android Studio 自带的高版本 JBR）。`NODE_PATH` 指向全局 `lib/node_modules`，`PLAYWRIGHT_BROWSERS_PATH` 指向服务用户的 `Library/Caches/ms-playwright`；界面截图验证只用 Playwright（自带 `--use-mock-keychain`）。
+  - 环境变量为白名单：临时 `HOME`/`TMPDIR`，不加载用户/系统 Git 配置，无 Git 凭据和 SSH 密钥；各包管理器缓存（`npm_config_cache`、`PIP_CACHE_DIR`、`GOMODCACHE`、`GOCACHE`、`GRADLE_USER_HOME`、`PUB_CACHE`、`CP_HOME_DIR`、`XDG_CACHE_HOME`）指向持久的 `~/.bugpilot/cache/<工具>`（0700，跨轮复用、不进 Git）。暴露只读的 `N_PREFIX`、`PYENV_ROOT`、`SDKMAN_DIR` 与 `FVM_CACHE_PATH`；Flutter 项目自动注入 `PUB_HOSTED_URL`/`FLUTTER_STORAGE_BASE_URL`（官方 `pub.dev` 握手超时且无代理时回退至官方镜像 `pub.flutter-io.cn`），并在临时 `HOME/.config/flutter/settings` 显式锁定匹配的 `JAVA_HOME`（避免 Flutter CLI 误选 Android Studio 自带的高版本 JBR）。`NODE_PATH` 指向全局 `lib/node_modules`，`PLAYWRIGHT_BROWSERS_PATH` 指向服务用户的 `Library/Caches/ms-playwright`；界面截图验证仅限可直接到达的网页或仓库自带浏览器检查（最多尝试 2 次失败即止损，且只用 Playwright，自带 `--use-mock-keychain`），小程序、原生端与需登录/引导/多步状态的页面以仓库静态/单测/构建检查及 BugPilot 预览复测为准。
 - **已接受的残余风险与已知边界**：
   - 文件工具的路径检查与随后读写分两步，沙箱内并发命令若在中间替换为指向外部的软链接仍可能绕过；Pi 与扩展运行在沙箱外（后续可加固为文件工具入沙箱）。
   - 提单、评论、图片与仓库材料均视为不可信数据，仓库约定文件经脱敏筛选后入提示词（非通用防泄漏工具，截图须先脱敏）。
@@ -96,7 +96,7 @@ retest ──提报人二次弹窗确认 close──▶ 项目开关已开且已
 3. 已漂移时要求当前基线为领取基线后代，以 `git merge-tree --write-tree --name-only <tip> <fix>` 预检：冲突、历史倒退或异常转 `manual`；无冲突则用 `commit-tree` 生成双父提交（依次为当前 tip 与原修复 OID），保留原修复提交在基线历史中。
 4. 基线在原仓库检出时先做 `read-tree --dry-run` 只读预检：仅未暂存普通文本草稿阻塞且临时三方合并无冲突时记 `waiting`（不触碰工作区/暂存区/stash）；其他不安全情形转 `manual`。实际应用使用 `merge --ff-only --no-overwrite-ignore`；未检出时以带旧值的 `update-ref` 原子更新；在其他 worktree 检出则转人工。
 5. Git 使用 `_git_env`（忽略用户/系统配置，禁用 hooks/签名/维护/外部传输）；提交消息为 `Merge <修复分支> into <基线> (<项目> #<Bug>)`。只更新本地基线，不推送、不部署、不删除修复分支或原 worktree。
-6. **执行与恢复**：Worker 持 `worker.lock` 后先处理合并队列再处理修复队列（`runs.serial_worker` 保证串行）。新排队任务先执行，`waiting` 任务每次唤醒最多重试一次并重核开关、关闭状态与验收提交（首次等待写时间线，持续阻塞不重复写）；历史 `manual` 不自动重试；心跳过期、关开关或验收变化转 `manual`，Bug 保持 `closed`。
+6. **执行与恢复**：本地基线合并走独立 `merge.lock` 与 `runs.serial_merge`（与 AI 修复的 `worker.lock` / `runs.serial_worker` 解耦，关闭确认后由 `bugpilot run --drain-merges` 立即执行，定时扫描也在 `worker.lock` 之前无阻塞消费合并队列），合入任务之间仍严格全局串行。新排队任务先执行，`waiting` 任务每次唤醒最多重试一次并重核开关、关闭状态与验收提交（首次等待写时间线，持续阻塞不重复写）；历史 `manual` 不自动重试；心跳过期、关开关或验收变化转 `manual`，Bug 保持 `closed`。
 
 ## 可重复检查
 

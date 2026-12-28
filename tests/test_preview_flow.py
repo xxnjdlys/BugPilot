@@ -146,7 +146,7 @@ class PreviewFlowTest(unittest.TestCase):
         )
 
         preview._mark(run["id"], "ready", url="https://192.168.1.20:9443")
-        with patch("bugpilot.worker.wake_requests") as wake_merge:
+        with patch("bugpilot.worker.wake_merges") as wake_merge:
             closed = self.member.post(self.transition, json={"action": "close"})
         self.assertEqual(closed.status_code, 200, closed.text)
         self.assertEqual(closed.json()["status"], "closed")
@@ -172,7 +172,7 @@ class PreviewFlowTest(unittest.TestCase):
     def test_reporter_closes_preview_and_worker_merges_exact_commit(self):
         draft = (self.repo / "pagination.py").read_text()
         preview_id = self.start_ready()
-        with patch("bugpilot.worker.wake_requests") as wake:
+        with patch("bugpilot.worker.wake_merges") as wake:
             closed = self.member.post(self.transition, json={"action": "close"})
         self.assertEqual(closed.status_code, 200, closed.text)
         self.assertEqual(closed.json()["status"], "closed")
@@ -207,7 +207,7 @@ class PreviewFlowTest(unittest.TestCase):
 
     def test_reopen_stops_preview_without_queueing_merge(self):
         self.start_ready()
-        with patch("bugpilot.worker.wake_requests") as wake:
+        with patch("bugpilot.worker.wake_merges") as wake:
             reopened = self.member.post(self.transition, json={"action": "reopen"})
         self.assertEqual(reopened.status_code, 200, reopened.text)
         self.assertEqual(reopened.json()["status"], "pending")

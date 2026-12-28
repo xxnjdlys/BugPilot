@@ -315,7 +315,7 @@ class AcceptanceTest(BuildCase):
             ),
             ("android", package, True),
         )
-        with patch("bugpilot.worker.wake_requests") as wake_merge:
+        with patch("bugpilot.worker.wake_merges") as wake_merge:
             closed = self.act(
                 "close", client=self.member, expected_run_id=package, check=200
             )
