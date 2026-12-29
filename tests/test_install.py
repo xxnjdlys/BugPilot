@@ -51,6 +51,19 @@ class InstallerTests(unittest.TestCase):
         )
         # validate_payload reads __version__ from src/bugpilot/__init__.py.
         (source / "src/bugpilot/__init__.py").write_text('__version__ = "0.1.1"\n')
+        bundle = source / "web/dist/assets/index-fixture1.js"
+        bundle.parent.mkdir(parents=True, exist_ok=True)
+        bundle.write_text("export {}")
+        (source / "web/dist/index.html").write_text(
+            '<script type="module" src="/assets/index-fixture1.js"></script>'
+        )
+        (source / "web/dist/manifest.json").write_text(
+            json.dumps(
+                {
+                    "index.html": {"file": "assets/index-fixture1.js", "isEntry": True},
+                }
+            )
+        )
         return source
 
     def terminal_bin(self, name):
@@ -278,15 +291,114 @@ class InstallerTests(unittest.TestCase):
         with tarfile.open(archive) as tar:
             entries = tar.getmembers()
             paths = {entry.name.split("/", 1)[1] for entry in entries}
-            # release_source() adds src/bugpilot/__init__.py for validate_payload.
+            self.assertIn("src/bugpilot/__init__.py", paths)
             self.assertEqual(
-                paths, set(install.REQUIRED) | {"src/bugpilot/__init__.py"}
+                paths,
+                set(install.REQUIRED) | {"web/dist/assets/index-fixture1.js"},
             )
             self.assertTrue(all(entry.isfile() for entry in entries))
         before = archive.read_bytes()
+        os.utime(source / "src/bugpilot/__init__.py", (120, 120))
+        rebuilt = package.build(source, self.base / "rebuilt.tar.gz")
+        self.assertEqual(rebuilt.read_bytes(), before)
         with self.assertRaisesRegex(install.InstallError, "already exists"):
             package.build(source, archive)
         self.assertEqual(archive.read_bytes(), before)
+
+    def test_package_verifiable_digest_and_no_overwrite_even_on_second_publish_failure(
+        self,
+    ):
+        source = self.release_source()
+        archive = package.build(source, self.base / "demo.tar.gz")
+        sidecar = archive.with_name(archive.name + ".sha256")
+        self.assertEqual(
+            sidecar.read_text(),
+            f"{hashlib.sha256(archive.read_bytes()).hexdigest()}  demo.tar.gz\n",
+        )
+        archive.unlink()
+        sidecar.write_bytes(b"keep")
+        with self.assertRaisesRegex(install.InstallError, "already exists"):
+            package.build(source, archive)
+        self.assertFalse(archive.exists())
+        self.assertEqual(sidecar.read_bytes(), b"keep")
+        sidecar.unlink()
+        link = os.link
+
+        def publish(src, dest):
+            if Path(dest) == sidecar:
+                Path(dest).write_bytes(b"another publisher")
+            link(src, dest)
+
+        with patch("os.link", side_effect=publish), self.assertRaises(FileExistsError):
+            package.build(source, archive)
+        self.assertFalse(archive.exists())
+        self.assertEqual(sidecar.read_bytes(), b"another publisher")
+
+    def test_release_rejects_surplus_files_missing_licenses_and_unsafe_asset_inventory(
+        self,
+    ):
+        source = self.release_source()
+        for rel in (
+            "src/bugpilot/untracked.py",
+            "src/bugpilot/.env",
+            "web/dist/assets/debug-private1.js",
+            "web/dist/extra.json",
+        ):
+            path = source / rel
+            with self.subTest(rel=rel):
+                path.write_text("not a release file")
+                with self.assertRaisesRegex(install.InstallError, "Unexpected"):
+                    package.build(source)
+                path.unlink()
+        for rel in (
+            "LICENSE",
+            "CONTRIBUTING.md",
+            "SECURITY.md",
+            "web/dist/licenses/THIRD-PARTY.md",
+            "web/dist/licenses/LICENSE-NotoSansSC.txt",
+            "requirements.lock",
+            "web/dist/assets/index-fixture1.js",
+        ):
+            with self.subTest(rel=rel):
+                path = source / rel
+                original = path.read_bytes()
+                path.unlink()
+                with self.assertRaisesRegex(install.InstallError, rel):
+                    install.validate_payload(source)
+                path.write_bytes(original)
+        inventory = source / "web/dist/manifest.json"
+        for data in (
+            "[]",
+            "{}",
+            "{",
+            '{"index.html": {"isEntry": true, "file":"../secret.js"}}',
+            '{"index.html":{"file":"assets/.env","isEntry":true}}',
+        ):
+            with self.subTest(data=data):
+                inventory.write_text(data)
+                with self.assertRaisesRegex(install.InstallError, "manifest"):
+                    install.validate_payload(source)
+
+    def test_release_rejects_stale_web_entry_and_hardlinked_inputs(self):
+        source = self.release_source()
+        entry = source / "web/dist/index.html"
+        html = entry.read_text()
+        for invalid in (
+            html.replace("fixture1", "obsolete"),
+            html + '<link rel="stylesheet" href="/assets/index-obsolete.css">',
+        ):
+            with self.subTest(html=invalid):
+                entry.write_text(invalid)
+                with self.assertRaisesRegex(install.InstallError, "index.html"):
+                    install.validate_payload(source)
+        entry.write_text(html)
+        path = self.base / "unrelated"
+        path.write_text("private")
+        asset = source / "web/dist/assets/index-fixture1.js"
+        asset.unlink()
+        asset.hardlink_to(path)
+        with self.assertRaisesRegex(install.InstallError, "index-fixture1.js"):
+            package.build(source)
 
     def test_onboarding_release_example_checks_the_download_before_extraction(self):
         # Exercise the shipped example offline against a real package layout.
@@ -298,8 +410,25 @@ class InstallerTests(unittest.TestCase):
         name = archive.name
         payload = archive.read_bytes()
         assets = [{"name": name}, {"name": name + ".sha256"}]
-        checksum = hashlib.sha256(payload).hexdigest()
-        for case in ("missing", "mismatch", "wrong-name", "downgrade", "valid"):
+        (source / "src/bugpilot/__main__.py").write_text(
+            "from .cli.parser import parser"
+        )
+        absent = package.build(source, self.base / "absent.tar.gz").read_bytes()
+        (source / "src/bugpilot/cli/parser.py").write_text("--expect-registration")
+        split = package.build(source, self.base / "split.tar.gz").read_bytes()
+        # An archive can have a valid digest and name but a different internal version.
+        (source / "src/bugpilot/__init__.py").write_text('__version__ = "0.1.2"\n')
+        other = package.build(source, self.base / "other.tar.gz").read_bytes()
+        for case in (
+            "missing",
+            "mismatch",
+            "wrong-name",
+            "downgrade",
+            "wrong-version",
+            "valid",
+            "split",
+            "no-registration",
+        ):
             with self.subTest(case):
                 dest = self.base / case
                 dest.mkdir()
@@ -307,11 +436,17 @@ class InstallerTests(unittest.TestCase):
                     "tag_name": "v0.1.1",
                     "assets": assets[:1] if case == "missing" else assets,
                 }
+                body = {
+                    "wrong-version": other,
+                    "split": split,
+                    "no-registration": absent,
+                }.get(case, payload)
+                checksum = hashlib.sha256(body).hexdigest()
                 target = "other.tar.gz" if case == "wrong-name" else name
                 responses = [
                     BytesIO(json.dumps(manifest).encode()),
                     BytesIO(f"{checksum}  {target}\n".encode()),
-                    BytesIO(payload + b"x" if case == "mismatch" else payload),
+                    BytesIO(body + b"x" if case == "mismatch" else body),
                 ]
                 with (
                     patch.object(
@@ -321,7 +456,7 @@ class InstallerTests(unittest.TestCase):
                     patch("tempfile.mkdtemp", return_value=str(dest)),
                     redirect_stdout(StringIO()),
                 ):
-                    if case == "valid":
+                    if case in {"valid", "split"}:
                         exec(code, {})
                         self.assertEqual(
                             install.validate_payload(
@@ -333,6 +468,9 @@ class InstallerTests(unittest.TestCase):
                             "/releases/download/v0.1.1/" + name,
                             opened.call_args.args[0],
                         )
+                    elif case == "no-registration":
+                        with self.assertRaisesRegex(SystemExit, "缺少接入能力"):
+                            exec(code, {})
                     else:
                         with self.assertRaises(SystemExit):
                             exec(code, {})

@@ -1,10 +1,13 @@
 """Smoke-test a locally built release in a disposable macOS user directory."""
 
 import argparse
+from contextlib import closing
+import hashlib
 import io
 import json
 import os
 from pathlib import Path
+import shutil
 import sqlite3
 import subprocess
 import sys
@@ -15,6 +18,11 @@ from PIL import Image
 
 
 def verify(archive: Path, directory: Path):
+    with archive.open("rb") as stream:
+        digest = hashlib.file_digest(stream, "sha256").hexdigest()
+    assert archive.with_name(archive.name + ".sha256").read_text() == (
+        f"{digest}  {archive.name}\n"
+    )
     unpack = directory / "unpacked"
     unpack.mkdir()
     with tarfile.open(archive) as package:
@@ -26,6 +34,11 @@ def verify(archive: Path, directory: Path):
             "get-started.md",
             "docs/INSTALL.md",
             "web/dist/index.html",
+            "web/dist/manifest.json",
+            "web/dist/licenses/THIRD-PARTY.md",
+            "web/dist/licenses/LICENSE-NotoSansSC.txt",
+            "LICENSE",
+            "requirements.lock",
             "src/bugpilot/worker.py",
         )
     )
@@ -65,6 +78,34 @@ def verify(archive: Path, directory: Path):
             cwd=directory,
         )
         print(action, run(cli, "--version").strip(), flush=True)
+        python = data / "current/.venv/bin/python"
+        run(python, "-I", "-m", "pip", "--disable-pip-version-check", "check")
+        installed = json.loads(
+            run(
+                python,
+                "-I",
+                "-m",
+                "pip",
+                "--disable-pip-version-check",
+                "list",
+                "--format=json",
+            )
+        )
+
+        def normal(name):
+            return name.split("[", 1)[0].lower().replace("_", "-")
+
+        pins = {}
+        for filename in ("requirements.txt", "requirements.lock"):
+            for line in (source / filename).read_text().splitlines():
+                if line and not line.startswith("#"):
+                    name, version = line.split("==")
+                    pins[normal(name)] = version
+        assert {
+            normal(item["name"]): item["version"]
+            for item in installed
+            if item["name"] != "pip"
+        } == pins
         for name in ("doctor", "inspect", "init"):
             text = run(cli, name, "--help")
             assert "--json" in text
@@ -124,16 +165,19 @@ def verify(archive: Path, directory: Path):
         before == (repo / ".git/config").read_bytes()
         and not run("git", "status", "--porcelain").strip()
     )
-    assert "P0001" in run(cli, "status")
+    status = run(cli, "status")
+    assert "P0001" in status and "数据盘可用空间" in status
+    assert "另行备份" in run(cli, "clean", "--dry-run")
     with Image.open(data / "qr/P0001.png") as qr:
         qr.verify()
     first = (data / "current").resolve()
 
     # The installed backend, not this checkout, must read the same records after upgrade.
-    def api(code, script):
+    def api(code, script, *, home=data, release=data / "current"):
         api_env = env | {
-            "PYTHONPATH": str(data / "current/src"),
-            "BUGPILOT_WEB": str(data / "current/web/dist"),
+            "BUGPILOT_HOME": str(home),
+            "PYTHONPATH": str(release / "src"),
+            "BUGPILOT_WEB": str(release / "web/dist"),
         }
         prelude = """import sys, base64
 from bugpilot.api import create_app
@@ -144,7 +188,7 @@ assert client.get("/").status_code == 200
 path = "/api/projects/P0001/bugs"
 """
         subprocess.run(
-            [data / "current/.venv/bin/python", "-P", "-c", prelude + script],
+            [release / ".venv/bin/python", "-P", "-c", prelude + script],
             input=code,
             env=api_env,
             cwd=directory,
@@ -165,16 +209,72 @@ assert client.post(path+"/1/attachments",files={"file":("sample.png",base64.b64d
 assert client.post(path+"/1/comments",json={"text":"验收"}).status_code == 200
 """,
         )
+    # The installer backs up SQLite. Keep the corresponding files separately.
+    files = directory / "attachment-backup"
+    shutil.copytree(data / "attachments", files)
     install("upgrade")
     assert (data / "current").resolve() != first and first.is_dir()
-    api(
-        secret,
-        """assert client.get(path+"/1").json()["bug"]["description"] == "服务升级后仍应存在"
+    current = (data / "current").resolve().name
+    backup = data / "backups" / current / "bugpilot.sqlite3"
+    manifest = json.loads((backup.parent / "manifest.json").read_text())
+    assert manifest["previous"] == first.name and manifest["candidate"] == current
+    assert not (data / ".upgrade.json").exists()
+    assert backup.stat().st_mode & 0o777 == 0o600
+    with backup.open("rb") as stream:
+        assert hashlib.file_digest(stream, "sha256").hexdigest() == manifest["sha256"]
+    with closing(sqlite3.connect(backup.as_uri() + "?mode=ro", uri=True)) as saved:
+        assert saved.execute("PRAGMA integrity_check").fetchone()[0] == "ok"
+        assert saved.execute("PRAGMA foreign_key_check").fetchall() == []
+        assert (
+            saved.execute(
+                "SELECT value FROM settings WHERE key='db_release'"
+            ).fetchone()[0]
+            == first.name
+        )
+        assert saved.execute("SELECT count(*) FROM attachments").fetchone()[0] == 1
+    verify_data = """assert client.get(path+"/1").json()["bug"]["description"] == "服务升级后仍应存在"
 assert client.get(path+"/1").json()["events"][-1]["text"] == "验收"
 assert client.get("/api/attachments/1").headers["content-type"] == "image/png"
-""",
+assert not client.get("/api/projects/P0001").json()["enabled"]
+"""
+    api(secret, verify_data)
+    # Open a separate copy with the exact pre-upgrade release, never the live database.
+    restored = directory / "restored"
+    restored.mkdir(mode=0o700)
+    shutil.copy2(backup, restored / "bugpilot.sqlite3")
+    shutil.copytree(files, restored / "attachments")
+    api(secret, verify_data, home=restored, release=first)
+    with closing(sqlite3.connect(restored / "bugpilot.sqlite3")) as copy:
+        assert copy.execute("PRAGMA integrity_check").fetchone()[0] == "ok"
+        assert copy.execute("PRAGMA foreign_key_check").fetchall() == []
+        name = copy.execute("SELECT filename FROM attachments WHERE id=1").fetchone()[0]
+        assert (restored / "attachments" / name).read_bytes() == (
+            files / name
+        ).read_bytes()
+    with backup.open("rb") as stream:
+        assert hashlib.file_digest(stream, "sha256").hexdigest() == manifest["sha256"]
+    assert (data / "current").resolve().name == current
+    assert before == (repo / ".git/config").read_bytes()
+    assert not run("git", "status", "--porcelain").strip()
+    print(
+        "isolated restore passed with the original release and separately saved attachments"
     )
-    with sqlite3.connect(data / "bugpilot.sqlite3") as conn:
+    with closing(sqlite3.connect(data / "bugpilot.sqlite3")) as conn:
+        assert (
+            conn.execute("PRAGMA user_version").fetchone()[0] == manifest["to_schema"]
+        )
+        assert (
+            conn.execute(
+                "SELECT value FROM settings WHERE key='db_release'"
+            ).fetchone()[0]
+            == current
+        )
+        assert (
+            conn.execute(
+                "SELECT value FROM settings WHERE key='db_min_version'"
+            ).fetchone()[0]
+            == manifest["minimum_version"]
+        )
         assert conn.execute("SELECT id,enabled FROM projects").fetchall() == [
             ("P0001", 0)
         ]

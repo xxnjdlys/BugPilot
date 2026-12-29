@@ -40,51 +40,86 @@ SERVICE_WRAPPERS = {
 CADDY_CERT = Path("caddy/data/caddy/pki/authorities/local/root.crt")
 # The live config stays in the data root: a rebind rewrites it without a new release.
 CADDYFILE = Path("caddy/Caddyfile")
+# Only these files and assets reachable from Vite's entry point may ship.
 PAYLOAD = (
-    "src/bugpilot",
-    "web/dist",
     "requirements.txt",
+    "requirements.lock",
     "get-started.md",
     "docs/AGENT-PLUGIN.md",
     "docs/INSTALL.md",
     "docs/REPAIR.md",
     "README.md",
+    "CONTRIBUTING.md",
+    "SECURITY.md",
     "LICENSE",
     "scripts/install.py",
     "scripts/package.py",
 )
 REQUIRED = (
-    "src/bugpilot/db.py",
+    *PAYLOAD,
+    "web/dist/index.html",
+    "web/dist/manifest.json",
+    "web/dist/icon.svg",
+    "web/dist/bugpilot-app-icon.png",
+    "web/dist/licenses/THIRD-PARTY.md",
+    "web/dist/licenses/LICENSE-NotoSansSC.txt",
+    "src/bugpilot/__init__.py",
     "src/bugpilot/__main__.py",
-    "src/bugpilot/host.py",
-    "src/bugpilot/mcp_server.py",
     "src/bugpilot/agent_connect.py",
-    "src/bugpilot/plugin_assets/plugin.json",
+    "src/bugpilot/agents.py",
+    "src/bugpilot/api.py",
+    "src/bugpilot/cert.py",
+    "src/bugpilot/cli_ui.py",
+    "src/bugpilot/cli/__init__.py",
+    "src/bugpilot/cli/parser.py",
+    "src/bugpilot/cli/onboarding.py",
+    "src/bugpilot/cli/diagnostics.py",
+    "src/bugpilot/operations.py",
+    "src/bugpilot/project_views.py",
+    "src/bugpilot/attachments.py",
+    "src/bugpilot/lists.py",
+    "src/bugpilot/db.py",
+    "src/bugpilot/detect.py",
+    "src/bugpilot/domain.py",
+    "src/bugpilot/guides.py",
+    "src/bugpilot/host.py",
+    "src/bugpilot/inspect_env.py",
+    "src/bugpilot/isolation.py",
+    "src/bugpilot/mcp_server.py",
+    "src/bugpilot/mergeback.py",
+    "src/bugpilot/models.py",
+    "src/bugpilot/notify.py",
+    "src/bugpilot/pi/bugpilot_guard.ts",
+    "src/bugpilot/pi_agent.py",
     "src/bugpilot/plugin_assets/.claude-plugin/plugin.json",
     "src/bugpilot/plugin_assets/assets/logo.svg",
-    "src/bugpilot/plugin_assets/skills/bugpilot/SKILL.md",
-    "src/bugpilot/plugin_assets/skills/bugpilot-onboard/SKILL.md",
     "src/bugpilot/plugin_assets/bin/bugpilot_mcp_bridge.py",
     "src/bugpilot/plugin_assets/bin/install_plugin.py",
-    "src/bugpilot/guides.py",
-    "src/bugpilot/inspect_env.py",
-    "src/bugpilot/cert.py",
-    "src/bugpilot/domain.py",
-    "src/bugpilot/previews/static.py",
-    "src/bugpilot/previews/ios.py",
+    "src/bugpilot/plugin_assets/plugin.json",
+    "src/bugpilot/plugin_assets/skills/bugpilot-onboard/SKILL.md",
+    "src/bugpilot/plugin_assets/skills/bugpilot/SKILL.md",
+    "src/bugpilot/preview.py",
+    "src/bugpilot/previews/__init__.py",
+    "src/bugpilot/previews/android.py",
+    "src/bugpilot/previews/ci_preview.cjs",
     "src/bugpilot/previews/install_page.py",
-    "web/dist/index.html",
-    "requirements.txt",
-    "get-started.md",
-    "README.md",
-    "LICENSE",
-    "docs/REPAIR.md",
-    "docs/INSTALL.md",
-    "docs/AGENT-PLUGIN.md",
-    "scripts/install.py",
-    "scripts/package.py",
-    # The lock manifest of the WeChat code tool ships with every release.
+    "src/bugpilot/previews/ios.py",
     "src/bugpilot/previews/miniprogram-ci/package-lock.json",
+    "src/bugpilot/previews/miniprogram-ci/package.json",
+    "src/bugpilot/previews/placeholder_qr.py",
+    "src/bugpilot/previews/shared.py",
+    "src/bugpilot/previews/static.py",
+    "src/bugpilot/previews/wechat.py",
+    "src/bugpilot/projects.py",
+    "src/bugpilot/repair.py",
+    "src/bugpilot/runlog.py",
+    "src/bugpilot/schedule.py",
+    "src/bugpilot/security.py",
+    "src/bugpilot/site.example.toml",
+    "src/bugpilot/site.mjs",
+    "src/bugpilot/site.py",
+    "src/bugpilot/tunnel.py",
+    "src/bugpilot/worker.py",
 )
 # A WeChat preview step may keep running after its executor died; services never stop
 # while one is still building, coding or refreshing.
@@ -220,45 +255,89 @@ def release_version(root):
 
 
 def validate_payload(root):
-    for name in REQUIRED:
-        if (root / name).resolve() != root.resolve() / name:
-            raise InstallError(f"Symlinks are not permitted in releases: {name}")
-        if not (root / name).is_file():
-            raise InstallError(
-                f"Release is missing {name}; build web/dist before packaging."
-            )
+    payload_files(root)
     return release_version(root)
 
 
-def payload_files(root):
-    """Allowlist the release files, refusing symlinks (including a symlinked source root entry)."""
-
-    def visit(path):
-        if path.is_symlink():
-            raise InstallError(
-                f"Symlinks are not permitted in releases: {path.relative_to(root)}"
+def web_assets(path):
+    """Follow static and dynamic Vite imports, excluding unrelated build output."""
+    try:
+        manifest = json.loads(path.read_bytes())
+        if manifest["index.html"]["isEntry"] is not True:
+            raise ValueError
+        files, seen = set(), set()
+        pending = ["index.html"]
+        while pending:
+            name = pending.pop()
+            if name in seen:
+                continue
+            seen.add(name)
+            chunk = manifest[name]
+            for key in ("imports", "dynamicImports", "css", "assets"):
+                if not isinstance(chunk.get(key, []), list):
+                    raise ValueError
+            pending.extend(chunk.get("imports", []))
+            pending.extend(chunk.get("dynamicImports", []))
+            files.update(
+                [chunk["file"], *chunk.get("css", []), *chunk.get("assets", [])]
             )
-        if path.is_dir():
-            for child in sorted(path.iterdir()):
-                if child.name not in {
-                    "__pycache__",
-                    ".DS_Store",
-                } and child.suffix not in {".pyc", ".pyo"}:
-                    yield from visit(child)
-        elif path.is_file():
-            yield path.relative_to(root)
-        else:
-            raise InstallError(f"Not a regular release file: {path.relative_to(root)}")
-
-    for name in PAYLOAD:
-        path = root / name
         if any(
-            (root / parent).is_symlink()
-            for parent in Path(name).parents
-            if parent != Path(".")
-        ):
-            raise InstallError(f"Symlinked parent directory in release: {name}")
-        yield from visit(path)
+            not re.fullmatch(
+                r"assets/[A-Za-z0-9_.~-]+-[A-Za-z0-9_-]{8}\.(js|css|woff2)", name
+            )
+            for name in files
+        ) or any(chunk["file"] not in files for chunk in manifest.values()):
+            raise ValueError
+    except (KeyError, AttributeError, TypeError, ValueError, RecursionError) as exc:
+        raise InstallError(
+            "Invalid web/dist/manifest.json; rebuild the web app."
+        ) from exc
+    # An interrupted build can leave the previous SPA shell beside a new manifest.
+    html = path.with_name("index.html").read_text(encoding="utf-8")
+    links = re.findall(r"""(?:src|href)=["']/(assets/[^"']+)["']""", html)
+    entry = manifest["index.html"]["file"]
+    if not entry.endswith(".js") or entry not in links or not files.issuperset(links):
+        raise InstallError("Stale web/dist/index.html; rebuild the web app.")
+    return {f"web/dist/{name}" for name in files}
+
+
+def payload_files(root):
+    """Require regular, non-redirected inputs and reject unlisted runtime files."""
+
+    def check_file(name):
+        path = root / name
+        if path.resolve() != root / name or path.is_symlink():
+            raise InstallError(f"Symlinks are not permitted in releases: {name}")
+        if not path.is_file() or not path.stat().st_size:
+            raise InstallError(
+                f"Release is missing {name}; build web/dist before packaging."
+            )
+        if path.stat().st_nlink != 1:
+            raise InstallError(f"Hard links are not permitted in releases: {name}")
+
+    root = root.resolve()
+    for name in REQUIRED:
+        check_file(name)
+    assets = web_assets(root / "web/dist/manifest.json")
+    for name in assets:
+        check_file(name)
+    allowed = set(REQUIRED) | assets
+    # Ignore ordinary source-tree caches, never ship them or descend into links.
+    for base in ("src/bugpilot", "web/dist"):
+        for parent, folders, files in (root / base).walk():
+            for name in (*folders, *files):
+                path = parent / name
+                if path.is_symlink():
+                    raise InstallError(
+                        f"Symlinks are not permitted in releases: {path.relative_to(root)}"
+                    )
+            if base == "src/bugpilot" and "__pycache__" in folders:
+                folders.remove("__pycache__")
+            for name in files:
+                relative = (parent / name).relative_to(root).as_posix()
+                if relative not in allowed and name != ".DS_Store":
+                    raise InstallError(f"Unexpected release file: {relative}")
+    return [Path(name) for name in sorted(allowed)]
 
 
 def runtime_path(user, saved=None):
@@ -1310,6 +1389,8 @@ def stage(
                 "install",
                 "-r",
                 release / "requirements.txt",
+                "-c",
+                release / "requirements.lock",
             ],
             "Dependency installation failed; check the release requirements and your package index access",
             timeout=600,

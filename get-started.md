@@ -125,9 +125,10 @@
 
 ## 附录：下载并校验发行包
 
-仅在第 2 步选择 GitHub Release 时使用。在临时目录用 `python3.13 -I - "$installed"` 从标准输入运行。`installed` 取核实的本机数字版本（如 `0.1.1`），仅首次安装传空字符串。仅接受同一 Release 的唯一一对资产。摘要校验用于检查完整性，还需确认发布者可信。成功后以打印的目录为发行根，继续第 2 步的预演。
+仅在第 2 步选择 GitHub Release 时使用。在临时目录用 `python3.13 -I - "$installed"` 从标准输入运行。`installed` 取核实的本机数字版本（如 `0.1.1`），仅首次安装传空字符串。仅接受同一 Release 的唯一一对资产。本开发分支的示例要求新版发行清单。已发布版本请使用对应版本指南，旧包缺文件时停止，不要把开发分支的文件补入旧包。摘要校验用于检查完整性，还需确认发布者可信。成功后以打印的目录为发行根，继续第 2 步的预演。
 
 ```python
+import ast
 import hashlib
 import json
 import os
@@ -177,18 +178,34 @@ with archive.open("rb") as f:
         raise SystemExit("SHA-256 校验失败")
 prefix = name.removesuffix(".tar.gz")
 with tarfile.open(archive, "r:gz") as package:
+    paths = set()
     for member in package:
         if not member.isfile() or not member.name.startswith(prefix + "/") or ".." in Path(member.name).parts:
             raise SystemExit("发行包包含异常路径或文件类型")
+        if member.name in paths or member.name != Path(member.name).as_posix():
+            raise SystemExit("发行包包含重复或非标准路径")
+        paths.add(member.name)
+    init = prefix + "/src/bugpilot/__init__.py"
+    if init not in paths or package.getmember(init).size > 65536:
+        raise SystemExit("发行包版本信息异常")
+    tree = ast.parse(package.extractfile(init).read())
+    versions = [node.value.value for node in tree.body
+                if isinstance(node, ast.Assign) and isinstance(node.value, ast.Constant)
+                and any(isinstance(t, ast.Name) and t.id == "__version__" for t in node.targets)]
+    if versions != [tag.removeprefix("v")]:
+        raise SystemExit("包内版本与发行标签不一致")
     package.extractall(dest, filter="data")
 pkgdir = dest / prefix
 for relative in ("scripts/install.py", "get-started.md", "docs/INSTALL.md", "src/bugpilot/host.py",
+                 "src/bugpilot/__main__.py",
                  "src/bugpilot/mcp_server.py", "src/bugpilot/agent_connect.py",
                  "src/bugpilot/plugin_assets/plugin.json",
                  "src/bugpilot/guides.py", "src/bugpilot/inspect_env.py", "src/bugpilot/cert.py",
                  "src/bugpilot/domain.py", "src/bugpilot/previews/static.py",
                  "src/bugpilot/previews/ios.py", "src/bugpilot/previews/install_page.py",
-                 "web/dist/index.html"):
+                 "LICENSE", "requirements.txt", "requirements.lock", "SECURITY.md", "CONTRIBUTING.md",
+                 "web/dist/manifest.json", "web/dist/licenses/THIRD-PARTY.md",
+                 "web/dist/licenses/LICENSE-NotoSansSC.txt", "web/dist/index.html"):
     if not (pkgdir / relative).is_file():
         raise SystemExit("缺少必要文件或版本过旧")
 cli = pkgdir / "src/bugpilot"

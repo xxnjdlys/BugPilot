@@ -3,7 +3,11 @@ import { defineConfig } from 'vitest/config'
 
 export default defineConfig({
   plugins: [vue()],
-  build: { license: { fileName: 'licenses/THIRD-PARTY.md' } },
+  build: {
+    emptyOutDir: true,
+    manifest: 'manifest.json',
+    license: { fileName: 'licenses/THIRD-PARTY.md' },
+  },
   server: {
     // 显式绑 IPv4 回环：localhost 在本机先解析为 ::1，vite 只绑 ::1 时
     // 127.0.0.1 连不上。后端防护对 127.0.0.1 与 localhost 同等放行。

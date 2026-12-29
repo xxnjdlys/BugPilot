@@ -1,8 +1,12 @@
 # BugPilot
 
-在一台常驻登录的 Mac 上管理多个 Git 项目的 Bug。成员用手机或浏览器提报，Pi 在独立工作树里修复并做本地提交。人工复测后确认关闭，是否合入本地主分支由项目设置决定。BugPilot 不会自动推送或部署。
+在一台常驻登录的 Mac 上管理多个 Git 项目的 Bug。成员用手机或浏览器提报，Pi 在独立工作树里修复并做本地提交。提报成员复测确认后，满足条件的修复按项目设置合入本地基线。管理员关闭时默认不合入，可逐单选择。BugPilot 不会自动推送或部署。
+
+自动修复需要可用的 Pi、模型授权与 macOS Seatbelt。项目授权后，问题、评论、截图、开发规范和必要的源码片段可能发送给所选模型服务商。仅登记允许这样处理的仓库。
 
 ## 用 AI 引导安装
+
+稳定版使用 `master` 的指南与对应的 [Release](https://github.com/xxnjdlys/BugPilot/releases)。开发版 `develop` 可能包含同版本号的新能力，请按当前源码的[交互指南](get-started.md)和[安装说明](docs/INSTALL.md)操作。
 
 把下面的话复制给 Antigravity、DSH、Codex 或 Claude Code：
 
@@ -18,7 +22,7 @@
 
 1. **安装一次。** 在 macOS 桌面会话中按[准备和安装](docs/INSTALL.md#准备和安装)选择发行包或源码。安装器不改动 `~/.zshrc`；若 `~/.local/bin` 尚未加入 `PATH`，可按安装完成提示在当前终端或 `~/.zshrc` 中追加 `export PATH="$HOME/.local/bin:$PATH"`，或直接使用 `"$HOME/.local/bin/bugpilot"`（下文简写为 `bugpilot`）。核对体检中的本机 API 和 HTTPS。
 2. **登录本机与模型。** 首次使用按[管理员登录](docs/INSTALL.md#管理员登录)运行 `bugpilot admin-code` 获取管理员邀请码，打开本机 HTTP 地址（默认 `http://127.0.0.1:18761`）登录，无需安装证书。若 Pi 未就绪，按 [Agents](docs/INSTALL.md#agents) 完成 `pi auth login` 与 `bugpilot agents refresh`。
-3. **一站式接入项目。** 进入有本地提交的独立 Git 仓库或其目标子目录，在交互终端直接运行 `bugpilot init`（也可直接传目录参数 `bugpilot init /path/to/repo`）：向导会先校验仓库 Git 基线，再依次自动检查服务、管理员码与多栈 SDK（原生复用 `n`/`nvm`/`fnm`/`Volta`/`mise`/`asdf`、`pyenv`/Homebrew/`uv`、`SDKMAN`/Homebrew JDK、`FVM`/独立 Flutter SDK、`GVM`/Homebrew Go，无需切换已有版本管理器），确认主分支与访问范围，自动探测项目的自动化测试命令（不向业务仓库写文件，可在隔离沙箱中实测跑通并预热缓存），按识别到的技术栈串联完成签名识别与构建预览绑定，并一键开启「修复后自动构建 / 出码」与「复测确认后自动合入」。也可先只读体检再进入向导：
+3. **一站式接入项目。** 进入有本地提交的独立 Git 仓库或其目标子目录，在交互终端直接运行 `bugpilot init`（也可直接传目录参数 `bugpilot init /path/to/repo`）：向导会先校验仓库 Git 基线，再依次自动检查服务、管理员码与多栈 SDK（原生复用 `n`/`nvm`/`fnm`/`Volta`/`mise`/`asdf`、`pyenv`/Homebrew/`uv`、`SDKMAN`/Homebrew JDK、`FVM`/独立 Flutter SDK、`GVM`/Homebrew Go，无需切换已有版本管理器），确认主分支与访问范围，自动探测项目的自动化测试命令（不向业务仓库写文件，可在隔离沙箱中实测跑通并预热缓存），经同意后识别签名并登记预览，分别选择是否开启「修复后自动构建 / 出码」与「复测确认后自动合入」。新授权默认关闭，按 Esc 可取消当前操作。也可先只读体检再进入向导：
 
 ```sh
 "$HOME/.local/bin/bugpilot" inspect .
@@ -31,13 +35,13 @@
 
 ### 第一次提报与复测
 
-只需填写描述，截图请先脱敏，最多 8 张静态 PNG/JPEG/WebP，每张不超过 10 MiB 和 2400 万像素。附图传完才会排队。管理员可在项目页点「立即运行」或等待定时扫描。在「运行记录」查看结果。「已修改」表示修复分支已有提交，仍需核对改动。管理员启动隔离预览或准备测试版本并点「发布复测」，提报人或管理员复测后选择打回或确认关闭。新项目默认关闭自动合入，开启条件见[修复与合入](docs/REPAIR.md)。也可以按[外部 AI 助手操作手册](docs/AGENT-PLUGIN.md)将插件接入 Z Code、MiniMax Code、Kimi Code、Antigravity、Claude Code 等客户端，直接在日常对话里提报截图、唤醒后台修复与确认关闭。
+只需填写描述，截图请先脱敏，最多 8 张静态 PNG/JPEG/WebP，每张不超过 10 MiB 和 2400 万像素。带图问题在截图上传完并重新排队后才会进入待处理。排队失败可直接重试排队。管理员可在项目页点「立即请求修复」或等待定时扫描。请求入队后需要等待后台执行。在「运行记录」查看结果。「已修改」表示修复分支已有提交，仍需核对改动。管理员启动隔离预览或准备测试版本并点「发布复测」，提报人或管理员复测后选择打回或确认关闭。新项目默认关闭自动合入。管理员关闭问题时，只有明确选择合入才会入队。若因本地改动等待，管理员可在问题详情取消等待。适用条件见[修复与合入](docs/REPAIR.md)。也可以按[外部 AI 助手操作手册](docs/AGENT-PLUGIN.md)将插件接入 Z Code、MiniMax Code、Kimi Code、Antigravity、Claude Code 等客户端，直接在日常对话里提报截图、唤醒后台修复与确认关闭。
 
 ### 邀请成员
 
 在 **设置 → 团队成员** 添加成员、填写邮箱并勾选项目，生成邀请后私下发送。已有成员用「添加授权」。单个项目也可从「项目设置 → 成员与邀请」邀请。不填邮箱时仅限局域网。同邮箱复用身份，旧版合并重复身份后请重新分发保留的邀请码。
 
-可在设置里复制或重置邀请码，重置会使该成员退出登录。移除成员会撤销全部项目访问，历史提报人记录保留。外网用户还需通过邮箱验证，详见[开放项目与验证](docs/INSTALL.md#5-开放一个项目并验证)。只收集问题时，先暂停该项目的自动修复。
+可在设置里复制或重置邀请码，重置会使该成员退出登录。在项目中移除成员只收回该项目权限，在团队中移除成员会收回全部项目权限。系统保留历史提报记录，并撤销该成员为相应项目签发的免登安装和 OTA 链接。外网用户还需通过邮箱验证，详见[开放项目与验证](docs/INSTALL.md#5-开放一个项目并验证)。只收集问题时，先暂停该项目的自动修复。
 
 ## 命令速查
 
@@ -48,18 +52,18 @@
 | 查看项目和当前状态 | `bugpilot projects`、`bugpilot status` |
 | 查看、保存规范与沙箱测试验证 | `bugpilot guide show`、`bugpilot guide set`、`bugpilot guide verify` |
 | 打开项目或指定入口 | `bugpilot open`、`bugpilot open --entry lan`、`bugpilot open --entry external` |
-| 暂停、重新检查后恢复、立即执行 | `bugpilot pause`、`bugpilot resume`、`bugpilot run` |
+| 暂停、重新检查后恢复、执行修复与全局待合入任务 | `bugpilot pause`、`bugpilot resume`、`bugpilot run` |
 | 从 BugPilot 移除项目 | `bugpilot remove`、`bugpilot remove <项目编号>` |
 | 清理已关闭问题的历史隔离工作树（可选已合入分支） | `bugpilot clean --dry-run`、`bugpilot clean`、`bugpilot clean --branches` |
 | 查看运行日志、检查服务 | `bugpilot log -i`、`bugpilot doctor -v` |
 | 局域网根证书（扫码引导、导出、本机信任） | `bugpilot cert`、`bugpilot cert export`、`bugpilot cert trust-mac` |
-| 自有局域网域名真证书（阿里云 / Cloudflare） | `bugpilot domain set`、`bugpilot domain show`、`bugpilot domain renew` |
+| 为局域网域名配置受信任的 HTTPS 证书（阿里云 / Cloudflare） | `bugpilot domain set`、`bugpilot domain show`、`bugpilot domain renew` |
 | 预览配置向导（网页 / 微信 / Android / iOS） | `bugpilot static-preview set`、`bugpilot wechat set`、`bugpilot android set`、`bugpilot ios set` |
 | 同步本机 AI 助手插件 / 导出跨电脑插件包 | `bugpilot connect`、`bugpilot connect list`、`bugpilot connect export` |
 | 刷新模型目录 | `bugpilot agents refresh` |
 | 管理本机服务 | `bugpilot start`、`bugpilot restart`、`bugpilot stop` |
 
-已有项目无需重复登记。更改主分支可在「项目设置」操作。管理员可在工作台或本机终端（`bugpilot remove`）二次确认移除项目，运行中任务或未完成的预览构建会阻止删除。移除项目只清理 BugPilot 本机登记与受管产物，不会清理或改动业务仓库、修复分支和工作树；长期使用后如需释放已关闭问题的历史隔离工作树磁盘空间，可运行 `bugpilot clean --dry-run` 预览后确认清理。
+已有项目无需重复登记。再次运行 `bugpilot init` 可先查看状态并继续配置。脚本更新时省略分支选项会保留设置，`--default-branch` 恢复各仓库自动选择。更改主分支可在「项目设置」操作。管理员可在工作台或本机终端（`bugpilot remove`）二次确认移除项目，运行中任务或未完成的预览构建会阻止删除。移除项目只清理 BugPilot 本机登记与受管产物，不会清理或改动业务仓库、修复分支和工作树；长期使用后如需释放已关闭问题的历史隔离工作树磁盘空间，可运行 `bugpilot clean --dry-run` 预览后确认清理。
 
 ## 按需配置
 
@@ -71,6 +75,7 @@
 | 管理模型、扫描间隔和通知 | [Agents](docs/INSTALL.md#agents) · [企业微信与企业邮箱](docs/INSTALL.md#可选企业微信与企业邮箱通知) |
 | 集成到外部 AI 助手（Plugin / Skill / MCP） | [手把手接入与对话手册](docs/AGENT-PLUGIN.md) · [安装与参数说明](docs/INSTALL.md#可选接入外部-ai-助手plugin--skill--mcp) |
 | 多仓关联与非交互 CLI | [自动化接入](docs/INSTALL.md#自动化接入) |
+| 盘点占用、备份和迁移 | [存储盘点与换机](docs/INSTALL.md#存储盘点与换机) |
 | 排查启动失败或更新服务 | [后台服务](docs/INSTALL.md#后台服务) · [升级、恢复和停用](docs/INSTALL.md#升级恢复和停用) |
 
 ## 从源码维护
@@ -79,9 +84,8 @@
 
 ```sh
 python -m venv .venv
-.venv/bin/python -m pip install -r requirements.txt
+.venv/bin/python -m pip install -r requirements.txt -c requirements.lock
 npm --prefix web ci
-npm --prefix web run generate
 npm --prefix web run check
 npm --prefix web run build
 PYTHONPATH=src .venv/bin/python -m unittest discover -s tests
@@ -90,9 +94,15 @@ ruff format --check
 node --test tests/site.test.mjs
 ```
 
+仅在接口变更时先运行 `npm --prefix web run generate`。
+
 `check` 涵盖 OpenAPI 一致性、ESLint、Prettier、严格 `vue-tsc` 和 Vitest。普通 Python 测试不调用真实模型；显式设置 `BUGPILOT_LIVE_TEST=1` 才消耗真实额度。浏览器验收需本机 Playwright 与 Chromium：`NODE_PATH=$(npm root -g) PYTHONPATH=src .venv/bin/python tests/browser.py --screenshots "$(mktemp -d)/browser"`（加 `--live` 请求真实模型）。在 `launchd` 环境下验证一次性任务请用 `env -i HOME=… PATH=…` 或带 `LaunchOnlyOnce` 的临时 plist，**不要用 `launchctl submit` 跑一次性 `--live` 测试**（进程退出会自动重启，重复消耗额度）。
 
-**用 BugPilot 修 BugPilot 自身（自举）**：小步提报、写清验收标准，UI 问题附截图；看过 diff 再合并，重要功能合并后补跑 `tests/browser.py`。安全禁区文件清单见仓库 `AGENTS.md`，由人工主导。更新本机服务前请看[打包](docs/INSTALL.md#从源码打包)和[升级](docs/INSTALL.md#升级恢复和停用)说明。
+**用 BugPilot 修 BugPilot 自身（自举）**：小步提报、写清验收标准，UI 问题附截图；看过 diff 再合并，重要功能合并后补跑 `tests/browser.py`。禁区以 `src/bugpilot/repair.py` 的 `_PROTECTED` 为准，协作约定见源码根目录 `AGENTS.md`，由人工主导。更新本机服务前请看[打包](docs/INSTALL.md#从源码打包)和[升级](docs/INSTALL.md#升级恢复和停用)说明。
+
+## 参与和安全反馈
+
+请先阅读[贡献指南](CONTRIBUTING.md)。发现敏感信息或权限、隔离问题，请按[安全反馈](SECURITY.md)私下报告。
 
 ## 许可证
 

@@ -2,6 +2,8 @@
 """Create a macOS BugPilot distribution from an already built SPA."""
 
 import argparse
+import gzip
+import hashlib
 import os
 from pathlib import Path
 import sys
@@ -18,19 +20,27 @@ def build(root, output=None):
     version = validate_payload(root)
     release = f"bugpilot-{version}-macos"
     output = Path(output) if output else root / "dist" / f"{release}.tar.gz"
-    if not output.name.endswith(".tar.gz"):
+    if not output.name.endswith(".tar.gz") or any(c in output.name for c in "\n\r\\"):
         raise InstallError("The package filename must end with .tar.gz.")
     files = tuple(payload_files(root))
     output.parent.mkdir(parents=True, exist_ok=True)
-    if os.path.lexists(output):
-        raise InstallError(
-            f"Package already exists; choose a new --output path: {output}"
-        )
+    sidecar = output.with_name(output.name + ".sha256")
+    for path in (output, sidecar):
+        if os.path.lexists(path):
+            raise InstallError(
+                f"Package already exists; choose a new --output path: {path}"
+            )
     with tempfile.TemporaryDirectory(
         prefix=".bugpilot-package-", dir=output.parent
     ) as directory:
         archive = Path(directory) / "release.tar.gz"
-        with tarfile.open(archive, "w:gz") as tar:
+        with (
+            archive.open("wb") as stream,
+            gzip.GzipFile(
+                filename="", fileobj=stream, mode="wb", mtime=0
+            ) as compressed,
+            tarfile.open(fileobj=compressed, mode="w") as tar,
+        ):
             for relative in files:
                 source = root / relative
                 entry = tar.gettarinfo(str(source), f"{release}/{relative.as_posix()}")
@@ -39,10 +49,21 @@ def build(root, output=None):
                 entry.uid = entry.gid = 0
                 entry.uname = entry.gname = ""
                 entry.mode = 0o644
+                entry.mtime = 0
                 with source.open("rb") as stream:
                     tar.addfile(entry, stream)
-        # Publish atomically without overwriting another release, even if it was created during the build.
+        with archive.open("rb") as stream:
+            digest = hashlib.file_digest(stream, "sha256").hexdigest()
+        checksum = Path(directory) / "release.sha256"
+        checksum.write_text(f"{digest}  {output.name}\n", encoding="utf-8")
+        # Do not overwrite another publisher's file even during the final two links.
         os.link(archive, output)
+        try:
+            os.link(checksum, sidecar)
+        except (OSError, KeyboardInterrupt):
+            if output.exists() and output.samefile(archive):
+                output.unlink()
+            raise
     return output.resolve()
 
 
