@@ -14,7 +14,7 @@ function toast() {
   return document.body.querySelector<HTMLElement>('.toast-region .toast')
 }
 
-describe('立即运行', () => {
+describe('立即请求修复', () => {
   it('项目暂停或有阻塞项时禁用，并说明原因', async () => {
     const post = vi.spyOn(api, 'POST')
     const paused = mount(ManualRunButton, { props: { project: { ...project, enabled: false } } })
@@ -44,7 +44,7 @@ describe('立即运行', () => {
       global: { plugins: [router] },
     })
     const button = view.get('button')
-    expect(button.text()).toContain('立即运行')
+    expect(button.text()).toContain('立即请求修复')
     void button.trigger('click')
     void button.trigger('click')
     await flushPromises()
@@ -52,10 +52,10 @@ describe('立即运行', () => {
     expect(post).toHaveBeenCalledWith('/api/projects/{pid}/run', {
       params: { path: { pid: project.id } },
     })
-    expect(toast()?.textContent).toBe('已加入手动运行队列。')
+    expect(toast()?.textContent).toBe('修复请求已排队，请等待执行。')
     expect(toast()?.classList).toContain('toast-info')
     expect(document.body.querySelector('.toast-region')?.getAttribute('aria-live')).toBe('polite')
-    expect(view.element.textContent).not.toContain('已加入手动运行队列')
+    expect(view.element.textContent).not.toContain('修复请求已排队，请等待执行')
     expect(view.find('.manual-run-message').exists()).toBe(false)
     expect(view.get('button').attributes('disabled')).toBeUndefined()
     view.unmount()
@@ -76,7 +76,7 @@ describe('立即运行', () => {
     expect(toast()?.classList).toContain('toast-error')
     expect(view.element.textContent).not.toContain('没有待处理的 Bug')
     expect(view.find('.manual-run-message').exists()).toBe(false)
-    expect(view.text()).not.toContain('已加入手动运行队列')
+    expect(view.text()).not.toContain('修复请求已排队，请等待执行')
     view.unmount()
   })
 
@@ -96,7 +96,7 @@ describe('立即运行', () => {
         global: { plugins: [pinia, router], stubs: { RouterView: true } },
       })
       await flushPromises()
-      expect(view.findAll('button').some((button) => button.text().includes('立即运行'))).toBe(
+      expect(view.findAll('button').some((button) => button.text().includes('立即请求修复'))).toBe(
         expected,
       )
       view.unmount()

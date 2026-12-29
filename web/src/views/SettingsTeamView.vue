@@ -1,6 +1,15 @@
 <script setup lang="ts">
 import { Copy, UserPlus, Users, X } from 'lucide-vue-next'
-import { computed, nextTick, ref, shallowRef, useTemplateRef, watch } from 'vue'
+import {
+  computed,
+  nextTick,
+  onBeforeUnmount,
+  onMounted,
+  ref,
+  shallowRef,
+  useTemplateRef,
+  watch,
+} from 'vue'
 import { api, checked, errorText } from '../api'
 import type { Project, TeamMember } from '../api'
 import type { components } from '../schema'
@@ -65,10 +74,29 @@ function hintAdminCode() {
 }
 
 /* 复制邀请码：一步复制到剪贴板，不先展开显示 */
-const copying = shallowRef<number>()
+const copying = shallowRef(false)
+let generation = 0
+const manualCopy = shallowRef<{ id: number; code: string }>()
+function hideCode() {
+  generation++
+  manualCopy.value = undefined
+  copying.value = false
+  code.value = ''
+}
+function hideWhenInactive() {
+  if (document.hidden) hideCode()
+}
+onMounted(() => document.addEventListener('visibilitychange', hideWhenInactive))
+onBeforeUnmount(() => {
+  document.removeEventListener('visibilitychange', hideWhenInactive)
+  hideCode()
+})
+watch([admin, keyword, filterPid], hideCode)
 async function copyCode(member: TeamMember) {
-  if (copying.value !== undefined) return
-  copying.value = member.id
+  if (copying.value) return
+  manualCopy.value = undefined
+  const request = generation
+  copying.value = true
   try {
     const data = await checked(
       api.GET('/api/team/members/{uid}/code', {
@@ -76,16 +104,22 @@ async function copyCode(member: TeamMember) {
         signal: AbortSignal.timeout(25_000),
       }),
     )
+    if (request !== generation) return
     if (!data.code) {
       toast.show(`${member.name} 的邀请码需重置后才能复制。`, 'error')
       return
     }
     const ok = await copyText(data.code)
-    toast.show(ok ? `已复制 ${member.name} 的邀请码。` : `无法访问剪贴板，邀请码：${data.code}`)
+    if (request !== generation) return
+    if (!ok) manualCopy.value = { id: member.id, code: data.code }
+    toast.show(
+      ok ? `已复制 ${member.name} 的邀请码。` : '无法访问剪贴板，请在该成员下方手动复制邀请码。',
+      ok ? 'info' : 'error',
+    )
   } catch (err) {
-    toast.show(errorText(err), 'error')
+    if (request === generation) toast.show(errorText(err), 'error')
   } finally {
-    copying.value = undefined
+    if (request === generation) copying.value = false
   }
 }
 
@@ -97,6 +131,7 @@ const resetting = shallowRef<TeamMember>()
 let dialogTrigger: HTMLButtonElement | undefined
 
 function askRemove(member: TeamMember, event: MouseEvent) {
+  hideCode()
   resetting.value = undefined
   revoke.error.value = ''
   dialogTrigger = event.currentTarget instanceof HTMLButtonElement ? event.currentTarget : undefined
@@ -124,6 +159,7 @@ function removeMember() {
   })
 }
 function askReset(member: TeamMember, event: MouseEvent) {
+  hideCode()
   selection.value = undefined
   reset.error.value = ''
   dialogTrigger = event.currentTarget instanceof HTMLButtonElement ? event.currentTarget : undefined
@@ -150,6 +186,7 @@ const granting = shallowRef<TeamMember>()
 const grantPicked = ref<string[]>([])
 
 function openGrants(member: TeamMember) {
+  hideCode()
   grant.error.value = ''
   granting.value = member
   grantPicked.value = [...member.projects]
@@ -195,10 +232,10 @@ const hasEmail = shallowRef(false)
 const emailPattern = /^[^\s@]+@[^\s@]+\.[^\s@]+$/
 
 function openInvite(event: MouseEvent) {
+  hideCode()
   dialogTrigger = event.currentTarget instanceof HTMLButtonElement ? event.currentTarget : undefined
   invite.error.value = ''
   validation.value = ''
-  code.value = ''
   inviteName.value = ''
   inviteEmail.value = ''
   picked.value = []
@@ -212,6 +249,7 @@ watch(inviting, async (open) => {
 })
 function closeInvite() {
   if (invite.pending.value) return
+  code.value = ''
   drawer.value?.close()
   inviting.value = false
   dialogTrigger?.focus()
@@ -229,6 +267,7 @@ function createInvite() {
           ? '请至少选择一个可访问的项目。'
           : ''
   if (validation.value) return
+  const request = generation
   void invite.run(async () => {
     const data = await checked(
       api.POST('/api/team/members', {
@@ -236,6 +275,11 @@ function createInvite() {
         signal: AbortSignal.timeout(25_000),
       }),
     )
+    if (request !== generation) {
+      members.reload()
+      toast.show('成员已添加，请在成员列表中复制邀请码。')
+      return
+    }
     code.value = data.code
     accessSync.value = data.access_sync
     codeOwner.value = who
@@ -347,7 +391,7 @@ async function copyInvite() {
                 class="button button-minimal"
                 type="button"
                 :aria-label="`复制 ${member.name} 的邀请码`"
-                :disabled="copying !== undefined"
+                :disabled="copying"
                 @click="copyCode(member)"
               >
                 复制邀请码
@@ -371,6 +415,17 @@ async function copyInvite() {
                 @click="askRemove(member, $event)"
               >
                 移除
+              </button>
+            </div>
+            <div v-if="manualCopy?.id === member.id" class="inline-actions manual-copy">
+              <input
+                class="input mono"
+                readonly
+                :aria-label="`${member.name} 的邀请码`"
+                :value="manualCopy.code"
+              />
+              <button type="button" class="button button-minimal" @click="hideCode">
+                隐藏邀请码
               </button>
             </div>
           </li>
@@ -782,6 +837,13 @@ async function copyInvite() {
   margin: -2px -8px -6px -8px;
   padding: 2px 8px 6px 8px;
   overflow-y: auto;
+}
+.manual-copy {
+  grid-column: 1 / -1;
+}
+.manual-copy .input {
+  flex: 1;
+  min-width: 0;
 }
 .invite-code {
   padding: 16px;

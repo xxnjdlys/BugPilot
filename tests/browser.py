@@ -68,6 +68,12 @@ def main():
         projects.register(
             case.fixture("service"), [], "消息服务 · 验收", allow_model_data=True
         )
+        if not args.live:
+            # 项目预览只列出匹配的端。仅在临时样例中补齐三端识别标记。
+            (case.repo / "project.config.json").write_text("{}")
+            (case.repo / "android/app").mkdir(parents=True)
+            (case.repo / "ios").mkdir()
+            (case.repo / "ios/Podfile").touch()
         case.submit(0, "/api/projects/P0002/bugs", "支付确认页必须由产品审核")
         assert worker.run("P0002")[0]["result"] == "manual"
 
@@ -99,6 +105,23 @@ def main():
                     ("分页组件关闭弹窗回归样例",),
                 ).rowcount
                 assert inserted == 1
+
+        def seed_pagination():
+            with db.connect(write=True) as conn:
+                stamp = "2025-01-01T00:00:00Z"
+                for number in range(100, 152):
+                    conn.execute(
+                        "INSERT INTO bugs(project_id,number,reporter_id,reporter,description,"
+                        "priority,module,device,version,steps,expected,status,created_at,updated_at) "
+                        "SELECT project_id,?,reporter_id,reporter,?,2,'列表','','','','','manual',?,? "
+                        "FROM bugs WHERE project_id='P0001' AND number=1",
+                        (number, f"分页边界样例 {number}", stamp, stamp),
+                    )
+                    conn.execute(
+                        "INSERT INTO runs(project_id,number,stage,result,started_at,heartbeat,branch) "
+                        "VALUES('P0001',?,'finished','manual',?,0,'main')",
+                        (number, stamp),
+                    )
 
         with socket.socket() as sock:
             sock.bind(("127.0.0.1", 0))
@@ -160,6 +183,9 @@ def main():
                             print("SEEDED", file=process.stdin, flush=True)
                         elif line.strip() == "SEED_RETEST":
                             seed_close_fixture()
+                            print("SEEDED", file=process.stdin, flush=True)
+                        elif line.strip() == "SEED_PAGINATION" and not args.live:
+                            seed_pagination()
                             print("SEEDED", file=process.stdin, flush=True)
                         else:
                             print(line.rstrip(), flush=True)

@@ -156,7 +156,7 @@ async function main() {
     assert.equal(await page.getByLabel("服务商与模型").inputValue(), mock);
     assert.equal(await page.getByLabel("扫描间隔（分钟）").inputValue(), "15");
     assert.equal(
-      await button(page, "15 分钟").getAttribute("aria-pressed"),
+      await button(page.getByLabel("快速设置扫描间隔"), "15 分钟").getAttribute("aria-pressed"),
       "true",
     );
     assert.equal(await button(page, "保存设置").isEnabled(), false);
@@ -190,7 +190,7 @@ async function main() {
     await page.getByText("支持图片", { exact: true }).waitFor();
     await page.getByText(/未实际调用模型/).waitFor();
     await button(page, "收藏此模型").click();
-    await button(page, "15 分钟").click();
+    await button(page.getByLabel("快速设置扫描间隔"), "15 分钟").click();
     assert.deepEqual(writes, []);
     const [response] = await Promise.all([
       page.waitForResponse(
@@ -330,6 +330,12 @@ async function main() {
     const waiting = page.getByRole("status").filter({ hasText: "等待合入" });
     await waiting.getByText(/处理本地改动后会自动重试/).waitFor();
     await snapshot(page, "merge-waiting");
+    await button(page, "取消等待合入").click();
+    const cancelMerge = page.getByRole("dialog", { name: "取消等待合入？" });
+    await cancelMerge.getByText(/不再自动重试/).waitFor();
+    await snapshot(page, "cancel-merge");
+    await cancelMerge.press("Escape");
+    await cancelMerge.waitFor({ state: "hidden" });
     await page.getByRole("link", { name: "返回筛选结果" }).click();
     await expectStatus("closed");
     await expectClosedIssues();
@@ -634,8 +640,44 @@ async function main() {
     });
     await mobile.locator(".image-list img").waitFor();
     await snapshot(mobile, "mobile-report");
+    const submitRequests = [];
+    const countSubmit = (req) => {
+      if (req.method() === "POST") submitRequests.push(new URL(req.url()).pathname);
+    };
+    if (!live) {
+      // 分别中断第一次上传与重新排队，两次重试都必须复用原问题。
+      mobile.on("request", countSubmit);
+      for (const step of ["attachments", "transition"]) {
+        await mobile.route(
+          `**/api/projects/P0001/bugs/1/${step}`,
+          (route) => route.abort(),
+          { times: 1 },
+        );
+      }
+    }
     await button(mobile, "提交问题").click();
+    if (!live) {
+      await mobile.getByText(/还有 1 张截图未上传/).waitFor();
+      await button(mobile, "继续上传").scrollIntoViewIfNeeded();
+      await snapshot(mobile, "mobile-report-upload-retry", false);
+      await button(mobile, "继续上传").click();
+      await mobile.getByText(/截图已上传，重新排队未成功/).waitFor();
+      await button(mobile, "重试排队").scrollIntoViewIfNeeded();
+      await snapshot(mobile, "mobile-report-queue-retry", false);
+      await button(mobile, "重试排队").click();
+    }
     await mobile.waitForURL("**/bugs/1");
+    if (!live) {
+      mobile.off("request", countSubmit);
+      const path = "/api/projects/P0001/bugs";
+      assert.deepEqual(submitRequests, [
+        path,
+        path + "/1/attachments",
+        path + "/1/attachments",
+        path + "/1/transition",
+        path + "/1/transition",
+      ]);
+    }
     await mobile
       .getByLabel("评论", { exact: true })
       .fill("清空搜索条件后仍可复现。");
@@ -818,7 +860,7 @@ async function main() {
     if (!live) {
       await desktop.setViewportSize({ width: 1440, height: 950 });
       await mobileAdmin.goto(url + "/p/P0001");
-      const runNow = button(mobileAdmin, "立即运行");
+      const runNow = button(mobileAdmin, "立即请求修复");
       await runNow.waitFor();
       await snapshot(mobileAdmin, "manual-run-mobile");
       await mobileAdmin.setViewportSize({ width: 1440, height: 950 });
@@ -832,7 +874,7 @@ async function main() {
       );
       await runNow.click();
       assert.equal((await queued).status(), 202);
-      await mobileAdmin.getByText("已加入手动运行队列。").waitFor();
+      await mobileAdmin.getByText("修复请求已排队，请等待执行。").waitFor();
       await mobileAdmin.waitForFunction(() => {
         const toast = document.querySelector(".toast-region .toast");
         return toast !== null && getComputedStyle(toast).opacity === "1";
@@ -841,6 +883,8 @@ async function main() {
       assert.deepEqual(await header.boundingBox(), headerBefore);
       await snapshot(mobileAdmin, "manual-run-desktop-queued");
       await mobileAdmin.setViewportSize({ width: 390, height: 844 });
+      await drawerClosed(mobileAdmin);
+      await mobileAdmin.getByText("修复请求已排队，请等待执行。").waitFor();
       await snapshot(mobileAdmin, "manual-run-mobile-queued");
       await desktop.goto(url + "/p/P0001/runs");
       const manualRun = desktop
@@ -850,6 +894,43 @@ async function main() {
       await manualRun.locator("summary").click();
       await manualRun.getByText("手动运行验收", { exact: true }).waitFor();
       await snapshot(desktop, "manual-run");
+      console.log("SEED_PAGINATION");
+      assert.equal((await lines.next()).value, "SEEDED");
+      await desktop.goto(url + "/issues");
+      await button(desktop, "下一页").waitFor();
+      const rows = desktop.locator(".issue-row");
+      assert.equal(await rows.count(), 50);
+      const first = await rows.evaluateAll((items) => items.map((a) => a.href));
+      await button(desktop, "下一页").click();
+      await desktop.getByText("分页边界样例 100", { exact: true }).waitFor();
+      const second = await rows.evaluateAll((items) => items.map((a) => a.href));
+      assert.ok(second.every((href) => !first.includes(href)));
+      assert.ok(await button(desktop, "下一页").isDisabled());
+      await snapshot(desktop, "issues-page-two");
+      await button(desktop, "上一页").click();
+      await desktop.getByText("分页边界样例 151", { exact: true }).waitFor();
+      assert.deepEqual(
+        await rows.evaluateAll((items) => items.map((a) => a.href)),
+        first,
+      );
+      await desktop.getByLabel("搜索问题").fill("分页边界样例 100");
+      await desktop.getByText("分页边界样例 100", { exact: true }).waitFor();
+      assert.equal(await rows.count(), 1);
+      assert.equal(await desktop.locator(".pager").count(), 0);
+      await mobileAdmin.goto(url + "/p/P0001/runs");
+      await button(mobileAdmin, "下一页").click();
+      const lastRun = mobileAdmin
+        .locator(".run-record")
+        .filter({ hasText: "手动运行验收" });
+      await lastRun.locator("summary").click();
+      await lastRun.getByText("手动运行验收", { exact: true }).waitFor();
+      await mobileAdmin.getByText("第 2 页", { exact: true }).waitFor();
+      assert.ok(await button(mobileAdmin, "下一页").isDisabled());
+      assert.deepEqual(
+        await mobileAdmin.locator(".run-title small").allTextContents(),
+        ["已结束", "已结束", "已结束"],
+      );
+      await snapshot(mobileAdmin, "runs-page-two-mobile");
     }
     await button(desktop, "退出登录").click();
     await desktop.locator("#invite-code").waitFor();

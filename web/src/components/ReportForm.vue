@@ -1,12 +1,18 @@
 <script setup lang="ts">
 import { ArrowRight, ChevronDown } from 'lucide-vue-next'
-import { reactive, shallowRef, useTemplateRef } from 'vue'
+import { computed, reactive, shallowRef, useTemplateRef } from 'vue'
 import type { Submission } from '../api'
 import { priorities, priorityLabels } from '../presentation'
 import { IMAGE_LIMIT } from '../uploads'
 import ImagePicker from './ImagePicker.vue'
 
-const props = defineProps<{ pending: boolean; created: boolean; error: string; progress: string }>()
+const props = defineProps<{
+  pending: boolean
+  created: boolean
+  awaitingImages?: boolean
+  error: string
+  progress: string
+}>()
 const emit = defineEmits<{ submit: [body: Submission]; retry: [] }>()
 const files = defineModel<File[]>({ required: true })
 const form = reactive({
@@ -21,6 +27,12 @@ const form = reactive({
 const field = useTemplateRef<HTMLTextAreaElement>('description')
 const invalid = shallowRef(false)
 const checking = shallowRef(false)
+const submitLabel = computed(() => {
+  if (props.pending) return '正在提交…'
+  if (!props.created) return '提交问题'
+  if (files.value.length) return '继续上传'
+  return props.awaitingImages ? '重试排队' : '查看问题'
+})
 const longText = 12_000
 const shortText = 160
 
@@ -169,9 +181,7 @@ function submit() {
     <div class="form-actions">
       <slot name="cancel" />
       <button class="button button-primary" type="submit" :disabled="pending || checking">
-        {{
-          pending ? '正在提交…' : created ? (files.length ? '继续上传' : '完成提交') : '提交问题'
-        }}
+        {{ submitLabel }}
         <ArrowRight v-if="!pending" :size="16" />
       </button>
     </div>

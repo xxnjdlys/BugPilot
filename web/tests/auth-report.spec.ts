@@ -1,7 +1,13 @@
-import { mount } from '@vue/test-utils'
-import { describe, expect, it } from 'vitest'
+import { flushPromises, mount, RouterLinkStub } from '@vue/test-utils'
+import { createPinia } from 'pinia'
+import { describe, expect, it, vi } from 'vitest'
+import { routerKey, type Router } from 'vue-router'
+import { api } from '../src/api'
 import ReportForm from '../src/components/ReportForm.vue'
 import LoginView from '../src/views/LoginView.vue'
+import ReportView from '../src/views/ReportView.vue'
+import { useWorkspace } from '../src/stores/workspace'
+import { bug, project } from './fixtures'
 
 describe('邀请码登录', () => {
   it('仅首次本机安装展示管理员创建指引，普通登录保留成员指引', async () => {
@@ -40,6 +46,68 @@ describe('邀请码登录', () => {
 })
 
 describe('提报表单', () => {
+  it('只重传失败截图，截图齐全后只重试重新排队', async () => {
+    const pinia = createPinia()
+    const push = vi.fn()
+    const post = vi
+      .spyOn(api, 'POST')
+      .mockResolvedValueOnce({ response: new Response(), data: { ...bug, status: 'more' } })
+      .mockResolvedValueOnce({ response: new Response(), data: { id: 1 } })
+      .mockRejectedValueOnce(new Error('上传失败'))
+      .mockResolvedValueOnce({ response: new Response(), data: { id: 2 } })
+      .mockRejectedValueOnce(new Error('请求失败'))
+      .mockResolvedValueOnce({ response: new Response(), data: bug })
+    vi.spyOn(useWorkspace(pinia), 'loadProjects').mockResolvedValue(undefined)
+    const view = mount(ReportView, {
+      props: { project },
+      global: {
+        plugins: [pinia],
+        provide: { [routerKey]: { push } satisfies Partial<Router> },
+        stubs: { RouterLink: RouterLinkStub },
+      },
+    })
+    try {
+      const form = view.getComponent(ReportForm)
+      form.vm.$emit(
+        'update:modelValue',
+        ['a', 'b'].map((name) => new File([name], name + '.png', { type: 'image/png' })),
+      )
+      await view.get('textarea[name=description]').setValue('截图上传重试')
+      await view.get('form').trigger('submit')
+      await flushPromises()
+      expect(view.text()).toContain('还有 1 张截图未上传')
+      expect(view.get('button[type=submit]').text()).toBe('继续上传')
+      await view.get('form').trigger('submit')
+      await flushPromises()
+      expect(view.text()).toContain('截图已上传，重新排队未成功')
+      expect(view.get('button[type=submit]').text()).toBe('重试排队')
+      await view.get('form').trigger('submit')
+      await flushPromises()
+      const routes = [
+        'bugs',
+        'attachments',
+        'attachments',
+        'attachments',
+        'transition',
+        'transition',
+      ]
+      expect(post).toHaveBeenCalledTimes(routes.length)
+      routes.forEach((route, index) => {
+        expect(post).toHaveBeenNthCalledWith(
+          index + 1,
+          expect.stringMatching(`/${route}$`),
+          expect.anything(),
+        )
+      })
+      expect(push).toHaveBeenCalledWith({
+        name: 'issue',
+        params: { pid: project.id, number: bug.number },
+      })
+    } finally {
+      view.unmount()
+      vi.restoreAllMocks()
+    }
+  })
   const props = { modelValue: [], pending: false, created: false, error: '', progress: '' }
   it('只要求描述，空白不提交，提交默认优先级', async () => {
     const view = mount(ReportForm, { props })

@@ -28,7 +28,7 @@ async function requestRun() {
   })
   // 手动运行结果用浮层 toast 提示：不占文档流，页头不会因为提示换行或跳动。
   if (error.value) showToast(error.value, 'error')
-  else showToast('已加入手动运行队列。')
+  else showToast('修复请求已排队，请等待执行。')
 }
 </script>
 
@@ -42,7 +42,7 @@ async function requestRun() {
   >
     <LoaderCircle v-if="pending" class="spinner" :size="15" />
     <Play v-else :size="15" />
-    {{ pending ? '正在请求…' : '立即运行' }}
+    {{ pending ? '正在请求…' : '立即请求修复' }}
   </button>
   <p v-if="unavailable" :id="reasonId" class="manual-run-message quiet small">
     {{ unavailable }}

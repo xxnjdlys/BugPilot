@@ -26,7 +26,7 @@ function mountLayout(current: Project, user = admin) {
 afterEach(() => vi.restoreAllMocks())
 
 describe('项目页提示', () => {
-  it('项目预览紧随问题列表，保留管理员立即运行入口', async () => {
+  it('项目预览紧随问题列表，保留管理员立即请求修复入口', async () => {
     const view = mountLayout(project)
     await flushPromises()
     expect(

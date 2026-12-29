@@ -237,7 +237,11 @@ describe('团队成员授权与邀请码', () => {
     get.mockResolvedValueOnce(response({ code: 'invite-6' }))
     await view.get('[aria-label="复制 林岚 的邀请码"]').trigger('click')
     await flushPromises()
-    expect(toast()).toBe('无法访问剪贴板，邀请码：invite-6')
+    expect(toast()).toBe('无法访问剪贴板，请在该成员下方手动复制邀请码。')
+    expect(toast()).not.toContain('invite-6')
+    expect(view.get<HTMLInputElement>('input[readonly]').element.value).toBe('invite-6')
+    await view.get('.manual-copy button').trigger('click')
+    expect(view.find('input[readonly]').exists()).toBe(false)
 
     get.mockResolvedValueOnce(response({ code: '' }))
     await view.get('[aria-label="复制 林岚 的邀请码"]').trigger('click')

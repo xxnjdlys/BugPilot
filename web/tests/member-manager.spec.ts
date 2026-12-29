@@ -22,6 +22,49 @@ afterEach(() => {
 })
 
 describe('项目成员管理', () => {
+  it('仅显示最近选择的成员，迟到的响应和已切换项目都不能重新显示旧码', async () => {
+    const other = { ...reporter, name: '小林', id: 6 }
+    type ResponseData = { response: Response; data: { code: string } }
+    let resolve!: (data: ResponseData) => void
+    const late = new Promise<ResponseData>((done) => {
+      resolve = done
+    })
+    vi.spyOn(api, 'GET')
+      .mockResolvedValueOnce({ response: new Response(), data: [reporter, other] })
+      .mockReturnValueOnce(late)
+      .mockResolvedValueOnce({ response: new Response(), data: { code: 'new-code' } })
+      .mockResolvedValueOnce({ response: new Response(), data: [other] })
+    const view = mount(MemberManager, { props: { project } })
+    await flushPromises()
+    await view.get(`[aria-label="显示 ${reporter.name} 的邀请码"]`).trigger('click')
+    await view.get('[aria-label="显示 小林 的邀请码"]').trigger('click')
+    await flushPromises()
+    resolve({ response: new Response(), data: { code: 'stale-code' } })
+    await flushPromises()
+    expect(view.findAll('input[readonly]')).toHaveLength(1)
+    expect(view.get<HTMLInputElement>('input[readonly]').element.value).toBe('new-code')
+    await view.setProps({ project: { ...project, id: 'second' } })
+    await flushPromises()
+    expect(view.find('input[readonly]').exists()).toBe(false)
+    view.unmount()
+  })
+
+  it('离开标签页后不再展示成员邀请码', async () => {
+    vi.spyOn(api, 'GET')
+      .mockResolvedValueOnce({ response: new Response(), data: [reporter] })
+      .mockResolvedValueOnce({ response: new Response(), data: { code: 'first-code' } })
+    const view = mount(MemberManager, { props: { project } })
+    await flushPromises()
+    await view.get(`[aria-label="显示 ${reporter.name} 的邀请码"]`).trigger('click')
+    await flushPromises()
+    expect(view.get<HTMLInputElement>('input[readonly]').element.value).toBe('first-code')
+    vi.spyOn(document, 'hidden', 'get').mockReturnValue(true)
+    document.dispatchEvent(new Event('visibilitychange'))
+    await flushPromises()
+    expect(view.find('input[readonly]').exists()).toBe(false)
+    view.unmount()
+  })
+
   it('姓名必填、邮箱可选，成功后仅在确认前展示邀请码', async () => {
     vi.spyOn(api, 'GET').mockResolvedValue({ response: new Response(), data: [] })
     const invite = vi

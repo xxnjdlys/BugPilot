@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { shallowRef } from 'vue'
+import { computed, shallowRef } from 'vue'
 import { RouterLink, useRouter } from 'vue-router'
 import { api, checked } from '../api'
 import type { Project, Submission } from '../api'
@@ -18,6 +18,15 @@ const awaitingImages = shallowRef(false)
 const progress = shallowRef('')
 const { run, pending, error } = useMutation()
 
+const message = computed(() => {
+  if (!error.value || number.value === undefined) return progress.value
+  const created = `问题 #${number.value} 已创建。`
+  if (files.value.length) return `${created}还有 ${files.value.length} 张截图未上传。`
+  if (awaitingImages.value && !uploadedCount.value) return `${created}未附截图，可直接重新排队。`
+  if (awaitingImages.value) return `${created}截图已上传，重新排队未成功。无需再次上传。`
+  return `${created}请打开问题查看详情。`
+})
+
 async function upload(pid: string, issueNumber: number) {
   let file = files.value[0]
   while (file) {
@@ -28,12 +37,14 @@ async function upload(pid: string, issueNumber: number) {
     file = files.value[0]
   }
   if (awaitingImages.value) {
+    progress.value = uploadedCount.value ? '截图已上传，正在重新排队…' : '正在重新排队…'
     await checked(
       api.POST('/api/projects/{pid}/bugs/{number}/transition', {
         params: { path: { pid, number: issueNumber } },
-        body: { action: 'retry', text: '截图已上传' },
+        body: { action: 'retry', text: uploadedCount.value ? '截图已上传' : '不附截图，重新排队' },
       }),
     )
+    awaitingImages.value = false
   }
   void workspace.loadProjects()
   await router.push({ name: 'issue', params: { pid, number: issueNumber } })
@@ -73,9 +84,8 @@ function retry() {
       :pending="pending"
       :created="number !== undefined"
       :error="error"
-      :progress="
-        error && number !== undefined ? `问题 #${number} 已创建，剩余截图尚未上传。` : progress
-      "
+      :progress="message"
+      :awaiting-images="awaitingImages"
       @submit="submit"
       @retry="retry"
     >

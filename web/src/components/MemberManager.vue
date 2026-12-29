@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { Copy, Send, UserPlus, Users } from 'lucide-vue-next'
-import { computed, shallowRef } from 'vue'
+import { computed, onBeforeUnmount, onMounted, shallowRef, watch } from 'vue'
 import { api, checked, errorText } from '../api'
 import type { Project, User } from '../api'
 import { useMutation } from '../composables/useMutation'
@@ -37,7 +37,8 @@ const validation = shallowRef('')
 const selection = shallowRef<User>()
 const resetting = shallowRef<User>()
 let dialogTrigger: HTMLButtonElement | undefined
-const revealed = shallowRef<Map<number, string>>(new Map())
+const revealed = shallowRef<{ id: number; code: string }>()
+let generation = 0
 const revealError = shallowRef('')
 const copied = shallowRef<number>()
 const emailPattern = /^[^\s@]+@[^\s@]+\.[^\s@]+$/
@@ -52,6 +53,8 @@ function createInvite() {
         ? '请输入有效邮箱地址。'
         : ''
   if (validation.value) return
+  closeInvite()
+  const request = generation
   void invite.run(async () => {
     const data = await checked(
       api.POST('/api/projects/{pid}/members', {
@@ -60,6 +63,10 @@ function createInvite() {
         signal: AbortSignal.timeout(25_000),
       }),
     )
+    if (request !== generation) {
+      members.reload()
+      return
+    }
     if (!data.code) {
       status.value = '成员已创建，但服务未返回邀请码。'
       members.reload()
@@ -76,6 +83,7 @@ function createInvite() {
   })
 }
 function askRemove(member: User, event: MouseEvent) {
+  closeInvite()
   resetting.value = undefined
   revoke.error.value = ''
   dialogTrigger = event.currentTarget instanceof HTMLButtonElement ? event.currentTarget : undefined
@@ -102,6 +110,7 @@ function removeMember() {
   })
 }
 function askReset(member: User, event: MouseEvent) {
+  closeInvite()
   selection.value = undefined
   reset.error.value = ''
   dialogTrigger = event.currentTarget instanceof HTMLButtonElement ? event.currentTarget : undefined
@@ -110,6 +119,7 @@ function askReset(member: User, event: MouseEvent) {
 function resetMember() {
   const member = resetting.value
   if (!member) return
+  const request = generation
   void reset.run(async () => {
     const data = await checked(
       api.POST('/api/projects/{pid}/members/{uid}/code', {
@@ -117,6 +127,10 @@ function resetMember() {
         signal: AbortSignal.timeout(25_000),
       }),
     )
+    if (request !== generation) {
+      dismissConfirm()
+      return
+    }
     if (!data.code) {
       status.value = '邀请码已重置，但服务未返回新邀请码。'
       dismissConfirm()
@@ -131,37 +145,54 @@ function resetMember() {
   })
 }
 function closeInvite() {
+  generation++
+  revealed.value = undefined
+  copied.value = undefined
+  revealError.value = ''
   code.value = ''
   codeOwner.value = ''
   status.value = ''
 }
 
+function hideWhenInactive() {
+  if (document.hidden) closeInvite()
+}
+watch(
+  () => props.project.id,
+  () => {
+    closeInvite()
+    dismissConfirm()
+  },
+)
+onMounted(() => document.addEventListener('visibilitychange', hideWhenInactive))
+onBeforeUnmount(() => {
+  document.removeEventListener('visibilitychange', hideWhenInactive)
+  closeInvite()
+})
+
 async function toggleCode(person: User) {
-  revealError.value = ''
-  const next = new Map(revealed.value)
-  if (next.has(person.id)) {
-    next.delete(person.id)
-    if (copied.value === person.id) copied.value = undefined
-    revealed.value = next
-    return
-  }
+  const hide = revealed.value?.id === person.id
+  closeInvite()
+  if (hide) return
+  const request = generation
   try {
     const data = await checked(
       api.GET('/api/projects/{pid}/members/{uid}/code', {
         params: { path: { pid: props.project.id, uid: person.id } },
+        signal: AbortSignal.timeout(25_000),
       }),
     )
-    next.set(person.id, data.code ?? '')
+    if (request === generation) revealed.value = { id: person.id, code: data.code ?? '' }
   } catch {
-    revealError.value = '无法读取邀请码，请重试。'
+    if (request === generation) revealError.value = '无法读取邀请码，请重试。'
   }
-  revealed.value = next
 }
 
 async function copyCode(person: User) {
-  const value = revealed.value.get(person.id)
-  if (!value) return
-  const ok = await copyText(value)
+  const entry = revealed.value
+  if (entry?.id !== person.id || !entry.code) return
+  const ok = await copyText(entry.code)
+  if (revealed.value !== entry) return
   revealError.value = ok ? '' : '无法访问剪贴板，请手动复制邀请码。'
   copied.value = ok ? person.id : undefined
 }
@@ -226,9 +257,7 @@ async function copyInvite() {
     <div class="panel-head">
       <div>
         <h2 id="members-title">成员与邀请</h2>
-        <p class="quiet small">
-          邀请码只在生成时显示，请私下发送给成员；忘记后可重置，旧码立即失效。
-        </p>
+        <p class="quiet small">请私下发送邀请码。管理员可再次复制，重置后旧码立即失效。</p>
       </div>
       <Users :size="19" class="quiet" />
     </div>
@@ -337,10 +366,11 @@ async function copyInvite() {
               <button
                 class="button button-secondary"
                 type="button"
-                :aria-label="`${revealed.has(person.id) ? '隐藏' : '显示'} ${person.name} 的邀请码`"
+                :aria-label="`${revealed?.id === person.id ? '隐藏' : '显示'} ${person.name} 的邀请码`"
+                :disabled="invite.pending.value || reset.pending.value || revoke.pending.value"
                 @click="toggleCode(person)"
               >
-                {{ revealed.has(person.id) ? '隐藏邀请码' : '显示邀请码' }}
+                {{ revealed?.id === person.id ? '隐藏邀请码' : '显示邀请码' }}
               </button>
               <button
                 class="button button-secondary"
@@ -363,12 +393,12 @@ async function copyInvite() {
                 移除
               </button>
             </div>
-            <div v-if="revealed.has(person.id)" class="member-code">
-              <template v-if="revealed.get(person.id)">
+            <div v-if="revealed?.id === person.id" class="member-code">
+              <template v-if="revealed.code">
                 <input
                   class="input mono"
                   readonly
-                  :value="revealed.get(person.id)"
+                  :value="revealed.code"
                   :aria-label="`${person.name} 的邀请码`"
                 />
                 <button
