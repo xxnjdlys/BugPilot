@@ -17,7 +17,7 @@ test -x /usr/bin/sandbox-exec
 | --- | --- | --- |
 | 仓库管理 | `xcode-select -p`、`git --version` | 用户在本机运行 `xcode-select --install`，安装完成后重试 |
 | 安装器和服务 | `python3.13 --version` 为 3.13.x，`caddy version` 为 2.x | 可用 `brew install python@3.13 caddy`；也可使用 `pyenv install 3.13.13` 或 `uv python install 3.13`（安装器统一要求 Python 3.13.x） |
-| 源码构建、Pi | `node -v` 满足 `>=24.20.0 <25`，`npm -v` 可用 | 直接复用本机已有的 `n`、`nvm`、`fnm`、`Volta`、`mise`、`asdf` 或 Homebrew Node 24（新装请显式指定 `brew install node@24`），无需切换管理器 |
+| 源码构建、Pi、BugPilot 自身预览 | `node -v` 满足 `>=24.20.0 <25`，`npm -v` 可用 | 直接复用本机已有的 `n`、`nvm`、`fnm`、`Volta`、`mise`、`asdf` 或 Homebrew Node 24（新装请显式指定 `brew install node@24`），无需切换管理器 |
 | 自动修复 | `fd --version`、`pi --version` | `brew install fd`，Pi 安装见下文。缺少模型登录不影响服务安装 |
 
 安装器不会代装工具。使用 `brew` 前先确认 `brew --version` 可用，否则按 Homebrew 官方说明准备或选用已有工具。**已有满足要求的版本管理器（`n`、`nvm`、`fnm`、`Volta`、`mise`、`asdf`、`pyenv`、`uv`、`SDKMAN`、`FVM`、独立 Flutter SDK、`GVM` 或 Homebrew）时直接复用，无需更换管理器。** 安装和构建请在业务仓库外进行。
@@ -27,7 +27,9 @@ test -x /usr/bin/sandbox-exec
 ### 选择安装来源
 
 - **预构建发行包**已含前端。将可信版本的 `bugpilot-0.1.1-macos.tar.gz` 及配套 `.sha256` 放在空目录，按实际版本替换文件名。核对校验文件仅列出该包，执行 `shasum -a 256 -c bugpilot-0.1.1-macos.tar.gz.sha256`。看到 `OK` 后再解压并进入发行目录。校验失败或来源不明时停止。助手自动下载见[发行包校验示例](../get-started.md#附录下载并校验发行包)。
-- **源码**需先构建前端。将可信仓库的指定版本检出到独立目录，核对 `git rev-parse HEAD` 和 `.node-version`。在源码根运行 `npm --prefix web ci`、`npm --prefix web run build`，确认存在 `web/dist/index.html`。安装服务无需在源码根创建开发用的 `.venv`。
+- **源码**需先构建前端。将可信仓库的指定版本检出到独立目录，核对 `git rev-parse HEAD`、`.python-version` 和 `.node-version`。在源码根运行 `npm --prefix web ci`、`npm --prefix web run build`。构建会清空 `web/dist`，重新生成 `index.html`、`manifest.json`、资源与许可文件。只安装服务无需在源码根创建开发用的 `.venv`。
+
+使用预构建包安装服务可跳过 Node、npm、Pi 和开发检查工具。两种来源均须准备 Python 3.13 和 Caddy。安装器按 `requirements.txt` 中的直接依赖和 `requirements.lock` 中的传递依赖版本安装。首次安装和每次升级都需要能获取对应架构的 Python 包。
 
 ### 预演与启动
 
@@ -39,15 +41,19 @@ python3.13 scripts/install.py
 "$HOME/.local/bin/bugpilot" doctor
 ```
 
-1. 预演列出数据根、服务、端口、URL 和证书路径，不写文件、不执行 pip 或启动服务，也不检查端口占用。默认端口见[后台服务](#后台服务)。如有冲突，预演与安装都传相同的 `--api-port`、`--external-port` 或 `--lan-port`，三个端口须互异且在 1024–65535 之间。
-2. 正式安装会新建独立 venv，按 `requirements.txt` 安装依赖，校验 CLI 和 Caddy 配置，再启动登录用户的后台服务。需可用的 Python 包索引或事先准备的离线 wheel。看到 `Installed BugPilot …` 后再检查服务。
+1. 预演列出架构、Python 版本、PATH 来源、Caddy 路径、数据根、服务、端口、URL 和证书路径。它会试着绑定本机地址，升级时还会用 `launchctl print` 核对原服务，不写入安装目录、不执行 pip、不启停服务。**端口或服务预检警告可能伴随退出码 0**，请查看输出，处理后再预演。默认端口见[后台服务](#后台服务)。如有冲突，预演与安装都传相同的 `--api-port`、`--external-port` 或 `--lan-port`，三个端口须互异且在 1024–65535 之间。
+2. 正式安装会在准备新版本前和切换前检查端口，冲突时停止安装，不接管其他服务。安装器新建独立 venv，安装依赖，校验 CLI 和 Caddy 配置，再启动登录用户的后台服务。需可用的 Python 包索引或事先准备的离线 wheel。看到 `Installed BugPilot …` 后再检查服务。
 3. 体检应显示本机 HTTP API 与 HTTPS 均正常。记录实际地址。安装完成会自动检测 `~/.local/bin` 是否在当前 `PATH` 并输出首次上手 4 步清单（安装器不修改 `~/.zshrc`）。若终端找不到 `bugpilot`，可直接使用 `"$HOME/.local/bin/bugpilot"`，或按需将 `export PATH="$HOME/.local/bin:$PATH"` 加入 `~/.zshrc`。若仅 Pi 未就绪，继续[管理员登录](#管理员登录)和 [Agents 配置](#agents)。
 
 ### 安装位置与路径
 
 默认数据根 `~/Library/Application Support/BugPilot` 仅当前用户可访问（0700）。`versions/` 保留程序、SPA 和 venv，`current` 指向生效版本。数据库、附件、日志、证书跨升级保留。自定义 `BUGPILOT_HOME` 时使用专用绝对路径，新安装不要指向非空目录。后续操作沿用同一数据根。
 
-后台不读取 `~/.zshrc`。首次安装会将固定工具目录（含 `n`/`nvm`/`fnm`/`Volta`/`mise`/`asdf`、`pyenv`/`uv`、`SDKMAN`、`FVM`、`GVM`、`rbenv`、Homebrew）和终端 PATH 写入包装器，并在 LaunchAgent 中保留有效的 `ANDROID_HOME`、`ANDROID_SDK_ROOT`、`JAVA_HOME`、`FLUTTER_ROOT`、`DEVELOPER_DIR` 及官方白名单内的 Flutter Pub 源配置。升级沿用已保存路径，只有需要重新采集时才加 `--refresh-path`。从可信终端运行，不混入项目工具目录。端口按显式参数、`BUGPILOT_API_PORT` / `BUGPILOT_EXTERNAL_PORT` / `BUGPILOT_LAN_PORT`、原包装器、默认值的顺序取值。刷新 PATH 也保留原端口。
+后台不读取 `~/.zshrc`。首次安装会将固定工具目录（含 `n`/`nvm`/`fnm`/`Volta`/`mise`/`asdf`、`pyenv`/`uv`、`SDKMAN`、`FVM`、`GVM`、`rbenv`、Homebrew）和终端 PATH 中的绝对路径写入包装器，并在 LaunchAgent 中保留有效的 `ANDROID_HOME`、`ANDROID_SDK_ROOT`、`JAVA_HOME`、`FLUTTER_ROOT`、`DEVELOPER_DIR` 及官方白名单内的 Flutter Pub 源配置。请从可信终端运行，避免混入项目工具目录。
+
+- **受管路径**。启动、重启、局域网重绑和默认升级都完整沿用原受管 PATH，即使当前终端或版本管理器新加了工具目录。原 PATH 缺失或含相对路径时会停止操作。需要重新采集时，先核对终端环境，在预演和正式升级时都加 `--refresh-path`。
+- **端口**。按命令行参数、环境变量（`BUGPILOT_API_PORT`、`BUGPILOT_EXTERNAL_PORT`、`BUGPILOT_LAN_PORT`）、原包装器、默认值的顺序取值。单独刷新 PATH 不改变端口。多网卡或地址变动见[局域网和证书](#局域网和证书)。
+- **Node 选择**。Pi 优先使用管理器中符合服务版本要求的 Node。BugPilot 自身预览还要求配套的 npm，忽略 PATH 中任意同名程序和被重定向的安装目录。本机预览可通过绝对路径 `N_PREFIX` 指定可信的 n 目录。业务项目的 `bugpilot inspect --json` 从固定安装位置按项目版本声明匹配，不继承项目里的 Node。相同版本的 Homebrew 候选中，Apple Silicon 优先 `/opt/homebrew`，Intel 优先 `/usr/local`。终端可用而服务缺工具时，先核对 `bugpilot doctor` 的 Pi 和 PATH，再检查版本及安装位置。
 
 ## 管理员登录
 
@@ -59,9 +65,15 @@ python3.13 scripts/install.py
 
 ## 自动化接入
 
-**接入能力检查**。安装前后都用受管路径核对 `--version`。`doctor --help`、`inspect --help`、`cert --help`、`domain --help` 应支持 `--json`，`guide --help` 与 `static-preview --help` 应可用，`init --help` 应包含可选位置参数 `path` 及 `--json`、`--branch`、`--auto-merge`、`--no-auto-merge`、`--allow-model-data`、`--allow-shared-repo` 和 `--expect-registration`。相同版本号可能对应不同构建。旧版缺能力时仅使用已支持的只读命令。
+**接入能力检查**。安装前后都用受管路径核对 `--version`。`doctor --help`、`inspect --help`、`cert --help`、`domain --help` 应支持 `--json`，`guide --help` 与 `static-preview --help` 应可用，`init --help` 应包含可选位置参数 `path` 及 `--json`、`--branch`、`--default-branch`、`--auto-merge`、`--no-auto-merge`、`--allow-model-data`、`--allow-shared-repo` 和 `--expect-registration`。相同版本号可能对应不同构建。旧版缺能力时仅使用已支持的只读命令。
 
 首次登记或实际新增仓库时，`init` 要求模型数据授权。交互终端默认取消，`--plain` 关闭样式和菜单、`--access` 指定访问范围，均保留授权确认。仅去色可用 `NO_COLOR=1`。
+
+**交互授权**。按 Esc 取消当前操作，Ctrl+C 或输入结束会中止等待确认的操作。已完成的登记仍保留，可再次运行命令检查。首次接入时，执行仓库命令、允许下载、保存托管规范、读取签名材料、外发构建包、自动构建和确认后合入分别选择。直接回车不会打开这些新权限。命令支持的 `--json` 或 `--no-input` 模式不弹出交互确认。自有域名删除需显式传 `--yes`。密钥与令牌请勿粘贴到聊天或写入业务仓库。
+
+- `init` 每次在沙箱预演验证命令前，先确认命令，再确认允许联网下载依赖和写入缓存。拒绝任一项就跳过本次预演。只有在确认过的基线提交上通过沙箱验证的命令才会写成标准检查步骤。跳过或失败时保留待核实说明。保存托管规范须另行确认。补装 SDK 经单独确认后，从用户主目录调用体检核对的管理器入口。找不到可信入口或 Python 安装根与体检不符时跳过，不改写用户配置。
+- 最后一步只启用勾选的项目。已生效的自动化开关保持原状。若确认期间仓库、预览配方或所选微信出码模式发生变化，本次选择不生效，请重新核对。
+- Android 和 iOS 可手动提供证书指纹。向导先征得同意才查找本机签名材料。开启自动构建时，还须分别确认允许下载依赖和读取签名材料。向导保存前复核仓库、预览配置与合入开关，有变化则中止本次保存。停用预览前若已开启自动构建，拒绝重新授权会维持停用。脚本仅传 `--enable` 无法恢复这类配置，确需恢复自动构建时请在取得授权后传 `--auto-build`。
 
 **脚本升级注意**。使用 `--json`、`--no-input`、`BUGPILOT_NO_PROMPT=1` 或非终端输入输出时，调用方须事先取得授权并显式传 `--allow-model-data`，否则拒绝首次登记或新增仓库。不要将该参数设为全局默认。仅重复登记相同仓库无需再次授权。
 
@@ -76,7 +88,9 @@ python3.13 scripts/install.py
 
 登记返回的 `readiness` 按项报告本机 API 与 HTTPS（`services_ready`）、当前模型授权（`pi_ready`）、开发规范（`guides_ready`）及各仓库 SDK（`all_sdks_ready`、`repositories[].pending_stacks`）。服务或模型检查异常可返回 `null`。所有仓库共用一次工具选择。分支提交不一致、未识别技术栈、扫描不完整或版本冲突时，SDK 待核对。查看 `repositories[].baseline_matches_head` 与 `pending_stacks`。登记成功不保证基线构建成功。
 
-参数或命令失败时检查非零退出码、`ok=false` 和 `error`。以上输出不含邀请码。`--branch` 选本地基线，`--access lan|both` 选访问范围，`--auto-merge` / `--no-auto-merge` 单独控制合入。重复登记保留暂停状态和未改的显式设置。默认基线可能随本地分支列表改变。
+`doctor --json` 的 `projects[].readiness` 和 `init --json` 的 `readiness` 同时报告项目、自动修复、验证环境（`project_ready`、`repair_ready`、`verification_ready`）和四端 `previews`。每端分别列出是否登记、启用、就绪。环境就绪不代表测试或构建已经通过。
+
+机器调用使用命令支持的 `--json`，读取单份 JSON 并检查退出码。参数错误为 2，操作失败或诊断未就绪为 1，取消为 130。错误对象查看 `error` 与 `error_kind`，诊断或验证失败时保留检查结果。显式 `--stdin` 仍从标准输入读取内容。只读检查不创建数据库或执行迁移。以上输出不含邀请码。`--branch` 选本地基线，`--access lan|both` 选访问范围，`--auto-merge` / `--no-auto-merge` 单独控制合入。重复登记保留暂停状态和未改的显式设置。交互时默认查看已登记项目的状态，选择继续配置可补齐后续步骤。脚本不传分支选项时保留原设置，`--default-branch` 与 `--branch` 互斥，用于恢复按仓库自动选择。自动基线可能随本地分支列表改变。
 
 只登记独立 Git 仓库，链接工作树请改选主工作目录。登记范围为整个仓库，保留目标子目录的开发规范。`inspect` 和 `status` 按 Git 根目录匹配，优先主仓（`role=primary`），其次唯一关联仓（`linked`）。仅关联多个项目时，按候选编号运行 `status --project ID`，从选定的主仓管理。
 
@@ -89,7 +103,7 @@ python3.13 scripts/install.py
 用 `pi auth login` 在本机登录服务商（若通过 `n` 安装在 `~/.n/bin` 且未加入 `PATH`，可用 `N_PREFIX="$HOME/.n" n exec <24.x版本> "$HOME/.n/bin/pi" auth login`）。完成后运行 `bugpilot agents refresh` 和 `bugpilot doctor`。即使目录已刷新，当前选定的模型不可用或未授权时刷新命令仍返回非零。凭据由 Pi 保管，BugPilot 通过 `pi auth check --provider <名称> --json --no-refresh` 离线检查，不读取密钥。就绪不代表已验证模型调用权限。
 
 - **选择模型与思考强度**。首次未保存配置时优先选择已就绪的模型。管理员在「设置 → Agents」选择和收藏模型，按所选模型实际支持的档位调整思考强度（默认「均衡 `medium`」；切换到不支持该档位的模型时自动优先映射至更轻档位，避免退回重度思考拖慢简单修复）与单次修复超时上限（5–30 分钟，默认 15 分钟）。目录由本机 Pi 提供，可手动刷新。切换服务商会改变项目资料的接收方，先核实所有启用项目的授权。保存后从下一条任务起全局生效。
-- **扫描与手动运行**。默认每小时整点和半点扫描，可设 1–1440 整数分钟，其他间隔从保存时计算。错过多轮只补一次。管理员在启用且无阻塞的项目点「立即运行」会合并重复请求，不改变定时计划。命令行 `bugpilot run` 也不受间隔限制。
+- **扫描与手动运行**。默认每小时整点和半点扫描，可设 1–1440 整数分钟，其他间隔从保存时计算。错过多轮只补一次。管理员在启用且无阻塞的项目点「立即请求修复」后由后台执行，重复请求会合并，不改变定时计划。命令行 `bugpilot run` 也不受间隔限制。指定项目时仅修复该项目，同时检查全局待合入任务。按结果中的阶段、项目与运行编号区分，使用 `bugpilot log <运行编号>` 查看对应记录。
 - **运行环境**。已验证 Pi 1.10.0 / 1.11.0，自动化测试基线为 1.10.0。修复不加载 Pi 用户设置里的 packages、skills、全局 AGENTS.md 或 MCP，思考档位由 BugPilot 按模型能力显式传入 `--thinking`。工具缺失时先检查服务 PATH。
 
 ## 后台服务
@@ -113,7 +127,7 @@ python3.13 scripts/install.py
 
 初装时仅限本机的服务会保留此设置。需要开放时，先确认所选私有 IPv4 属于本机及网络可信，经授权按[升级流程](#升级恢复和停用)在预演与正式命令中都加 `--lan-ip <本机私有 IPv4>`。复查绑定和证书，再用同网设备验证实际链接。
 
-绑定的地址离开本机后（切换 Wi-Fi 或 DHCP 换址），安装器自动重绑：`bugpilot start`、`bugpilot restart` 和每分钟的定时任务都会检查原地址是否仍在网卡上，失效时重新探测私有 IPv4，经 `caddy validate` 后改写包装脚本和数据根的 `caddy/Caddyfile`，重启 Caddy 与两个后端，并重画局域网二维码，同时重绑陈旧的活跃局域网网页/静态预览（定时任务也会在主服务在线时自愈 IP、域名、证书或进程漂移的活跃局域网预览）。仍有效的地址不会被改写（多网卡下用 `--lan-ip` 选定的地址保留），仅回环的安装也不会因此开放局域网。本机暂时没有私有 IPv4 时保持现状，`bugpilot doctor` 会指出绑定失效，联网后自动重试。
+绑定的地址离开本机后（切换 Wi-Fi 或 DHCP 换址），安装器自动重绑：`bugpilot start`、`bugpilot restart` 和每分钟的定时任务都会检查原地址是否仍在网卡上，失效时重新探测私有 IPv4。重绑会先检查新地址的 HTTPS 端口，即使 Caddy 已经在旧地址运行。若新端口不可用，保留原配置，不同步 DNS 或重启服务。检查通过后，经 `caddy validate` 校验再改写包装脚本和数据根的 `caddy/Caddyfile`，重启 Caddy 与两个后端，并重画局域网二维码，同时重绑陈旧的活跃局域网网页/静态预览（定时任务也会在主服务在线时自愈 IP、域名、证书或进程漂移的活跃局域网预览）。仍有效的地址不会被改写（多网卡下用 `--lan-ip` 选定的地址保留），仅回环的安装也不会因此开放局域网。本机暂时没有私有 IPv4 时保持现状，`bugpilot doctor` 会指出绑定失效，联网后自动重试。
 
 Caddy 首次成功启动后生成公开 CA 证书：
 
@@ -193,7 +207,7 @@ bugpilot domain remove
 
 ## BugPilot 自身修复预览
 
-预览需要已安装的 Node.js `>=24.20.0 <25`（兼容 `n`/`nvm`/`fnm`/`volta`/`mise`/Homebrew）、npm、Caddy 和已生成的局域网 CA，不自动安装运行时。BugPilot 自身单仓库工单修复完成后会自动启动预览（管理员也可在详情页手动启动或重试）：系统在 `~/.bugpilot/previews/` 创建独立快照和数据，实际执行 `npm ci` 与前端构建，并在随机端口提供 `https://<局域网IPv4>:<端口>`。局域网设备仍需信任同一 BugPilot CA；预览不经过 Cloudflare，不开放公网。
+预览需要已安装的 Node.js `>=24.20.0 <25`、配套 npm、Caddy 和已生成的局域网 CA。工具查找见[安装位置与路径](#安装位置与路径)，不会自动安装运行时。BugPilot 自身单仓库工单修复完成后会自动启动预览（管理员也可在详情页手动启动或重试）：系统在 `~/.bugpilot/previews/` 创建独立快照和数据，实际执行 `npm ci` 与前端构建，并在随机端口提供 `https://<局域网IPv4>:<端口>`。局域网设备仍需信任同一 BugPilot CA；预览不经过 Cloudflare，不开放公网。
 
 详情页向提报人显示预览专用邀请码；不能使用正式邀请码代替。预览项目禁用 Agent，操作不影响正式数据库。关闭、打回或停止后进程和预览数据被清理，原修复分支保留。端口被防火墙拦截、依赖未缓存或构建失败时按运行记录处理，不关闭安全校验。
 
@@ -214,7 +228,9 @@ bugpilot static-preview disable --project P0001
 bugpilot static-preview remove --project P0001
 ```
 
-在项目根目录运行 `bugpilot init` 时，第 4 步向导也会自动识别并引导绑定网页静态预览。登记后可在网页「项目设置」切换启用与「修复后自动构建并启动预览」开关；选择 `lan` 局域网 HTTPS 时项目成员与手机（需已信任 BugPilot 局域网根证书）均可直接扫码复测，选择 `loopback` 时仅在当前 Mac 的 `127.0.0.1` 打开。需要动态业务后端或 SSR 进程的项目，继续用手工发布复测。
+在项目根目录运行 `bugpilot init` 时，第 4 步也会识别网页静态预览。首次登记时向导默认仅本机访问，不启用预览或自动构建。新 Node 配方默认只使用离线缓存，允许联网安装锁定的依赖时请在向导中确认，或显式传 `--install-network https`。原样重复登记保留已保存的设置。更换命令、目录或访问范围时需重新选择权限。
+
+登记后可在网页「项目设置」切换启用与「修复后自动构建并启动预览」开关。选择 `lan` 局域网 HTTPS 时项目成员与手机（需已信任 BugPilot 局域网根证书）均可直接扫码复测，选择 `loopback` 时仅在当前 Mac 的 `127.0.0.1` 打开。需要动态业务后端或 SSR 进程的项目，继续用手工发布复测。
 
 ## 可选：微信小程序预览
 
@@ -223,8 +239,8 @@ bugpilot static-preview remove --project P0001
 1. 前置：固定可信安装布局内已有满足工程声明的 Node.js，仓库未声明版本时在下一步用 `--node` 登记兜底版本；不自动安装运行时。
 2. `bugpilot wechat setup`：用随包锁定清单把 `miniprogram-ci` 装进数据根的受管工具目录。安装会访问 npm 公共源，在读不到业务源码、托管私钥和用户凭据的沙箱内执行；每轮预览的依赖安装同样只访问公共源。
 3. 在项目仓库目录运行 `bugpilot wechat set`（不带参数时在交互终端自动进入上下选择向导：依次扫描并选择工程目录、基线构建脚本、产物目录、AppID、下载目录中的 `.key` 私钥、编译网络、监听路径与兜底 Node 版本；仓库内被 Git 忽略的本地配置文件在编译阶段自动只读关联，无需手动勾选），或直接传参非交互登记：`bugpilot wechat set --test-script <脚本名> --test-dist <产物目录> --test-appid <AppID> [--test-key <私钥文件>] [--dir <子目录>] [--restore <被忽略路径>] [--build-network none|https] [--watch <监听路径>] [--robot <1-30 或区间，默认 1-30>] [--node <版本>]`。脚本须是基线对应 `package.json` 已有的键；`--dir` 默认仓库根；编译阶段在 `npm ci` 之后自动只读关联安全的未入库本地配置（排除 `node_modules`、`dist`、瞬态缓存与 `.key` 私钥），`--restore` 保留供命令行显式指定；`--build-network` 默认 `none`（断网编译），构建期需拉取公开 HTTPS 资源时可设为 `https`（仅 443 与 DNS，禁回环）；`--watch` 可重复，留空则所有修复都触发自动出码，设置后仅改动命中监听路径前缀时才自动出码（手动生成不受限）；私钥复制进数据根的 `wechat/<项目编号>/` 后请删除下载原件（同 AppID 已有托管私钥时重新 `set` 可省略 `--test-key` 沿用旧私钥）。默认 `robot` 池为 `1-30`（高编号优先分配，避开常见外部 CI 占用），同 AppID 多问题可并存就绪，超池上限时自动复用最久未用的 `robot` 且不阻塞出码。`bugpilot wechat show` 查看登记与就绪状态，`bugpilot wechat remove` 删除登记与托管私钥。
-4. 首次在交互终端登记且真实出码预检就绪时，输入 `y` 可接受三项默认设置：启用微信预览、修复后自动向微信（可能经 COS）出码、确认关闭后自动合入本地基线。回车只登记，稍后可在「项目设置」分别开启；手动出码用问题详情页的「生成预览码」。
-5. 如需离线验证，可先用占位模式：`bugpilot wechat placeholder on` 后出码不联网，不需要私钥与已安装工具，就绪卡片标明「占位二维码：未上传微信，不可扫码」。拿到代码上传私钥后执行 `bugpilot wechat set … --test-key …`、`bugpilot wechat placeholder off`，再生成一次预览码即为真实出码；真实出码失败不会回退占位。
+4. 首次在交互终端运行 `bugpilot wechat set` 且真实出码预检就绪时，先确认是否启用微信预览。手动出码用问题详情页的「生成预览码」。若选择修复后自动执行构建脚本，还须分别允许联网下载依赖、使用托管私钥向微信发送测试构建包（可能经 COS）。复测确认关闭后自动合入本地基线需另行确认。新权限默认关闭。确认期间若预览配置、出码模式、仓库或合入开关已变化，登记仍保留，本次选择不生效。重复登记不会自动恢复已关闭的开关。
+5. 如需离线验证，可先用占位模式：`bugpilot wechat placeholder on` 后出码不联网，不需要私钥与已安装工具，就绪卡片标明「占位二维码：未上传微信，不可扫码」。退出占位模式前，停止未结束的微信预览，并在各项目设置里关闭「修复后自动生成预览码」。已停用预览的项目也能单独关闭这个开关。拿到代码上传私钥后执行 `bugpilot wechat set … --test-key …` 和 `bugpilot wechat placeholder off`。此后出码会将测试包发往微信，按需重新授权自动出码。真实出码失败不会回退占位。
 
 升级与 `bugpilot wechat setup`、`remove` 遇到未完成的微信预览会拒绝，先在详情页停止对应预览；`bugpilot stop` 先标记并等待出码执行器退出。隔离规则、权限边界与合入逻辑见[修复与隔离](REPAIR.md)。
 
@@ -233,7 +249,7 @@ bugpilot static-preview remove --project P0001
 Android 预览让测试人员在真机上安装复测。管理员登记包名与签名证书后，安装包有两种来源：修复完成后由 BugPilot 从修复提交隔离构建，或在「发布复测」时附上一份已签名的安装包。安装包只保存在这台 Mac 的数据根，下载沿用 BugPilot 登录，不经第三方分发；BugPilot 不托管签名密钥库，也不代为上架。
 
 1. **前置**：本机有 Android SDK 的 build-tools（版本目录里同时有 `aapt2` 与 `lib/apksigner.jar`，多个版本取最高）和可用的 JDK（统一探测 `JAVA_HOME`、`SDKMAN`、`/usr/libexec/java_home`、Homebrew `openjdk`/`openjdk@*`、系统 `/Library/Java/JavaVirtualMachines`、`mise`/`asdf` 与 Android Studio JBR）。安装包由这两样工具在断网沙箱里读出包名、版本与签名证书；缺任一工具时上传与构建都被拒绝，不会跳过校验。只附上传的安装包时不需要更多工具。要隔离构建时，另外需要：使用 npm 依赖的仓库声明的 Node.js 已装好（支持 `n`/`nvm`/`fnm`/`Volta`/`mise`/`asdf`/Homebrew，未声明且无兜底则不能构建，不会代装）；Flutter 工程已安装匹配版本的 Flutter SDK（支持 `FVM`、独立 Flutter SDK、Homebrew、`mise`/`asdf`）；Android SDK 依次查找 `ANDROID_HOME`、`ANDROID_SDK_ROOT`、`~/Library/Android/sdk` 与 Homebrew `android-commandlinetools`；Gradle 等其余工具由构建命令自己使用（`GRADLE_HOME`、SDKMAN、`mise`/`asdf` 与 Homebrew 安装的 Gradle 对构建可读），BugPilot 不安装、不升级。
-2. **登记**：在项目仓库目录运行 `bugpilot init`（五步一站式向导会自动引导绑定匹配的预览端）或单独运行 `bugpilot android set` 进入交互向导（自动识别包名，支持从 `android/key.properties` 密钥库、已构建 APK 或本机 `~/.android/debug.keystore` 直接提取公开 SHA-256 指纹，无需手工导出 `.cer`，并可当场一键启用预览与自动构建），也可非交互传参登记：`bugpilot android set --package <applicationId> (--cert <签名证书.cer> | --cert-sha256 <64位HEX>) [--enable] [--auto-build]`。证书与密钥库只用于单次提取 SHA-256 指纹，BugPilot 不保存证书、密钥库或口令；登记指纹与本机 `~/.android/debug.keystore` 一致时，隔离构建仅在编译阶段将该 `debug.keystore` 单文件置入临时运行目录以保持新项目默认签名一致。`bugpilot android show` 查看登记、构建配方与工具就绪状态；`bugpilot android remove` 删除登记（项目有进行中的构建，或仍有随发布提供的安装包时拒绝）。已有暂存上传、进行中的构建或仍在提供的安装包时，不能修改包名或签名证书，先停止或移除相关产物；单独更新构建配方不受此限制。
+2. **登记**：在项目仓库目录运行 `bugpilot init`（五步一站式向导会自动引导绑定匹配的预览端）或单独运行 `bugpilot android set` 进入交互向导（自动识别包名，支持从 `android/key.properties` 密钥库、已构建 APK 或本机 `~/.android/debug.keystore` 直接提取公开 SHA-256 指纹，无需手工导出 `.cer`，预览、自动构建和合入分别选择），也可非交互传参登记：`bugpilot android set --package <applicationId> (--cert <签名证书.cer> | --cert-sha256 <64位HEX>) [--enable] [--auto-build]`。证书与密钥库只用于单次提取 SHA-256 指纹，BugPilot 不保存证书、密钥库或口令；登记指纹与本机 `~/.android/debug.keystore` 一致时，隔离构建仅在编译阶段将该 `debug.keystore` 单文件置入临时运行目录以保持新项目默认签名一致。`bugpilot android show` 查看登记、构建配方与工具就绪状态；`bugpilot android remove` 删除登记（项目有进行中的构建，或仍有随发布提供的安装包时拒绝）。已有暂存上传、进行中的构建或仍在提供的安装包时，不能修改包名或签名证书，先停止或移除相关产物；单独更新构建配方不受此限制。
 3. **构建配方**（需要隔离构建时登记）：`bugpilot android set --build-command "<命令>" --apk "<产物规则>" [--restore <仓库内被忽略的路径>] [--watch <监听路径>]`。命令在修复提交快照的根目录执行；仓库内被 Git 忽略的本地签名与配置文件（如 `android/key.properties`、`*.jks`/`*.keystore`、`.env*`、`google-services.json` 等）会在依赖安装完成并复核控制面后**自动按单文件只读关联**进编译快照（自动排除 `local.properties`、`gradlew`、`build/`、`.dart_tool/` 等生成物），交互向导无需手工勾选 `--restore`（命令行仍保留可选 `--restore` 显式指定）；`--apk` 是安装包相对快照根目录的匹配规则，可重复，合起来须恰好匹配一个文件；`--watch` 可重复，设置后仅修复提交改动命中监听路径前缀时才自动构建（手动构建不受限，`--clear-watch` 清除过滤）。`--clear-build` 清除配方，回到只能附上传的安装包。
 4. **隔离构建**：问题进入「已修改」且开启「修复后自动构建」时自动排队，管理员也可以在 Android 卡片里手动构建。执行器一次只构建一个：取修复提交的快照，快照里有 `package-lock.json` 时先 `npm ci`（只放行公共 HTTPS 源），挂回托管输入后执行构建命令，收集到产物再在断网沙箱里复核包名与签名证书指纹，一致才算就绪并进入「待复测」。不予构建：多仓库工单；修复提交改动了 `package.json`、锁文件、npm 配置、Gradle 构建脚本/Wrapper/`buildSrc`、`scripts/**`、`native/**` 或 Vite 配置；产物不是恰好一个；包名或签名与登记不符（产物不保留）。单轮上限 35 分钟（依赖安装 15 分钟、构建 20 分钟），可以在卡片里停止。构建命令在沙箱里运行：除挂回的路径外读不到业务仓库、数据根与用户目录的其他部分，但可以联网、访问本机端口，签名口令对它可读——登记构建命令即信任这条命令。首次构建会下载依赖，缓存在 `~/.bugpilot/cache/android/<项目编号>/`，之后复用；日志在数据根的 `logs/android/`，管理员可在卡片里查看脱敏后的尾部。
 5. **附安装包发布**：问题处于「已修改」、其他端没有在生成时，点「发布复测」，填写测试版本并拖入 APK（不超过 512 MiB）。包名与签名证书指纹必须与登记值一致，否则上传被拒并说明原因。校验通过后，安装包随发布记录一起入库；详情页的 Android 卡片显示版本、大小与 SHA-256，并提供「下载安装包」「安装步骤」和二维码。
@@ -247,7 +263,7 @@ Android 预览让测试人员在真机上安装复测。管理员登记包名与
 iOS 预览让测试人员在已注册的 iPhone / iPad 真机上直接无线安装或下载 `.ipa` 复测。管理员登记 Bundle ID 与签名证书后，安装包可由 BugPilot 从修复提交隔离归档导出，或在「发布复测」时附上一份已签名的 `.ipa`（支持与 Android 安装包同次发布）。安装包只保存在这台 Mac 的数据根；BugPilot 不保存开发者私钥或 Apple ID，也不代为提交 App Store / TestFlight。
 
 1. **前置**：本机具备 `/usr/bin/codesign` 与 `/usr/bin/security`（断网校验必需，缺任一工具时上传与构建均拒绝）。需要隔离构建时，另需已安装完整 Xcode（`xcodebuild`）、受信任的 CocoaPods（含 `Podfile` 的工程，如 Homebrew `brew install cocoapods` 或 `rbenv` 下的 `pod`）、匹配的 Flutter SDK（Flutter 工程，支持 FVM、独立安装、Homebrew 或 `mise`/`asdf`），以及本机登录钥匙串中的 Apple 开发者签名身份与包含测试机 UDID 的本地描述文件（Development、Ad Hoc 或 Enterprise；**App Store 分发包无法在真机直接扫码安装，会被校验拒绝**）。在无人值守构建前，请在钥匙串访问中确认签名私钥允许 `codesign` 访问（或先在本机终端手工执行一次归档签名并点击「始终允许」），避免系统弹窗阻塞后台构建。
-2. **登记**：在项目仓库目录运行 `bugpilot init`（一站式向导）或 `bugpilot ios set` 进入交互向导（自动扫描工程 Bundle ID，将本机描述文件中的可用证书与登录钥匙串有效签名身份取交集供一键选择，推荐 Flutter / Xcode 构建命令与产物规则，并可当场一键开启预览与自动构建），也可传参非交互登记：`bugpilot ios set --bundle-id <BundleID> (--cert <证书.cer/.pem> | --cert-sha256 <64位HEX>) [--enable] [--auto-build]`。`bugpilot ios show` 查看登记、配方与工具就绪状态；`bugpilot ios remove` 删除登记（有进行中的构建或仍在提供的安装包时拒绝）。
+2. **登记**：在项目仓库目录运行 `bugpilot init`（一站式向导）或 `bugpilot ios set` 进入交互向导（自动扫描工程 Bundle ID，经授权后将本机描述文件中的可用证书与登录钥匙串有效签名身份取交集供一键选择，推荐 Flutter / Xcode 构建命令与产物规则，预览、自动构建和合入分别选择），也可传参非交互登记：`bugpilot ios set --bundle-id <BundleID> (--cert <证书.cer/.pem> | --cert-sha256 <64位HEX>) [--enable] [--auto-build]`。`bugpilot ios show` 查看登记、配方与工具就绪状态；`bugpilot ios remove` 删除登记（有进行中的构建或仍在提供的安装包时拒绝）。
 3. **构建配方**（需要隔离构建时登记）：`bugpilot ios set --build-command "<命令>" --ipa "<产物规则>" [--restore <仓库内被忽略的路径>] [--watch <监听路径>]`。Flutter 工程常用 `--build-command "fvm flutter build ipa --release --no-pub --export-method development" --ipa "build/ios/ipa/*.ipa"`（或 `--export-method ad-hoc`）；原生 Xcode 工程可使用 `xcodebuild archive` 与 `-exportArchive`。仓库内未入库的本地配置文件（如 `.env*`、`GoogleService-Info.plist` 等，自动排除 `Pods/`、`Generated.xcconfig`、`*.framework` 等生成物）在依赖安装并复核控制面后自动单文件只读关联，交互向导无需询问 `--restore`（命令行仍保留可选 `--restore`）；`--watch` 可重复，仅修复改动命中监听路径前缀时才自动构建（`--clear-watch` 清除过滤，`--clear-build` 清除配方）。
 4. **隔离构建**：问题进入「已修改」且开启「修复后自动构建」时自动排队，管理员也可在 iOS 卡片手动构建。执行器（`bugpilot ios-worker`）全局串行：从修复提交解包快照，在仅放行公共 HTTPS 的沙箱内执行 `flutter pub get --enforce-lockfile` 与 `pod install`（此阶段不暴露钥匙串与 `--restore`），复核控制面未变后只读接入登录钥匙串与本机描述文件执行编译导出，收集唯一 `.ipa` 后在断网沙箱内用 `codesign` 与 `security cms` 复核 Bundle ID、签名证书指纹、描述文件有效期与导出方式，通过后进入「待复测」。多仓库工单或修复改动了 `pubspec`、`Podfile`、`Info.plist`、`*.entitlements`、`ExportOptions*.plist`、`*.xcodeproj`/`*.xcworkspace`、`scripts/**`、`native/**` 时拒绝构建。单轮上限 40 分钟（依赖安装 15 分钟、编译导出 25 分钟），日志位于数据根 `logs/ios/`。
 5. **附安装包发布**：问题处于「已修改」、其他端未在生成时，点「发布复测」，填写测试版本并拖入 `.ipa`（局域网上限 512 MiB，外网入口上限 100 MB；可同时附 `.apk` 与 `.ipa`）。断网校验通过后随发布入库，卡片展示版本号、Build 号、导出类型（Development / Ad Hoc / Enterprise）、已注册设备数、描述文件到期日与 SHA-256。
@@ -271,7 +287,7 @@ BugPilot 内置标准的 **Plugin（`SKILL.md` + `MCP` 组合包）**，原生�
    ```sh
    bugpilot connect
    ```
-   在交互终端直接运行 `bugpilot connect` 会弹出多选菜单（`↑↓` 移动、`空格键` 勾选具体要接入的助手、`a` 全选、`回车` 确认执行）；也可用 `bugpilot connect --all` 直接同步全部已检测到的助手、`bugpilot connect --agent <名称>`（如 `zcode`、`minimax-code`、`kimi-code`、`antigravity` 等）指定单个助手、`bugpilot connect --path <skills目录>` 同步到自定义目录，或用 `bugpilot connect uninstall` 交互勾选移除受管条目。
+   脚本安装和卸载必须指定目标，旧脚本若要处理全部助手，应明确添加 `--all`。旧配置没有归属记录时请先[核对冲突项](AGENT-PLUGIN.md#支持的-ai-助手)。在交互终端直接运行 `bugpilot connect` 会弹出多选菜单（`↑↓` 移动、`空格键` 勾选具体要接入的助手、`a` 全选、`回车` 确认执行）；也可用 `bugpilot connect --all` 直接同步全部已检测到的助手、`bugpilot connect --agent <名称>`（如 `zcode`、`minimax-code`、`kimi-code`、`antigravity` 等）指定单个助手、`bugpilot connect --path <skills目录>` 同步到自定义目录，或用 `bugpilot connect uninstall` 交互勾选移除受管条目。
 2. **其他电脑（Windows / Linux / 另一台 Mac）成员接入**（无需安装 BugPilot 服务端，仅需 Python 3.9+ 与个人邀请码）：
    - 成员在浏览器登录 BugPilot，进入 **「设置 → 个人账号 → AI 助手插件」** 下载 `bugpilot-agent-plugin.zip`（管理员也可在宿主机运行 `bugpilot connect export` 导出；压缩包已脱敏，不含任何邀请码或私钥，局域网自签入口自动附带公开 `root.crt`）。
    - 解压后进入 `bugpilot` 目录运行 `python3 bin/install_plugin.py`（Windows 运行 `py bin\install_plugin.py`），同样用**空格键勾选**目标助手并回车，再按提示隐藏输入个人邀请码并通过在线验证后即完成安装（个人邀请码仅以当前用户权限保存在本机配置目录）。
@@ -377,12 +393,32 @@ ingress:
 
 只有确实需要公网受邀访问的项目才运行 `bugpilot access both --project ID`；回到纯内网用 `bugpilot access lan --project ID`。检查无 Access 身份时请求被拒绝、有身份但未受邀时看不到项目、受邀账号也不能访问仅 LAN 的项目和附件。需要撤销公开入口时，关闭隧道路由并把项目切回 `lan`。
 
+## 存储盘点与换机
+
+在项目目录运行 `bugpilot status` 查看数据盘剩余空间。运行 `bugpilot doctor` 查看数据库及 WAL、附件、日志、升级备份、证书与密钥、配置、安装包与二维码、缓存、预览和隔离工作树的分类占用。存储统计只读文件元数据。完整体检报告还含本机路径与服务信息，分享前需脱敏。
+
+- `doctor --json` 的 `storage.free_bytes` 取数据根所在卷，无法读取时为 `null`。各类 `storage.usage.*.bytes` 累加文件逻辑长度，外置目录可能在其他卷。每类最多扫描 2,048 个目录项、16 层，点名的配置文件另计。遇到上限、链接、特殊文件或无法读取的路径时标记 `partial=true`。这些数值不能用来估算实际可回收空间。
+- `storage.usage.backups.database_snapshots` 只统计发现的 `backups/*/bugpilot.sqlite3` 普通文件。恢复前还需核对摘要、版本和完整性。`storage.hints` 提供备份和清理提示。
+- 先用 `bugpilot clean --dry-run` 预演清理历史隔离工作树。省略 `--project` 会检查全部项目。传入空值会报错。可用 `--project P0001` 限定项目，加入 `--branches` 才会检查可删除的已合入修复分支。预演不会删除文件。正式清理需交互确认，非交互或 JSON 执行需显式传 `--yes`。此命令不清理问题记录、附件、备份、证书或依赖缓存。
+
+**换机和独立恢复**需要人工核对。当前没有一键迁移命令。以下步骤也适用于在隔离目录验证备份。
+
+1. 在原机按项目暂停自动修复。停止新提报、后台派发、构建和预览，核对待合入任务，待活动任务结束后停止服务与外网入口。暂停项目本身不会取消待合入或外发任务。记录程序目录标识、版本、项目清单和各仓库主分支。
+2. 在权限为 0700 的独立目录用 SQLite 备份接口或 `.backup` 取得一致快照。连同摘要、匹配的发行程序和同一时点的 `attachments/` 单独安全保存。按需保存二维码、安装包、受管配置和日志。邀请码、登录会话、直装令牌、证书私钥、签名材料和模型凭据按敏感资料加密保管。另行备份业务仓库、未推送的修复分支和工作区草稿。
+3. 在副本核对快照摘要，执行 `PRAGMA integrity_check` 应只返回 `ok`，`PRAGMA foreign_key_check` 应无记录。升级前快照配套 `manifest.json` 中的 `previous` 程序。检查 `user_version`、`db_release`、`db_min_version` 与相应程序一致。新机先准备匹配的运行环境，保持服务、外发和自动任务停用。同版本号重装也可能改变程序目录标识，禁止直接覆盖现库、编辑版本字段或强切 `current`。
+4. 在隔离环境恢复数据副本和匹配附件，按原权限核对项目、成员、提报、评论和图片。核对仓库绝对路径、Git 目录身份、主分支及本地修复提交。逐仓运行 `bugpilot inspect --json` 检查登记和工具链。另行恢复或重配模型登录、证书信任、签名、微信、通知和外网设置。不要复制运行中的锁、进程状态或依赖旧机器路径的工作树来恢复执行。
+5. 用 `bugpilot doctor --json` 复查宿主机与项目。人工核对未完成的合入、通知、安装令牌和会话，确认旧机不会重复执行任务。无法证明匹配时保留原件和隔离副本，交管理员处理。经确认后再恢复服务，对已核验的仓库逐个运行 `bugpilot resume`。
+
 ## 升级、恢复和停用
 
-1. **升级前**。使用可信发行目录或干净的源码副本，先按[安装来源](#选择安装来源)准备前端。在新版目录运行 `python3.13 scripts/install.py upgrade --dry-run`，核对数据根、端口与路径。安装器自动持有 `worker.lock` 直至切换或回滚结束，无需手工加锁。修复、合入占锁时会拒绝升级。准备前和切换前还会检查微信排队、构建、出码、刷码以及 Android 与 iOS 构建任务。等待任务结束后重试。
-2. **备份**。用 SQLite `.backup` 等一致性备份方式保存数据库，按需备份附件、项目设置和 Caddy CA。勿直接复制正在写入的数据库，也不要对外分享备份。
-3. **切换**。执行 `python3.13 scripts/install.py upgrade`，安装器拒绝 `upgrade` 到更低的数字版本，切换前检查候选 CLI 的接入能力，再切换 `current` 并重载服务，旧版和数据保留。重复[接入能力检查](#自动化接入)，运行 `bugpilot doctor` 确认服务已恢复，检查原项目设置。
-4. **失败恢复**。准备失败时原版继续运行。切换失败时安装器尝试恢复旧包装器和服务。若恢复不完整，保留 `current`、`versions/` 和日志，不强制覆盖文件。可从之前的可信发行包恢复程序，数据迁移不兼容时还需恢复备份。
+**自举项目**在基线引入新的受保护路径前，先暂停 BugPilot 对自身的自动修复，等在途修复结束。升级后核实实际运行的 Worker 所用 `repair._PROTECTED` 已覆盖新路径，再恢复自举。只更新源码不会改变已安装的守卫。
+
+1. **核对安装**。使用可信发行目录或干净的源码副本，先按[安装来源](#选择安装来源)准备前端。在新目录运行 `python3.13 scripts/install.py upgrade --dry-run`，核对数据根、端口、PATH 来源和 Caddy 路径。预检仅跳过已有受管服务正在使用的原地址与端口，换端口或新增地址时会检查可用性。请先处理预检警告，预演和正式升级使用相同的选项与环境。已有安装执行 `install` 和 `upgrade` 均核对受管标记、`current`、程序版本和包装器，拒绝降级。同版本重装会生成新的程序目录，也执行备份、迁移检查和切换，保留旧程序与业务数据。
+2. **保存文件数据**。安排维护时段，暂停人工写入和外部任务。安装器只自动备份 SQLite 与受管 Caddy 配置，保留原程序内的包装器和服务定义。请另行安全备份附件、二维码、安装包、配方、Caddy 存储与 CA、自有域名证书、微信和签名密钥等文件，保留原权限。钥匙串、外部凭据和业务仓库按各自方式备份。备份含成员和凭据，禁止对外分享。不要直接复制正在写入的 SQLite 文件。
+3. **执行升级**。运行 `python3.13 scripts/install.py upgrade`。准备前和切换前检查修复、合入、通知派发与各端预览任务，遇到占用请等任务结束再试。准备程序期间原版仍可工作。切换及恢复期间持有 `worker.lock`、`merge.lock`、`notify.lock`。已有数据库至少预留库大小三倍加 16 MiB 的磁盘空间。安装器以 SQLite 备份接口取含 WAL 已提交数据的一致快照，保存到数据根 `backups/<候选目录名>/`（目录 0700、备份 0600），校验摘要、完整性和外键，再用候选程序在副本上执行迁移，并对照新库结构检查应用必需字段。
+4. **验证切换**。维护期间阻止网页、CLI 和后台业务写入。受管服务通过候选版本健康检查后，在写锁内复核快照，单事务迁移原库并写入结构版本（`PRAGMA user_version`）、最低兼容程序版本（`settings.db_min_version`）与程序目录标识（`settings.db_release`）。仅旧程序和旧库均未引入版本协议时接受无版本记录。完成后运行 `bugpilot doctor` 并复核项目、成员、附件与接入设置。仅做隔离测试时可在临时用户目录和数据根使用 `--no-services`，跳过服务管理、端口与服务健康检查，仍会校验 Caddy 配置和安装依赖。该选项不能直接覆盖现有服务安装。
+5. **失败和中断**。准备失败时旧版保持不变。切换失败时，只有当前库与升级前快照一致才恢复旧程序、配置和原服务。迁移事务已提交或初装已创建数据库时，保留匹配的新程序。若数据根有 `.upgrade.json`，使用相同数据根、发行目录和服务选项重新执行原命令，本次仅处理上次升级，按输出核对生效版本。安装器不会用旧备份自动覆盖当前库。无版本记录的旧程序无法识别维护标记，安装器核对并恢复原程序与数据后才解除维护、重启原服务。若启动或健康检查失败，安装器会尝试停止这些服务并恢复标记。重试时如发现新写入，转人工处理。
+6. **需要人工处理时**。若发现新写入、备份损坏、版本或文件不匹配，保持维护状态，不删除标记、不手动改 `current`、不运行旧程序。保留服务日志、`versions/`、`.upgrade.json` 和 `backups/`，先用 SQLite `.backup` 将当前库另存至私有目录，再对副本做 `PRAGMA integrity_check`、`PRAGMA foreign_key_check`，按 `manifest.json` 核对摘要、程序和库版本。请管理员在隔离目录验证可用的程序与数据组合，核对新增记录并恢复相应时点的附件、配置及密钥。排除故障后重跑原命令，仍无法证明一致时保留两份数据交人工恢复。
 
 | 命令 | 行为 |
 | --- | --- |
@@ -395,8 +431,20 @@ ingress:
 
 ## 从源码打包
 
-按[源码构建步骤](#选择安装来源)生成 `web/dist`，再运行 `python3.13 scripts/package.py`。默认输出 `dist/bugpilot-版本-macos.tar.gz`，可用 `--output` 指定新的 `.tar.gz` 路径。版本取自 `src/bugpilot/__init__.py` 的 `__version__`。包仅收录预构建 SPA、CLI 源码（含出码工具的锁定清单）、依赖清单、安装/打包脚本，以及 `README.md`、`get-started.md`、`docs/INSTALL.md`、`docs/REPAIR.md`、`docs/AGENT-PLUGIN.md`，不包含现有 venv、`node_modules`、用户配置、证书或数据库。
+发布时使用标准名 `bugpilot-X.Y.Z-macos.tar.gz` 和同名 `.sha256`，核对标签、包内版本和启动指南一致。自定义路径可供临时验证，保留以前的发行物。摘要用于完整性校验，仍须核实来源。Python 约束固定版本，不包含每种平台安装包的独立哈希。
 
-发行包和校验文件须成对提供。在输出目录运行 `shasum -a 256 bugpilot-0.1.1-macos.tar.gz > bugpilot-0.1.1-macos.tar.gz.sha256`（按实际版本替换文件名）。下载方在解包前校验文件名与摘要。
+**复现构建环境**。在独立的源码副本中使用 `.python-version` 的 Python 3.13.13 与 `.node-version` 的 Node 24.20.0。本次核验使用 pip 26.0.1、npm 11.19.0、Ruff 0.15.13，浏览器验收另用 Playwright 1.61.1 和配套 Chromium。Ruff 和 Playwright 仅用于开发检查。另核对了 fd 10.4.2 与本机 Pi 包 1.12.0 的版本，真实模型兼容性见 [Agents](#agents)。前端依赖由 `web/package-lock.json` 锁定，微信出码工具单独使用 `src/bugpilot/previews/miniprogram-ci/package-lock.json`。开发环境用 `.venv/bin/python -m pip install -r requirements.txt -c requirements.lock` 安装与发行版相同的 Python 依赖，执行[源码维护检查](../README.md#从源码维护)。
 
-发行包必须包含根目录 `LICENSE`。`web/dist/licenses/THIRD-PARTY.md` 由 Vite 按实际打包的前端模块生成；字体 OFL 文本在同目录。第三方声明不代表 BugPilot 自身的许可证。
+**构建和核对**。按[源码构建步骤](#选择安装来源)生成全新的 `web/dist`。在源码根执行以下命令，示例文件名中的版本应与 `src/bugpilot/__init__.py` 的 `__version__` 一致。
+
+```sh
+python3.13 scripts/package.py
+(cd dist && shasum -a 256 -c bugpilot-0.1.1-macos.tar.gz.sha256)
+tar -tzf dist/bugpilot-0.1.1-macos.tar.gz
+.venv/bin/python tests/release.py dist/bugpilot-0.1.1-macos.tar.gz
+```
+
+- 打包器自动生成 `dist/bugpilot-版本-macos.tar.gz` 和同名追加 `.sha256` 的校验文件。任一文件已存在都会停止，请用 `--output` 指定新的 `.tar.gz` 路径并相应修改核对命令。校验文件只记录包名和 SHA-256，须与包成对保留，下载方还要核实来源。
+- 对照 `scripts/install.py` 的 `REQUIRED` 和 `web/dist/manifest.json` 检查文件清单。只收录程序源码、插件资源、锁定清单、安装与打包脚本、指定文档、预构建 SPA 和许可。构建资源从 `index.html` 入口沿清单引用收录。源码和前端产物中出现未列出的文件或符号链接会中止打包，普通 Python 缓存与 `.DS_Store` 不入包。请排查目录来源并重新构建。不要将 venv、`node_modules`、用户配置、证书或数据库加入清单。
+- 必须包含根目录 `LICENSE`、Vite 按实际打包模块生成的 `web/dist/licenses/THIRD-PARTY.md` 及字体许可 `web/dist/licenses/LICENSE-NotoSansSC.txt`。第三方声明与项目本身的许可分开核对。
+- `tests/release.py` 先核对摘要，再在临时 HOME 和数据根执行无服务安装与升级。它检查 `pip check` 和全部运行依赖版本、CLI 接入、项目与附件、数据库备份和升级后读取。另在隔离目录用原程序、快照和单独保存的附件演练恢复。需准备 Caddy 和 Python 包来源。此测试不启动本机 LaunchAgent，也不验证真实局域网或外网入口。
