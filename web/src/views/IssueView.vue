@@ -6,6 +6,7 @@ import { ApiError, api, checked } from '../api'
 import type { BuildPreview, Project, Transition } from '../api'
 import { isBuilding, type PlatformKey, testVersionLabels } from '../buildPlatforms'
 import AsyncState from '../components/AsyncState.vue'
+import ConfirmDialog from '../components/ConfirmDialog.vue'
 import IssueActions from '../components/IssueActions.vue'
 import IssueBuildPreview from '../components/IssueBuildPreview.vue'
 import IssuePreview from '../components/IssuePreview.vue'
@@ -50,6 +51,22 @@ const attachments = computed(
 )
 const runs = computed(() => [...(detail.data.value?.runs ?? [])].sort((a, b) => b.id - a.id))
 const latestMerge = computed(() => runs.value.find((run) => run.stage === 'merge'))
+const cancelMergeId = shallowRef<number>()
+function askCancelMerge(id: number) {
+  transition.error.value = ''
+  cancelMergeId.value = id
+}
+function confirmCancelMerge() {
+  if (cancelMergeId.value !== undefined) {
+    change({ action: 'cancel_merge', expected_run_id: cancelMergeId.value })
+  }
+}
+watch(
+  [number, () => props.project.id, () => latestMerge.value?.result, () => latestMerge.value?.id],
+  () => {
+    cancelMergeId.value = undefined
+  },
+)
 // 只登记微信的项目沿用线上微信卡；其余登记了端的项目用统一的构建预览卡。
 const wechatEntry = computed(() => {
   const [first, second] = detail.data.value?.preview?.platforms ?? []
@@ -140,12 +157,18 @@ function change(body: Transition, files?: File[]) {
         signal: AbortSignal.timeout(25_000),
       }),
     ).catch((cause: unknown) => {
-      if (body.expected_run_id !== undefined && cause instanceof ApiError && cause.status === 409) {
+      if (
+        (body.expected_run_id !== undefined || body.expected_revision !== undefined) &&
+        cause instanceof ApiError &&
+        cause.status === 409
+      ) {
+        cancelMergeId.value = undefined
         detail.reload()
         showToast(cause.message, 'error')
       }
       throw cause
     })
+    if (body.action === 'cancel_merge') cancelMergeId.value = undefined
     if (detail.data.value) detail.data.value = { ...detail.data.value, bug }
     detail.reloadSilent()
     void workspace.loadProjects({ silent: true })
@@ -256,6 +279,40 @@ async function copyDetail() {
                   修复已合入本地基线分支；未推送、未部署。
                 </span>
                 <span v-else>修复未自动合入，请按运行记录人工处理。</span>
+              </div>
+              <div
+                v-if="
+                  workspace.user?.admin &&
+                  !workspace.user.preview &&
+                  latestMerge?.result === 'waiting' &&
+                  detail.data.value.bug.status === 'closed'
+                "
+              >
+                <button
+                  class="button button-secondary"
+                  type="button"
+                  aria-haspopup="dialog"
+                  :disabled="transition.pending.value"
+                  @click="askCancelMerge(latestMerge.id)"
+                >
+                  取消等待合入
+                </button>
+                <ConfirmDialog
+                  :open="cancelMergeId !== undefined"
+                  title="取消等待合入？"
+                  :subject="`问题 #${number} · 合入记录 #${cancelMergeId}`"
+                  confirm-label="停止重试"
+                  pending-label="正在取消…"
+                  :pending="transition.pending.value"
+                  :error="transition.error.value"
+                  danger
+                  @confirm="confirmCancelMerge"
+                  @dismiss="cancelMergeId = undefined"
+                >
+                  <p>
+                    问题保持关闭，修复分支和本地改动都会保留。此后不再自动重试，如需合入请手动处理。
+                  </p>
+                </ConfirmDialog>
               </div>
               <div class="detail-copy">
                 <h3>描述</h3>

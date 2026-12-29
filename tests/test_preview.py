@@ -180,6 +180,17 @@ class PreviewTest(unittest.TestCase):
         home = self.root / "preview-home"
         control = self.root / "control"
         snapshot = self.root / "snapshot"
+        with db.connect(write=True) as original:
+            rid = original.execute(
+                "INSERT INTO runs(project_id,number,stage,result,started_at,heartbeat,branch) "
+                "VALUES('P0001',1,'merge','waiting',?,0,'bugpilot/bug-P0001-1')",
+                (db.now(),),
+            ).lastrowid
+            original.execute(
+                "INSERT INTO merge_authorizations(run_id,kind,repair_id,repository,target_branch) "
+                "VALUES(?,'admin',?,'original','main')",
+                (rid, self.repair_run),
+            )
         preview.clone_database(self.data, home, control, "P0001", 88, snapshot)
         credentials = json.loads((control / "credentials.json").read_text())
         self.assertEqual(set(credentials["codes"]), {"1", "5"})
@@ -191,6 +202,12 @@ class PreviewTest(unittest.TestCase):
         self.assertEqual(conn.execute("SELECT count(*) FROM settings").fetchone()[0], 0)
         self.assertEqual(
             conn.execute("SELECT count(*) FROM run_requests").fetchone()[0], 0
+        )
+        self.assertEqual(
+            conn.execute("SELECT count(*) FROM merge_authorizations").fetchone()[0], 0
+        )
+        self.assertIsNone(
+            conn.execute("SELECT id FROM runs WHERE id=?", (rid,)).fetchone()
         )
         project = conn.execute("SELECT * FROM projects").fetchone()
         self.assertEqual(project["access"], "lan")

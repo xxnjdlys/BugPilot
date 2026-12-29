@@ -1,5 +1,6 @@
 """Merge an accepted repair commit into a registered local baseline branch."""
 
+from collections.abc import Callable
 from contextlib import ExitStack
 from dataclasses import dataclass
 import os
@@ -251,8 +252,18 @@ def _baseline_checked_out(repo: repair.Repo, home, ref: str) -> bool:
     return True
 
 
-def _apply(repo: repair.Repo, home, ref: str, tip: str, result: str) -> None:
-    if _baseline_checked_out(repo, home, ref):
+def _apply(
+    repo: repair.Repo,
+    home,
+    ref: str,
+    tip: str,
+    result: str,
+    recheck: Callable[[], None] | None = None,
+) -> None:
+    checked_out = _baseline_checked_out(repo, home, ref)
+    if recheck is not None:
+        recheck()
+    if checked_out:
         try:
             repair._git(
                 repo.source,
@@ -269,11 +280,26 @@ def _apply(repo: repair.Repo, home, ref: str, tip: str, result: str) -> None:
             ) from None
         return
     repair._git(
-        repo.source, home, "update-ref", "-m", "BugPilot merge", ref, result, tip
+        repo.source,
+        home,
+        "update-ref",
+        "--no-deref",
+        "-m",
+        "BugPilot merge",
+        ref,
+        result,
+        tip,
     )
 
 
-def merge(repo: repair.Repo, home, fix: str, ticket: str) -> MergeResult:
+def merge(
+    repo: repair.Repo,
+    home,
+    fix: str,
+    ticket: str,
+    *,
+    recheck: Callable[[], None] | None = None,
+) -> MergeResult:
     """Merge exactly one recorded fix; every refusal leaves the baseline unchanged."""
     try:
         if not _OID.fullmatch(fix):
@@ -290,13 +316,23 @@ def merge(repo: repair.Repo, home, fix: str, ticket: str) -> MergeResult:
         repair._git(repo.source, home, "check-ref-format", branch_ref)
         repair._baseline(repo, home)
         tip = repo.base
-        baseline_ref = (
-            repo.branch
-            if repo.branch.startswith("refs/heads/")
-            else f"refs/heads/{repo.branch}"
-        )
+        baseline_ref = f"refs/heads/{repo.branch}"
+        if repo.branch.startswith("refs/heads/"):
+            # A literal branch named "refs/heads/x" collides with the full
+            # name of "x". Never silently substitute one for the other.
+            literal = _git_result(
+                repo, home, "show-ref", "--verify", "--quiet", "--", baseline_ref
+            )
+            if literal.returncode != 1:
+                raise repair.RepairError("基线分支名与完整引用有歧义")
+            baseline_ref = repo.branch
         if branch_ref == baseline_ref:
             raise repair.RepairError("修复分支与基线分支相同")
+        # Git follows symbolic refs on reads and writes. A matching tip alone
+        # cannot prove that the named branch is still the authorized branch.
+        for ref in (baseline_ref, branch_ref):
+            if _git_result(repo, home, "symbolic-ref", "-q", "--", ref).returncode != 1:
+                raise repair.RepairError("基线或修复分支不是可核对的直接引用")
         actual = _oid(
             repair._git(
                 repo.source,
@@ -357,7 +393,7 @@ def merge(repo: repair.Repo, home, fix: str, ticket: str) -> MergeResult:
                     message,
                 )
             )
-        _apply(repo, home, baseline_ref, tip, result)
+        _apply(repo, home, baseline_ref, tip, result, recheck)
         return MergeResult("merged", tip=result)
     except (OSError, subprocess.SubprocessError, repair.RepairError, ValueError) as exc:
         return MergeResult("manual", error=f"仓库 {repo.name}：{exc}")

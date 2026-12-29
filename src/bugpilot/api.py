@@ -464,8 +464,6 @@ def update_project(
         merge = row["auto_merge"]
         branch = row["main_branch"] if data.main_branch is None else data.main_branch
         access = data.access or row["access"]
-        if data.repo_paths is not None or data.main_branch is not None:
-            projects.ensure_idle(ctx.conn, pid)
         if (
             data.repo_paths is not None
             or data.main_branch is not None
@@ -513,6 +511,8 @@ def update_project(
                 disabling_ios=data.ios_enabled is False,
                 disabling_static=data.static_preview_enabled is False,
             )
+            if data.repo_paths is not None or data.main_branch is not None:
+                projects.ensure_idle(ctx.conn, pid, new_repos=payload)
         else:
             projects.check_sharing(ctx.conn, pid, access, payload)
         enabled = data.enabled if data.enabled is not None else row["enabled"]

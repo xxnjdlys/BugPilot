@@ -196,6 +196,7 @@ export function runTarget(run: Run) {
 export const actionLabels = {
   release: '发布复测',
   close: '确认并关闭',
+  cancel_merge: '取消等待合入',
   reopen: '打回重开',
   retry: '重新排队',
   manual: '转人工确认',

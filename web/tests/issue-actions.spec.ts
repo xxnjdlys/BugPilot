@@ -369,7 +369,7 @@ describe('问题处理权限及表单', () => {
     ])
 
     await radios[1]?.setValue(true)
-    expect(dialog.text()).toContain('关闭后将排队合入本地主分支')
+    expect(dialog.text()).toContain('关闭后将排队合入本地 develop 分支')
     expect(dialog.text()).toContain('develop')
     expect(dialog.text()).toContain('12345678')
     await dialog.get('form').trigger('submit')
@@ -443,6 +443,34 @@ describe('问题处理权限及表单', () => {
     await view.setProps({ preview: { ...manual, auto_merge: false } })
     dialog = await openCloseDialog(view)
     expect(dialog.text()).toMatch(/不会自动合并|不自动合并|只更新状态/)
+  })
+
+  it('没有验收编号时也锁定发布时看到的修复与目标', async () => {
+    const first = {
+      ...preview,
+      enabled: false,
+      status: 'idle' as const,
+      acceptance_run_id: null,
+      revision: 'a'.repeat(64),
+    }
+    const view = mount(IssueActions, {
+      props: { bug, user: admin, preview: first, pending: false, error: '' },
+    })
+    const stale = await openActionDialog(view, '发布复测')
+    await stale.get('input').setValue('1.0')
+    const second = { ...first, target_branch: 'develop', revision: 'b'.repeat(64) }
+    await view.setProps({ preview: second })
+    expect(stale.get('[role="alert"]').text()).toContain('合入目标')
+    expect(stale.get<HTMLButtonElement>('button[type="submit"]').element.disabled).toBe(true)
+    await stale.get('form').trigger('submit')
+    expect(view.emitted('transition')).toBeUndefined()
+    await cancelActionDialog(view)
+    const fresh = await openActionDialog(view, '发布复测')
+    await fresh.get('input').setValue('2.0')
+    await fresh.get('form').trigger('submit')
+    expect(view.emitted('transition')).toEqual([
+      [{ action: 'release', version: '2.0', expected_revision: second.revision }],
+    ])
   })
 
   it('同名测试版本被替换时，旧关闭弹窗不能确认新版本', async () => {

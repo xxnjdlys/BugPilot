@@ -632,7 +632,7 @@ def clone_database(
         # WeChat and build runs never reach a copy: no config, detail or artifact follows them.
         for row in source.execute(
             "SELECT * FROM runs WHERE project_id=? AND stage NOT IN ('wechat','build') "
-            "ORDER BY rowid",
+            "AND NOT (stage='merge' AND result IN ('queued','running','waiting')) ORDER BY rowid",
             (pid,),
         ):
             _insert(dest, "runs", row)
@@ -1065,7 +1065,19 @@ def settle(conn, pid: str, number: int) -> None:
         )
 
 
-def mergeable(conn, pid: str, number: int) -> dict[str, str] | None:
+def repository_identity(repo: dict) -> str:
+    """Identify the registered checkout independently of a moving branch tip."""
+    root = Path(repo["path"])
+    try:
+        git = (root / ".git").lstat()
+        if not stat.S_ISDIR(git.st_mode) or root.resolve() != root:
+            return ""
+    except (OSError, RuntimeError):
+        return ""
+    return db.digest(json.dumps([str(root), repo["name"], git.st_dev, git.st_ino]))
+
+
+def mergeable(conn, pid: str, number: int) -> sqlite3.Row | None:
     """Single-repository unique repair commit eligible for explicit admin merge on close."""
     if os.getenv("BUGPILOT_PREVIEW_ID"):
         return None
@@ -1080,7 +1092,7 @@ def mergeable(conn, pid: str, number: int) -> dict[str, str] | None:
     fix = _fix_oid(commits, repos[0]["name"])
     if not fix:
         return None
-    return {"branch": run["branch"], "commits": run["commits"]}
+    return run
 
 
 def accepted(conn, pid: str, number: int):
@@ -1608,6 +1620,24 @@ def view(conn, pid: str, number: int, user_id: int, *, admin: bool) -> Preview:
         merge_on_close=auto_merge and acceptance is not None,
         can_merge_on_close=can_merge_on_close,
         platforms=_platform_views(conn, pid, number, wechat_view),
+    )
+    if len(repos) == 1 and fix:
+        value._repository = repository_identity(repos[0])
+    value.revision = db.digest(
+        json.dumps(
+            [
+                pid,
+                number,
+                bug["status"] if bug else None,
+                value.repair_run_id,
+                value.branch,
+                fix,
+                value._repository,
+                value.target_branch,
+                value.acceptance_run_id,
+                auto_merge,
+            ]
+        )
     )
     if not row:
         return value

@@ -38,6 +38,14 @@ def set_grants(
         [(pid, uid) for pid in sorted(after - before)],
     )
     if removed:
+        # 已认领的任务也可能因草稿返回等待。重新授权不能恢复原确认。
+        conn.executemany(
+            "UPDATE merge_authorizations SET revoked=1 WHERE kind='reporter' AND run_id IN "
+            "(SELECT r.id FROM runs r JOIN bugs b ON b.project_id=r.project_id AND b.number=r.number "
+            "WHERE r.project_id=? AND b.reporter_id=? AND r.stage='merge' "
+            "AND r.result IN ('queued','waiting','running'))",
+            removed,
+        )
         notify.recheck_pending(conn, pid=scope, user_id=uid)
         conn.execute("DELETE FROM sessions WHERE user_id=?", (uid,))
 
@@ -242,6 +250,20 @@ def repository_settings(
     payload = checked_repos(values)
     check_sharing(conn, pid, access, payload)
     merge = bool(row and row["auto_merge"]) if auto_merge is None else auto_merge
+    if row and row["auto_merge"] and not merge:
+        # 已领取的任务可能正在写 Git，不能让停用操作宣称已经撤销了它。
+        if conn.execute(
+            "SELECT 1 FROM merge_authorizations a JOIN runs r ON r.id=a.run_id "
+            "WHERE r.project_id=? AND r.stage='merge' AND r.result='running' AND a.kind='reporter'",
+            (pid,),
+        ).fetchone():
+            raise ValueError("正在合入成员确认的修复，请在本次合入结束后再停用自动合入")
+        # 重新开启只授权以后确认的工单，不能复活关闭开关前尚未执行的成员合入。
+        conn.execute(
+            "UPDATE merge_authorizations SET revoked=1 WHERE kind='reporter' AND run_id IN "
+            "(SELECT id FROM runs WHERE project_id=? AND stage='merge' AND result IN ('queued','waiting'))",
+            (pid,),
+        )
     return payload, int(merge and not multiple)
 
 
@@ -309,7 +331,6 @@ def register(
             raise ValueError("项目名称须为 1 至 100 个可打印字符")
         if row:
             pid = row["id"]
-            ensure_idle(conn, pid)
             repos = {r["path"]: r for r in json.loads(row["repos"])}
         else:
             pid = next_id(conn)
@@ -339,6 +360,8 @@ def register(
             if allow_shared_repo
             else {},
         )
+        if row:
+            ensure_idle(conn, pid, new_repos=payload)
         conn.execute(
             "INSERT INTO projects(id,name,root,access,repos,auto_merge,main_branch) VALUES(?,?,?,?,?,?,?) "
             "ON CONFLICT(root) DO UPDATE SET name=excluded.name,access=excluded.access,"
@@ -373,8 +396,26 @@ def next_id(conn: sqlite3.Connection) -> str:
 
 
 def ensure_idle(
-    conn: sqlite3.Connection, pid: str, action: str = "变更关联仓库"
+    conn: sqlite3.Connection,
+    pid: str,
+    action: str = "变更关联仓库",
+    *,
+    new_repos: str | None = None,
 ) -> None:
+    waiting = conn.execute(
+        "SELECT r.number,p.repos FROM runs r JOIN projects p ON r.project_id=p.id "
+        "WHERE r.project_id=? AND r.stage='merge' AND r.result='waiting' LIMIT 1",
+        (pid,),
+    ).fetchone()
+    if waiting:
+
+        def targets(repos):
+            return [(r["path"], r["name"], r["branch"]) for r in json.loads(repos)]
+
+        if not new_repos or targets(new_repos) != targets(waiting["repos"]):
+            raise ValueError(
+                f"问题 #{waiting['number']} 正在等待合入，请先处理草稿或在问题详情取消等待，再{action}"
+            )
     if conn.execute(
         "SELECT 1 FROM runs WHERE project_id=? AND (result='running' OR (stage='merge' AND result='queued'))",
         (pid,),

@@ -167,6 +167,7 @@ class InstallLinkTests(IpaCase):
             self.transition,
             json={
                 "action": "release",
+                "expected_revision": self.detail()["preview"]["revision"],
                 "version": "2.0.1-rc1",
                 "apk": apk_token,
                 "ipa": ipa_token,

@@ -135,6 +135,38 @@ it('等待合入不是失败，详情会重新读取合入状态', async () => {
   expect(view.get('.notice[role="status"]').text()).toBe('修复已合入本地基线分支；未推送、未部署。')
 })
 
+it('等待合入只有管理员能确认取消，并携带所见的运行编号', async () => {
+  const run = mergeRun('waiting')
+  const closed = { ...bug, status: 'closed' as const }
+  const view = openIssue([], [run], { bug: closed })
+  const workspace = useWorkspace()
+  workspace.user = reporter
+  vi.spyOn(workspace, 'loadProjects').mockResolvedValue(undefined)
+  const post = vi
+    .spyOn(api, 'POST')
+    .mockResolvedValueOnce({ response: new Response(), data: closed })
+  await flushPromises()
+  const cancel = () => view.findAll('button').find((el) => el.text() === '取消等待合入')
+  expect(cancel()).toBeUndefined()
+  workspace.user = admin
+  await flushPromises()
+  await cancel()?.trigger('click')
+  await flushPromises()
+  expect(view.get('dialog').text()).toContain('不再自动重试')
+  expect(post).not.toHaveBeenCalled()
+  vi.mocked(api.GET).mockResolvedValueOnce({
+    response: new Response(),
+    data: { bug: closed, events: [], runs: [{ ...run, result: 'manual' }] },
+  })
+  await view.get('dialog form').trigger('submit')
+  await flushPromises()
+  expect(post).toHaveBeenCalledWith(
+    '/api/projects/{pid}/bugs/{number}/transition',
+    expect.objectContaining({ body: { action: 'cancel_merge', expected_run_id: run.id } }),
+  )
+  expect(cancel()).toBeUndefined()
+})
+
 it('合入冲突详情只在运行记录展示一次，并标明未自动合入', async () => {
   const error = '仓库 client：合并冲突：src/a.ts, src/b.ts'
   const view = openIssue([], [mergeRun('manual', error)])
@@ -689,6 +721,7 @@ describe('管理员顶部关闭问题按钮', () => {
       auto_merge: false,
       merge_on_close: false,
       can_merge_on_close: true,
+      revision: 'c'.repeat(64),
       commit: 'a7c91f2c90123456',
       target_branch: 'develop',
       platforms: [],
@@ -715,7 +748,7 @@ describe('管理员顶部关闭问题按钮', () => {
     expect(dialog.text()).toContain('直接关闭只更新问题状态，不会自动合入本地基线分支。')
 
     await radios[1]?.setValue(true)
-    expect(dialog.text()).toContain('关闭后将排队合入本地主分支')
+    expect(dialog.text()).toContain('关闭后将排队合入本地 develop 分支')
     expect(dialog.text()).toContain('develop')
     expect(dialog.text()).toContain('a7c91f2c')
 
@@ -729,7 +762,12 @@ describe('管理员顶部关闭问题按钮', () => {
     expect(post).toHaveBeenCalledWith(
       '/api/projects/{pid}/bugs/{number}/transition',
       expect.objectContaining({
-        body: { action: 'close', expected_run_id: null, merge: true },
+        body: {
+          action: 'close',
+          expected_run_id: null,
+          merge: true,
+          expected_revision: 'c'.repeat(64),
+        },
       }),
     )
   })

@@ -1,6 +1,6 @@
 from typing import Annotated, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, StringConstraints
+from pydantic import BaseModel, ConfigDict, Field, PrivateAttr, StringConstraints
 
 Access = Literal["lan", "both"]
 Status = Literal["pending", "fixing", "modified", "retest", "closed", "more", "manual"]
@@ -401,6 +401,7 @@ class Transition(Input):
     action: Literal[
         "release",
         "close",
+        "cancel_merge",
         "reopen",
         "retry",
         "manual",
@@ -412,6 +413,7 @@ class Transition(Input):
     version: Short = ""
     text: str = Field(default="", max_length=12000)
     expected_run_id: int | None = Field(default=None, strict=True, gt=0)
+    expected_revision: str | None = Field(default=None, pattern=r"^[a-f0-9]{64}$")
     # 只用于微信预览的 start_preview；初始生成缺省为测试构建。
     target: WechatTarget | None = None
     # 生成、停止与重新出码所作用的端；Web/static 单槽可用时省略表示单槽，
@@ -682,6 +684,9 @@ class ProjectPreviewAction(Input):
 
 
 class Preview(BaseModel):
+    # 供确认弹窗原样回传的版本，仓库路径和文件系统身份不对外公开。
+    revision: str = ""
+    _repository: str = PrivateAttr(default="")
     # 单槽自身预览（BugPilot 自身或本机静态预览）；微信与 Android 走 platforms
     kind: Literal["web", "static"] = "web"
     enabled: bool = False

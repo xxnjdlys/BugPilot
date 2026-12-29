@@ -153,6 +153,42 @@ class MergebackTest(unittest.TestCase):
         self.assertEqual(git(self.source, "branch", "--show-current"), "feature")
         self.assertEqual((self.source / "value.txt").read_text(), "base\n")
 
+    def test_symbolic_baseline_cannot_redirect_an_authorized_merge(self):
+        git(self.source, "checkout", "-qb", "feature")
+        git(self.source, "branch", "other")
+        git(self.source, "symbolic-ref", "refs/heads/develop", "refs/heads/other")
+        result = mergeback.merge(self.repo, self.home, self.fix, "P0001 #1")
+        self.assertEqual(git(self.source, "rev-parse", "other"), self.base)
+        self.assertEqual(result.result, "manual")
+        self.assertEqual(
+            git(self.source, "symbolic-ref", "refs/heads/develop"), "refs/heads/other"
+        )
+        self.assertEqual(git(self.source, "rev-parse", "HEAD"), self.base)
+
+    def test_literal_branch_named_like_a_full_ref_cannot_redirect_a_merge(self):
+        git(self.source, "branch", "refs/heads/release")
+        self.repo.branch = "refs/heads/release"
+        git(self.source, "branch", "release")
+        result = mergeback.merge(self.repo, self.home, self.fix, "P0001 #1")
+        for ref in ("refs/heads/release", "refs/heads/refs/heads/release"):
+            self.assertEqual(
+                git(self.source, "show-ref", "--verify", "--hash", ref), self.base
+            )
+        self.assertEqual(result.result, "manual")
+
+    def test_unambiguous_full_baseline_ref_can_merge(self):
+        self.repo.branch = "refs/heads/develop"
+        result = mergeback.merge(self.repo, self.home, self.fix, "P0001 #1")
+        self.assertEqual(result, mergeback.MergeResult("merged", tip=self.fix))
+        self.assertEqual(git(self.source, "rev-parse", "HEAD"), self.fix)
+
+    def test_symbolic_fix_ref_is_not_the_confirmed_repair_branch(self):
+        git(self.source, "branch", "other", self.fix)
+        git(self.source, "symbolic-ref", self.repo.work_branch, "refs/heads/other")
+        result = mergeback.merge(self.repo, self.home, self.fix, "P0001 #1")
+        self.assertEqual(git(self.source, "rev-parse", "develop"), self.base)
+        self.assertEqual(result.result, "manual")
+
     def test_baseline_in_other_worktree_returns_manual(self):
         git(self.source, "checkout", "-qb", "feature")
         other = self.root / "other-worktree"

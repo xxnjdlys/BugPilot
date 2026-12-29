@@ -147,7 +147,15 @@ class PreviewFlowTest(unittest.TestCase):
 
         preview._mark(run["id"], "ready", url="https://192.168.1.20:9443")
         with patch("bugpilot.worker.wake_merges") as wake_merge:
-            closed = self.member.post(self.transition, json={"action": "close"})
+            closed = self.member.post(
+                self.transition,
+                json={
+                    "action": "close",
+                    "expected_revision": self.member.get(
+                        self.transition.removesuffix("/transition")
+                    ).json()["preview"]["revision"],
+                },
+            )
         self.assertEqual(closed.status_code, 200, closed.text)
         self.assertEqual(closed.json()["status"], "closed")
         wake_merge.assert_called_once()
@@ -173,7 +181,15 @@ class PreviewFlowTest(unittest.TestCase):
         draft = (self.repo / "pagination.py").read_text()
         preview_id = self.start_ready()
         with patch("bugpilot.worker.wake_merges") as wake:
-            closed = self.member.post(self.transition, json={"action": "close"})
+            closed = self.member.post(
+                self.transition,
+                json={
+                    "action": "close",
+                    "expected_revision": self.member.get(
+                        self.transition.removesuffix("/transition")
+                    ).json()["preview"]["revision"],
+                },
+            )
         self.assertEqual(closed.status_code, 200, closed.text)
         self.assertEqual(closed.json()["status"], "closed")
         wake.assert_called_once()

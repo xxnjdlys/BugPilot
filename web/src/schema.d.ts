@@ -1991,6 +1991,11 @@ export interface components {
             qr_url?: string;
             /** Repair Run Id */
             repair_run_id?: number | null;
+            /**
+             * Revision
+             * @default
+             */
+            revision?: string;
             /** Run Id */
             run_id?: number | null;
             /**
@@ -2486,12 +2491,14 @@ export interface components {
              * Action
              * @enum {string}
              */
-            action: "release" | "close" | "reopen" | "retry" | "manual" | "more" | "start_preview" | "stop_preview" | "refresh_qr";
+            action: "release" | "close" | "cancel_merge" | "reopen" | "retry" | "manual" | "more" | "start_preview" | "stop_preview" | "refresh_qr";
             /**
              * Apk
              * @default
              */
             apk?: string;
+            /** Expected Revision */
+            expected_revision?: string | null;
             /** Expected Run Id */
             expected_run_id?: number | null;
             /**

@@ -295,7 +295,13 @@ class ApiTest(unittest.TestCase):
         return number, f"{self.bugs}/{number}"
 
     def record_fix(self, number, round_number):
+        repo = self.root.resolve() / "A"
+        (repo / ".git").mkdir(parents=True, exist_ok=True)
         with db.connect(write=True) as conn:
+            conn.execute(
+                "UPDATE projects SET repos=json_set(repos,'$[0].path',?),root=? WHERE id='A'",
+                (str(repo), str(repo)),
+            )
             conn.execute(
                 "UPDATE bugs SET status='modified' WHERE project_id='A' AND number=?",
                 (number,),
@@ -314,7 +320,11 @@ class ApiTest(unittest.TestCase):
     def test_same_name_retest_rejects_old_close_and_reopen(self):
         number, detail = self.modified_issue()
         url = detail + "/transition"
-        release = {"action": "release", "version": "1.4.2-beta.1"}
+        release = {
+            "action": "release",
+            "version": "1.4.2-beta.1",
+            "expected_revision": self.admin.get(detail).json()["preview"]["revision"],
+        }
         first = self.admin.post(url, json=release)
         self.assertEqual(first.status_code, 200, first.text)
         first_view = self.user.get(detail).json()["preview"]
@@ -326,6 +336,9 @@ class ApiTest(unittest.TestCase):
             self.user.post(url, json={"action": "reopen"}).status_code, 200
         )
         self.record_fix(number, 2)
+        release["expected_revision"] = self.admin.get(detail).json()["preview"][
+            "revision"
+        ]
         second = self.admin.post(url, json=release)
         self.assertEqual(second.status_code, 200, second.text)
         self.assertEqual(first.json()["test_version"], second.json()["test_version"])
@@ -350,7 +363,12 @@ class ApiTest(unittest.TestCase):
                     self.assertEqual(self.user.get(detail).json(), current)
             wake.assert_not_called()
             closed = self.user.post(
-                url, json={"action": "close", "expected_run_id": current_id}
+                url,
+                json={
+                    "action": "close",
+                    "expected_run_id": current_id,
+                    "expected_revision": current["preview"]["revision"],
+                },
             )
             self.assertEqual(closed.status_code, 200, closed.text)
             self.assertEqual(closed.json()["status"], "closed")
@@ -523,7 +541,14 @@ class ApiTest(unittest.TestCase):
         with db.connect(write=True) as conn:
             conn.execute("UPDATE projects SET auto_merge=1 WHERE id='A'")
         released = self.admin.post(
-            url, json={"action": "release", "version": "1.0.0-rc.1"}
+            url,
+            json={
+                "action": "release",
+                "version": "1.0.0-rc.1",
+                "expected_revision": self.admin.get(detail).json()["preview"][
+                    "revision"
+                ],
+            },
         )
         self.assertEqual(released.status_code, 200, released.text)
         info = self.admin.get(detail).json()["preview"]
@@ -562,12 +587,28 @@ class ApiTest(unittest.TestCase):
                 self.admin.get(detail2).json()["preview"]["can_merge_on_close"]
             )
             blocked = self.admin.post(
-                url2, json={"action": "close", "expected_run_id": None, "merge": True}
+                url2,
+                json={
+                    "action": "close",
+                    "expected_run_id": None,
+                    "merge": True,
+                    "expected_revision": self.admin.get(detail2).json()["preview"][
+                        "revision"
+                    ],
+                },
             )
             self.assertEqual(blocked.status_code, 409, blocked.text)
         with patch("bugpilot.worker.wake_merges") as wake:
             closed2 = self.admin.post(
-                url2, json={"action": "close", "expected_run_id": None, "merge": True}
+                url2,
+                json={
+                    "action": "close",
+                    "expected_run_id": None,
+                    "merge": True,
+                    "expected_revision": self.admin.get(detail2).json()["preview"][
+                        "revision"
+                    ],
+                },
             )
             self.assertEqual(closed2.status_code, 200, closed2.text)
             wake.assert_called_once()

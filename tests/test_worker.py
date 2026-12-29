@@ -444,7 +444,14 @@ class WorkerTest(unittest.TestCase):
         path = self.url + "/1/transition"
         self.assertEqual(
             self.client.post(
-                path, json={"action": "release", "version": "test-1"}
+                path,
+                json={
+                    "action": "release",
+                    "version": "test-1",
+                    "expected_revision": self.client.get(
+                        path.removesuffix("/transition")
+                    ).json()["preview"]["revision"],
+                },
             ).json()["status"],
             "retest",
         )

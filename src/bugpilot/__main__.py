@@ -5893,8 +5893,8 @@ def change(pid: str, args: argparse.Namespace) -> Project:
         if args.cmd == "pause":
             conn.execute("UPDATE projects SET enabled=0 WHERE id=?", (pid,))
         elif args.cmd == "resume":
-            projects.ensure_idle(conn, pid)
             repos = projects.refreshed(json.loads(row["repos"]), row["main_branch"])
+            projects.ensure_idle(conn, pid, new_repos=json.dumps(repos))
             try:
                 agents.resolve(agents.config(conn).active)
                 fault = ""

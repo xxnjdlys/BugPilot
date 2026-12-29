@@ -78,14 +78,29 @@ class ReleaseMergeTest(unittest.TestCase):
 
     def release(self, version="1.4.2-beta.1"):
         response = self.client.post(
-            self.transition, json={"action": "release", "version": version}
+            self.transition,
+            json={
+                "action": "release",
+                "version": version,
+                "expected_revision": self.client.get(self.detail).json()["preview"][
+                    "revision"
+                ],
+            },
         )
         self.assertEqual(response.status_code, 200, response.text)
         self.assertEqual(response.json()["status"], "retest")
 
     def close(self):
         with patch("bugpilot.worker.wake_merges") as wake:
-            response = self.member.post(self.transition, json={"action": "close"})
+            response = self.member.post(
+                self.transition,
+                json={
+                    "action": "close",
+                    "expected_revision": self.member.get(self.detail).json()["preview"][
+                        "revision"
+                    ],
+                },
+            )
         self.assertEqual(response.status_code, 200, response.text)
         self.assertEqual(response.json()["status"], "closed")
         return wake
@@ -131,6 +146,10 @@ class ReleaseMergeTest(unittest.TestCase):
             self.assertEqual([item["result"] for item in results], ["waiting"])
             [waiting] = self.merges()
             self.assertEqual(waiting["result"], "waiting")
+            self.assertEqual(
+                (results[0]["run_id"], results[0]["project_id"], results[0]["stage"]),
+                (waiting["id"], "P0001", "merge"),
+            )
             self.assertEqual(waiting["finished_at"], "")
             self.assertEqual(self.git(self.repo, "rev-parse", "main"), tip)
             self.assertEqual(self.git(self.repo, "diff", "--cached", "--name-only"), "")
@@ -198,6 +217,274 @@ class ReleaseMergeTest(unittest.TestCase):
         self.assertEqual(self.git(self.repo, "rev-parse", "main"), tip)
         self.assertEqual(path.read_text(), draft)
         self.assertEqual(worker.drain_requests(wait=False), [])
+
+    def test_waiting_reporter_merge_cannot_revive_after_regrant(self):
+        path, tip, draft = self.queue_nonconflicting_draft()
+        [waiting] = worker.drain_merges(wait=False)
+        self.assertEqual(waiting["result"], "waiting")
+        other = projects.register(self.base.fixture("other"), [], allow_model_data=True)
+        uid = self.member.get("/api/me").json()["id"]
+        for granted in ([other.id], [other.id, "P0001"]):
+            saved = self.client.put(
+                f"/api/team/members/{uid}/projects", json={"projects": granted}
+            )
+            self.assertEqual(saved.status_code, 200, saved.text)
+        with patch.object(
+            worker.mergeback, "merge", side_effect=AssertionError
+        ) as merge:
+            [result] = worker.drain_merges(wait=False)
+            merge.assert_not_called()
+        self.assertEqual(result["result"], "manual")
+        self.assertIn("授权", result["error"])
+        self.assertEqual(self.git(self.repo, "rev-parse", "main"), tip)
+        self.assertEqual(path.read_text(), draft)
+
+    def test_claimed_merge_rechecks_reporter_membership_before_writing_git(self):
+        self.enable()
+        self.release()
+        self.close().assert_called_once()
+        job = worker._claim_merge()
+        with db.connect(write=True) as conn:
+            conn.execute("DELETE FROM members WHERE project_id='P0001'")
+        with patch.object(
+            worker.mergeback, "merge", side_effect=AssertionError
+        ) as merge:
+            result = worker._execute_merge(job)
+            merge.assert_not_called()
+        self.assertEqual(result["result"], "manual")
+        self.assertIn("授权", result["error"])
+
+    def test_revocation_during_git_preflight_stops_the_final_baseline_write(self):
+        self.enable()
+        self.release()
+        self.close().assert_called_once()
+        uid = self.member.get("/api/me").json()["id"]
+        before = self.git(self.repo, "rev-parse", "main")
+        apply = worker.mergeback._apply
+        revoked = []
+
+        def revoke_then_apply(*args, **kwargs):
+            revoked.append(self.client.delete(f"/api/team/members/{uid}").status_code)
+            return apply(*args, **kwargs)
+
+        with patch.object(worker.mergeback, "_apply", side_effect=revoke_then_apply):
+            [result] = worker.drain_merges(wait=False)
+        self.assertEqual(revoked, [200])
+        self.assertEqual(self.git(self.repo, "rev-parse", "main"), before)
+        self.assertFalse((self.repo / "fix.txt").exists())
+        self.assertEqual(result["result"], "manual")
+        self.assertIn("授权", result["error"])
+
+    def test_revoking_reporter_does_not_cancel_an_explicit_admin_merge(self):
+        info = self.client.get(self.detail).json()["preview"]
+        with patch.object(worker, "wake_merges"):
+            response = self.client.post(
+                self.transition,
+                json={
+                    "action": "close",
+                    "merge": True,
+                    "expected_revision": info["revision"],
+                },
+            )
+        self.assertEqual(response.status_code, 200, response.text)
+        uid = self.member.get("/api/me").json()["id"]
+        self.assertEqual(
+            self.client.delete(f"/api/team/members/{uid}").status_code, 200
+        )
+        [result] = worker.drain_merges(wait=False)
+        self.assertEqual(result["result"], "merged")
+        self.assertEqual(self.git(self.repo, "rev-parse", "main"), self.fix)
+
+    def test_worker_rejects_invalidated_release_even_when_commit_matches(self):
+        self.enable()
+        self.release()
+        self.close().assert_called_once()
+        with db.connect(write=True) as conn:
+            conn.execute("UPDATE runs SET result='failed' WHERE stage='release'")
+        with patch.object(
+            worker.mergeback, "merge", side_effect=AssertionError
+        ) as merge:
+            [result] = worker.drain_merges(wait=False)
+            merge.assert_not_called()
+        self.assertEqual(result["result"], "manual")
+        self.assertIn("验收", result["error"])
+
+    def test_waiting_merge_blocks_retarget_until_admin_cancels_exact_run(self):
+        path, tip, draft = self.queue_nonconflicting_draft()
+        worker.drain_merges(wait=False)
+        [waiting] = self.merges()
+        self.git(self.repo, "branch", "develop")
+        project = "/api/projects/P0001"
+        unchanged = self.client.patch(project, json={"main_branch": "main"})
+        self.assertEqual(unchanged.status_code, 200, unchanged.text)
+        change = {"main_branch": "develop"}
+        self.assertEqual(self.client.patch(project, json=change).status_code, 409)
+        with self.assertRaisesRegex(ValueError, "等待合入"):
+            projects.register(self.repo, [], main_branch="develop")
+        cancel = {"action": "cancel_merge", "expected_run_id": waiting["id"]}
+        self.assertEqual(
+            self.member.post(self.transition, json=cancel).status_code, 403
+        )
+        for rid in (None, waiting["id"] + 1):
+            stale = self.client.post(
+                self.transition, json={**cancel, "expected_run_id": rid}
+            )
+            self.assertEqual(stale.status_code, 409)
+        self.assertEqual(
+            self.client.post(self.transition, json=cancel).status_code, 200
+        )
+        self.assertEqual(
+            self.client.post(self.transition, json=cancel).status_code, 409
+        )
+        self.assertEqual(self.merges()[0]["result"], "manual")
+        self.assertEqual(self.client.patch(project, json=change).status_code, 200)
+        self.assertEqual(worker.drain_merges(wait=False), [])
+        self.assertEqual(self.git(self.repo, "rev-parse", "develop"), tip)
+        self.assertEqual(path.read_text(), draft)
+
+    def test_cli_switch_off_cannot_be_undone_for_an_existing_waiter(self):
+        path, tip, draft = self.queue_nonconflicting_draft()
+        worker.drain_merges(wait=False)
+        self.assertFalse(projects.register(self.repo, [], auto_merge=False).auto_merge)
+        self.enable()
+        with db.connect(write=True) as conn:
+            conn.execute(
+                "UPDATE runs SET analysis='管理员关闭时确认合入' WHERE stage='merge'"
+            )
+        with patch.object(worker.mergeback, "merge") as merge:
+            [stopped] = worker.drain_merges(wait=False)
+            merge.assert_not_called()
+        self.assertEqual(stopped["result"], "manual")
+        self.assertEqual(self.git(self.repo, "rev-parse", "main"), tip)
+        self.assertEqual(path.read_text(), draft)
+
+    def test_switch_off_cannot_race_an_already_claimed_reporter_merge(self):
+        self.enable()
+        self.release()
+        self.close().assert_called_once()
+        job = worker._claim_merge()
+        self.assertIsNotNone(job)
+        project = "/api/projects/P0001"
+        blocked = self.client.patch(project, json={"auto_merge": False})
+        self.assertEqual(blocked.status_code, 409, blocked.text)
+        self.assertTrue(self.client.get(project).json()["auto_merge"])
+        self.assertEqual(worker._execute_merge(job)["result"], "merged")
+        self.assertEqual(
+            self.client.patch(project, json={"auto_merge": False}).status_code, 200
+        )
+
+    def test_replaced_checkout_at_same_path_cannot_inherit_merge(self):
+        self.enable()
+        self.release()
+        self.close().assert_called_once()
+        before = self.git(self.repo, "rev-parse", "main")
+        original = self.repo / ".git"
+        saved = self.repo / ".original-git"
+        original.rename(saved)
+        try:
+            original.mkdir()
+            with patch.object(worker.mergeback, "merge") as merge:
+                [stopped] = worker.drain_merges(wait=False)
+                merge.assert_not_called()
+            self.assertEqual(stopped["result"], "manual")
+            self.assertIn("仓库", stopped["error"])
+        finally:
+            original.rmdir()
+            saved.rename(original)
+        self.assertEqual(self.git(self.repo, "rev-parse", "main"), before)
+
+    def test_missing_or_stale_revision_cannot_publish_or_merge_another_repair(self):
+        old = self.client.get(self.detail).json()["preview"]
+        self.fix = self.repair("more.txt", "new\n", round=2)
+        for body in (
+            {"action": "close", "merge": True, "expected_run_id": None},
+            {"action": "release", "version": "test"},
+        ):
+            for expected in ({}, {"expected_revision": old["revision"]}):
+                with self.subTest(body=body, expected=expected):
+                    response = self.client.post(
+                        self.transition, json={**body, **expected}
+                    )
+                    self.assertEqual(response.status_code, 409, response.text)
+        self.assertEqual(self.merges(), [])
+        current = self.client.get(self.detail).json()
+        self.assertEqual(current["bug"]["status"], "modified")
+        self.assertFalse(any(run["stage"] == "release" for run in current["runs"]))
+
+    def test_reporter_cannot_merge_if_target_changed_after_view(self):
+        self.enable()
+        self.release()
+        seen = self.member.get(self.detail).json()["preview"]
+        self.git(self.repo, "branch", "develop")
+        self.assertEqual(
+            self.client.patch(
+                "/api/projects/P0001", json={"main_branch": "develop"}
+            ).status_code,
+            200,
+        )
+        for expected in ({}, {"expected_revision": seen["revision"]}):
+            stale = self.member.post(
+                self.transition,
+                json={
+                    "action": "close",
+                    "expected_run_id": seen["acceptance_run_id"],
+                    **expected,
+                },
+            )
+            self.assertEqual(stale.status_code, 409)
+        self.assertEqual(self.merges(), [])
+        self.assertEqual(self.member.get(self.detail).json()["bug"]["status"], "retest")
+
+    def test_waiting_merge_rechecks_target_even_if_settings_guard_is_bypassed(self):
+        path, tip, draft = self.queue_nonconflicting_draft()
+        worker.drain_merges(wait=False)
+        self.git(self.repo, "branch", "develop")
+        with db.connect(write=True) as conn:
+            conn.execute(
+                "UPDATE projects SET repos=json_set(repos,'$[0].branch','develop') WHERE id='P0001'"
+            )
+        with patch.object(worker.mergeback, "merge") as merge:
+            [result] = worker.drain_merges(wait=False)
+            merge.assert_not_called()
+        self.assertEqual(result["result"], "manual")
+        self.assertEqual(self.git(self.repo, "rev-parse", "develop"), tip)
+        self.assertEqual(path.read_text(), draft)
+
+    def test_legacy_queue_or_forged_admin_note_is_not_authorization(self):
+        self.enable()
+        self.release()
+        self.close().assert_called_once()
+        with db.connect(write=True) as conn:
+            conn.execute("DELETE FROM merge_authorizations")
+            conn.execute(
+                "UPDATE runs SET analysis='管理员关闭时确认合入' WHERE stage='merge'"
+            )
+        with patch.object(worker.mergeback, "merge") as merge:
+            [result] = worker.drain_merges(wait=False)
+            merge.assert_not_called()
+        self.assertEqual(result["result"], "manual")
+        self.assertIn("授权", result["error"])
+
+    def test_upgrade_terminalizes_old_waiting_and_queued_merges_before_unlock(self):
+        self.enable()
+        self.release()
+        self.close().assert_called_once()
+        with db.connect(write=True) as conn:
+            conn.execute("PRAGMA user_version=0")
+            conn.execute("DROP TABLE merge_authorizations")
+            conn.execute(
+                "INSERT INTO runs(project_id,number,stage,result,started_at,heartbeat,branch,analysis) "
+                "SELECT project_id,number,stage,'waiting',started_at,heartbeat,branch,'管理员关闭时确认合入' "
+                "FROM runs WHERE stage='merge'"
+            )
+        db.setup()
+        db.setup()
+        stopped = self.merges()
+        self.assertEqual([row["result"] for row in stopped], ["manual", "manual"])
+        self.assertTrue(all(row["finished_at"] for row in stopped))
+        self.assertEqual(sum("缺少可核对的授权" in msg for msg in self.events()), 2)
+        self.assertEqual(worker.drain_merges(wait=False), [])
+        self.assertNotEqual(self.git(self.repo, "rev-parse", "main"), self.fix)
 
     def test_draft_during_an_unfinished_git_operation_is_manual(self):
         path, tip, draft = self.queue_nonconflicting_draft()
@@ -421,6 +708,25 @@ class ReleaseMergeTest(unittest.TestCase):
         self.assertEqual((self.repo / "pagination.py").read_text(), self.draft)
         self.assertFalse((self.repo / "fix.txt").exists())
 
+    def test_renamed_literal_branch_cannot_become_a_different_merge_target(self):
+        self.git(self.repo, "branch", "refs/heads/release")
+        chosen = self.client.patch(
+            "/api/projects/P0001", json={"main_branch": "refs/heads/release"}
+        )
+        self.assertEqual(chosen.status_code, 200, chosen.text)
+        self.enable()
+        self.release()
+        self.assertEqual(
+            self.member.get(self.detail).json()["preview"]["target_branch"],
+            "refs/heads/release",
+        )
+        self.close().assert_called_once()
+        self.git(self.repo, "branch", "-m", "refs/heads/release", "release")
+        before = self.git(self.repo, "rev-parse", "release")
+        results = worker.drain_requests(wait=False)
+        self.assertEqual(self.git(self.repo, "rev-parse", "release"), before)
+        self.assertEqual([item["result"] for item in results], ["manual"])
+
     def test_main_branch_must_be_a_local_branch_and_can_return_to_default(self):
         self.git(self.repo, "branch", "release")
         unknown = self.client.patch("/api/projects/P0001", json={"main_branch": "nope"})
@@ -462,11 +768,20 @@ class ReleaseMergeTest(unittest.TestCase):
         with patch("bugpilot.worker.wake_merges") as wake:
             closed = self.client.post(
                 self.transition,
-                json={"action": "close", "expected_run_id": None, "merge": True},
+                json={
+                    "action": "close",
+                    "expected_run_id": None,
+                    "merge": True,
+                    "expected_revision": info["revision"],
+                },
             )
         self.assertEqual(closed.status_code, 200, closed.text)
         self.assertEqual(closed.json()["status"], "closed")
         wake.assert_called_once()
+        with db.connect(write=True) as conn:
+            conn.execute(
+                "UPDATE runs SET analysis='展示文案已更新' WHERE stage='merge'"
+            )
         results = worker.drain_merges(wait=False)
         self.assertEqual([item["result"] for item in results], ["merged"])
         self.assertEqual(self.git(self.repo, "rev-parse", "main"), self.fix)

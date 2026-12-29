@@ -509,18 +509,65 @@ def _claim_merge(waiting_id: int | None = None) -> dict | None:
                         row["id"],
                     ),
                 )
-                project = conn.execute(
-                    "SELECT p.repos,p.auto_merge,b.status FROM projects p JOIN bugs b ON b.project_id=p.id "
-                    "WHERE p.id=? AND b.number=?",
-                    (row["project_id"], row["number"]),
-                ).fetchone()
                 job = dict(row)
-                job["repos"] = json.loads(project["repos"]) if project else []
-                job["auto_merge"] = bool(project and project["auto_merge"])
-                job["closed"] = bool(project and project["status"] == "closed")
     if recovered_notify:
         notify.wake()
     return job
+
+
+def _authorized_target(conn, job: dict) -> tuple[dict, str]:
+    """Recheck the exact close decision on each attempt, including waiting retries."""
+    pid, number = job["project_id"], job["number"]
+    auth = conn.execute(
+        "SELECT a.*,p.repos,p.auto_merge,b.status,b.test_version FROM merge_authorizations a "
+        "JOIN runs m ON m.id=a.run_id JOIN projects p ON p.id=m.project_id "
+        "JOIN bugs b ON b.project_id=m.project_id AND b.number=m.number "
+        "WHERE m.id=? AND m.project_id=? AND m.number=? AND m.stage='merge' AND m.result='running' "
+        "AND (a.kind='admin' OR EXISTS (SELECT 1 FROM members "
+        "WHERE project_id=b.project_id AND user_id=b.reporter_id))",
+        (job["id"], pid, number),
+    ).fetchone()
+    if not auth or os.getenv("BUGPILOT_PREVIEW_ID"):
+        raise ValueError("无法核对合入授权，请人工核查")
+    if (
+        auth["status"] != "closed"
+        or auth["revoked"]
+        or (auth["kind"] != "admin" and not auth["auto_merge"])
+    ):
+        raise ValueError("问题未关闭、合入授权已撤销或项目已停用确认后自动合入")
+    latest = preview.mergeable(conn, pid, number)
+    if (
+        not latest
+        or latest["id"] != auth["repair_id"]
+        or latest["branch"] != job["branch"]
+    ):
+        raise ValueError("合入授权对应的修复运行或分支已变化")
+    (item,) = json.loads(auth["repos"])
+    # Projects store local branch names. A literal name like refs/heads/x
+    # must never turn into the full ref of x after a rename.
+    if item["branch"].startswith("refs/heads/"):
+        raise ValueError("登记的主分支名与 Git 完整引用有歧义，请人工合入")
+    if (
+        not auth["repository"]
+        or auth["target_branch"] != item["branch"]
+        or (preview.repository_identity(item) != auth["repository"])
+    ):
+        raise ValueError("合入授权对应的仓库或目标主分支已变化")
+    (commit,) = json.loads(job["commits"])
+    fix = commit_oid(commit, item["name"])
+    if not fix or fix != commit_oid(json.loads(latest["commits"])[0], item["name"]):
+        raise ValueError("授权提交与修复提交不一致")
+    # 关闭同步停止各端预览，验收记录不再是 ready，仍须对应同一修复。
+    if auth["acceptance_id"] is not None:
+        acceptance = conn.execute(
+            "SELECT branch,commits FROM runs WHERE id=? AND project_id=? AND number=? "
+            "AND ((stage='release' AND result='released' AND summary=?) OR "
+            "(stage IN ('preview','wechat','build') AND result IN ('stopped','ready')))",
+            (auth["acceptance_id"], pid, number, auth["test_version"]),
+        ).fetchone()
+        if not acceptance or not preview._stands_for(acceptance, fix, job["branch"]):
+            raise ValueError("合入授权对应的验收记录已变化")
+    return item, fix
 
 
 def _execute_merge(job: dict) -> dict:
@@ -529,16 +576,15 @@ def _execute_merge(job: dict) -> dict:
     timer = threading.Thread(target=heartbeats, args=(rid, stop), daemon=True)
     timer.start()
     try:
-        explicit_admin_merge = job.get("analysis") == preview.ADMIN_MERGE_NOTE
-        if not job["closed"] or (not job["auto_merge"] and not explicit_admin_merge):
-            raise ValueError("问题未关闭或项目已停用确认后自动合入")
-        commits = json.loads(job["commits"])
-        if len(job["repos"]) != 1 or len(commits) != 1:
-            raise ValueError("本地合并需要单仓库的唯一修复提交")
-        item = job["repos"][0]
-        fix = commit_oid(commits[0], item["name"])
-        if not fix:
-            raise ValueError("本地合并需要单仓库的唯一修复提交")
+        with db.connect() as conn:
+            item, fix = _authorized_target(conn, job)
+
+        def recheck() -> None:
+            # Git preflight can be slow. Recheck in a fresh snapshot, then
+            # release the database before starting the final Git command.
+            with db.connect() as conn:
+                _authorized_target(conn, job)
+
         repo = Repo(
             name=item["name"],
             source=Path(item["path"]).resolve(),
@@ -555,6 +601,7 @@ def _execute_merge(job: dict) -> dict:
                 Path(home),
                 fix,
                 f"{job['project_id']} #{job['number']}",
+                recheck=recheck,
             )
         summary = (
             f"{repo.name}: {repo.branch} @ {outcome.tip}" if outcome.merged else ""

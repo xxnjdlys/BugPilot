@@ -114,6 +114,15 @@ CREATE INDEX IF NOT EXISTS timeline ON events(project_id,number,id);
     WHERE result='running' AND stage!='merge';
 CREATE UNIQUE INDEX IF NOT EXISTS serial_merge ON runs(result)
     WHERE result='running' AND stage='merge';
+-- 与合入运行同事务写入，不从旧运行的展示文本推断授权。预览副本不复制本表。
+CREATE TABLE IF NOT EXISTS merge_authorizations (
+    run_id INTEGER PRIMARY KEY REFERENCES runs(id) ON DELETE CASCADE,
+    kind TEXT NOT NULL CHECK(kind IN ('admin','reporter')),
+    repair_id INTEGER NOT NULL, acceptance_id INTEGER,
+    repository TEXT NOT NULL, target_branch TEXT NOT NULL,
+    revoked INTEGER NOT NULL DEFAULT 0,
+    CHECK(kind='admin' OR acceptance_id IS NOT NULL)
+);
 CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS run_requests (
     project_id TEXT PRIMARY KEY REFERENCES projects, created_at TEXT NOT NULL
@@ -858,6 +867,21 @@ def setup(*, upgrade: Callable[[], None] | None = None) -> None:
             conn.execute(
                 "CREATE INDEX IF NOT EXISTS project_runs ON runs(project_id,id DESC)"
             )
+            if version == 0:
+                # 旧进程可能已经在等待合入锁。升级提交时先摘掉缺少授权的旧任务，
+                # 避免进程恢复后根据旧文案或当时的项目设置执行。
+                reason = (
+                    "升级前的合入缺少可核对的授权，已停止自动重试，请人工核对修复分支"
+                )
+                stopped = conn.execute(
+                    "UPDATE runs SET result='manual',error=?,finished_at=? WHERE stage='merge' "
+                    "AND result IN ('queued','waiting') AND NOT EXISTS "
+                    "(SELECT 1 FROM merge_authorizations a WHERE a.run_id=runs.id) "
+                    "RETURNING project_id,number,branch",
+                    (reason, now()),
+                ).fetchall()
+                for pid, number, branch in stopped:
+                    event(conn, pid, number, "merge", "BugPilot", f"{reason} {branch}")
             if version != SCHEMA_VERSION:
                 conn.execute(f"PRAGMA user_version={SCHEMA_VERSION}")
             if (fresh or upgrade) and RELEASE.parent == root / "versions":

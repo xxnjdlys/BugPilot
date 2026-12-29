@@ -65,8 +65,8 @@ DEFAULT_PROTOCOL = "2025-03-26"
 SERVER_INSTRUCTIONS = (
     "BugPilot 多项目问题管理与隔离 Agent 自动修复协同工具。"
     "1) 提报问题或上传截图前，请提醒用户确认不含真实密钥或隐私数据；"
-    "2) 管理员提报后可设 run_now=true 或调用 bugpilot_trigger_run 立即唤醒后台隔离沙箱 Pi 修复，不污染当前本地工作区；"
-    "3) 执行确认关闭（close）或打回重修（reopen）前，请先调用 bugpilot_get_bug 读取后台修复分析与 preview.acceptance_run_id 并传入 expected_run_id。"
+    "2) 管理员提报后可设 run_now=true 或调用 bugpilot_trigger_run 请求后台修复，入队后等待执行；"
+    "3) 发布、关闭或打回前请先用 bugpilot_get_bug 核对修复和目标，传入 preview.revision 作为 expected_revision。关闭或打回还需原样传入 preview.acceptance_run_id 作为 expected_run_id（包括 null）。遇到冲突须重新确认。"
 )
 _MAX_LOCAL_IMAGE = 10 * 1024 * 1024
 
@@ -199,6 +199,7 @@ class TransitionBugArgs(_ToolInput):
     number: Annotated[int, Field(ge=1)] = Field(description="问题单内编号")
     action: Literal[
         "close",
+        "cancel_merge",
         "reopen",
         "retry",
         "release",
@@ -210,7 +211,7 @@ class TransitionBugArgs(_ToolInput):
     ] = Field(
         description=(
             "流转或预览动作：close 关闭问题（管理员默认不合入本地主分支，传 merge=true 可合入；成员待复测关闭按项目自动合入设置）、"
-            "reopen 复测未通过打回重修、retry 补充完毕重新排队、release 发布复测版本、"
+            "cancel_merge 管理员取消等待合入、reopen 复测未通过打回重修、retry 补充完毕重新排队、release 发布复测版本、"
             "manual 转人工确认、more 请求补充信息、start_preview 启动或重建隔离预览、"
             "stop_preview 停止预览、refresh_qr 刷新微信二维码"
         )
@@ -225,9 +226,16 @@ class TransitionBugArgs(_ToolInput):
         max_length=160,
         description="仅 action=release 时必填的测试版本标识",
     )
-    expected_run_id: Annotated[int | None, Field(gt=0)] = Field(
+    expected_run_id: int | None = Field(
         default=None,
-        description="乐观锁运行编号：close/reopen 时传 preview.acceptance_run_id；停止/重建/刷码预览时传对应端的 run_id",
+        gt=0,
+        strict=True,
+        description="乐观锁运行编号：close/reopen 时传 preview.acceptance_run_id（保留 null），cancel_merge 传等待中的合入运行 id；停止/重建/刷码预览时传对应端的 run_id",
+    )
+    expected_revision: str | None = Field(
+        default=None,
+        pattern=r"^[a-f0-9]{64}$",
+        description="发布复测、关闭或打回时传入核对过的 preview.revision。冲突后重新读取并请用户确认",
     )
     platform: ProjectPlatform | None = Field(
         default=None,
@@ -345,7 +353,7 @@ TOOL_DEFINITIONS: tuple[tuple[str, str, type[_ToolInput]], ...] = (
     ),
     (
         "bugpilot_transition_bug",
-        "执行问题复测与状态流转：关闭问题（close，管理员默认不合入本地主分支、传 merge=true 可合入；成员待复测关闭按项目自动合入设置）、打回重修（reopen，附原因驱动下一轮 Pi 迭代）、补充完毕重排队（retry）、发布复测版本（release）及启动/停止多端预览。",
+        "执行问题复测与状态流转：关闭问题（close，管理员默认不合入本地主分支、传 merge=true 可合入；成员待复测关闭按项目自动合入设置）、打回重修（reopen，附原因驱动下一轮 Pi 迭代）、补充完毕重排队（retry）、发布复测版本（release）、取消等待合入（cancel_merge）及启动/停止多端预览。",
         TransitionBugArgs,
     ),
     (
@@ -663,18 +671,12 @@ def _execute_tool(
                     mapped_platform = None
                 else:
                     mapped_platform = parsed.platform
-                trans_kwargs: dict[str, Any] = {
-                    "action": parsed.action,
-                    "text": parsed.text,
-                    "version": parsed.version,
-                    "platform": mapped_platform,
-                }
-                if parsed.expected_run_id is not None:
-                    trans_kwargs["expected_run_id"] = parsed.expected_run_id
-                if parsed.target is not None:
-                    trans_kwargs["target"] = parsed.target
-                if parsed.merge is not None:
-                    trans_kwargs["merge"] = parsed.merge
+                # 省略字段按 HTTP 的默认值处理。显式 null 仍是用户看到的验收状态。
+                trans_kwargs = parsed.model_dump(
+                    exclude={"project_id", "number"}, exclude_unset=True
+                )
+                if "platform" in trans_kwargs:
+                    trans_kwargs["platform"] = mapped_platform
                 updated = operations.transition(
                     parsed.project_id,
                     parsed.number,

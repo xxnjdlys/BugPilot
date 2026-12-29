@@ -304,7 +304,12 @@ class IpaUploadAndVerifyTest(IpaCase):
         # 发布复测附 IPA 后，数据库任何表都不得保存设备 UDID 明文
         rel = self.client.post(
             self.transition,
-            json={"action": "release", "version": "1.2.0-rc.1", "ipa": info["token"]},
+            json={
+                "action": "release",
+                "expected_revision": self.detail()["preview"]["revision"],
+                "version": "1.2.0-rc.1",
+                "ipa": info["token"],
+            },
         )
         self.assertEqual(rel.status_code, 200, rel.text)
         db_bytes = self.database.read_bytes()
@@ -397,6 +402,7 @@ class IpaUploadAndVerifyTest(IpaCase):
                 self.transition,
                 json={
                     "action": "release",
+                    "expected_revision": self.detail()["preview"]["revision"],
                     "version": "1.2.0 双端测试版",
                     "apk": apk_tok,
                     "ipa": ipa_tok,
@@ -438,7 +444,12 @@ class IpaOtaDeliveryTest(IpaCase):
         ipa_tok = self.upload_ipa(raw_ipa).json()["token"]
         self.client.post(
             self.transition,
-            json={"action": "release", "version": "1.2.0-ota", "ipa": ipa_tok},
+            json={
+                "action": "release",
+                "expected_revision": self.detail()["preview"]["revision"],
+                "version": "1.2.0-ota",
+                "ipa": ipa_tok,
+            },
         )
         run_id = self.entry("ios")["run_id"]
 

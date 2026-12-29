@@ -44,6 +44,7 @@ const dialogPlatform = computed(() =>
     ? props.preview?.platforms?.find((entry) => entry.platform === dialogPlatformKey.value)
     : undefined,
 )
+const snapshotRevision = shallowRef<string>()
 const snapshotRunId = shallowRef<number | null | undefined>()
 function canRun(action: Transition['action'], platform?: PlatformKey) {
   if (actions.value.some((item) => item.action === action && item.platform === platform))
@@ -115,6 +116,9 @@ function choose(action: Transition['action'], event: Event, platform?: PlatformK
     ? props.preview?.platforms?.find((item) => item.platform === platform)
     : undefined
   const current = entry ? entry.run_id : props.preview?.run_id
+  snapshotRevision.value = ['release', 'close', 'reopen'].includes(action)
+    ? props.preview?.revision
+    : undefined
   // 运行编号只在服务端要求时携带：关闭/打回带验收编号，停止/重新出码/就绪态重建带当前预览运行编号。
   if (action === 'close' || action === 'reopen') snapshotRunId.value = acceptanceRunId.value
   else if (action === 'stop_preview' || action === 'refresh_qr')
@@ -131,6 +135,7 @@ function dismissDialog() {
   dialogAction.value = null
   dialogPlatformKey.value = undefined
   snapshotRunId.value = undefined
+  snapshotRevision.value = undefined
   dialogTrigger?.focus()
   dialogTrigger = undefined
 }
@@ -180,6 +185,7 @@ defineExpose({ choose })
     :busy="busy"
     :error="error"
     :snapshot-run-id="snapshotRunId"
+    :snapshot-revision="snapshotRevision"
     :acceptance-run-id="acceptanceRunId"
     :attachment-count="attachmentCount"
     @confirm="confirmDialog"

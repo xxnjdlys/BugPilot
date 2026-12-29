@@ -47,8 +47,10 @@ class McpServerTests(unittest.TestCase):
         self.admin_code = db.admin_code()
         with db.connect(write=True) as conn:
             for pid, auto_merge in (("P0001", 1), ("P0002", 0)):
+                path = self.root.resolve() / pid
+                (path / ".git").mkdir(parents=True)
                 repo = {
-                    "path": f"/test/{pid}",
+                    "path": str(path),
                     "name": pid.lower(),
                     "branch": "main",
                     "stack": "Python",
@@ -262,9 +264,55 @@ class McpServerTests(unittest.TestCase):
             projects_data = json.loads(ok.json()["result"]["content"][0]["text"])
             self.assertEqual([p["id"] for p in projects_data["projects"]], ["P0001"])
 
+    def test_http_and_mcp_share_member_views_and_transition_checks(self):
+        client = self.enterContext(TestClient(self.app, base_url="http://127.0.0.1"))
+        login = client.post("/api/login", json={"code": self.member_code})
+        self.assertEqual(login.status_code, 200)
+        _, _, visible = self.call_tool(self.member_code, "bugpilot_list_projects")
+        self.assertEqual(client.get("/api/projects").json(), visible["projects"])
+        self.assertEqual(visible["projects"][0]["repos"], [])
+        path = "/api/projects/P0001/bugs"
+        number = client.post(path, json={"description": "核对接口权限"}).json()[
+            "number"
+        ]
+        path += f"/{number}"
+        args = {"project_id": "P0001", "number": number}
+        _, _, detail = self.call_tool(self.member_code, "bugpilot_get_bug", args)
+        self.assertEqual(client.get(path).json(), detail)
+        for who, code, body, expected in (
+            (client, self.member_code, {"action": "release", "version": "rc"}, 403),
+            (client, self.member_code, {"action": "close"}, 403),
+            (
+                self.client,
+                self.admin_code,
+                {"action": "close", "expected_revision": "a" * 64},
+                409,
+            ),
+        ):
+            http = who.post(path + "/transition", json=body)
+            self.assertEqual(http.status_code, expected)
+            result, text, _ = self.call_tool(
+                code, "bugpilot_transition_bug", args | body
+            )
+            self.assertTrue(result["isError"])
+            self.assertIn(f"HTTP {expected}", text)
+            self.assertIn(http.json()["detail"], text)
+        self.assertEqual(client.get(path).json(), detail)
+        self.assertEqual(
+            self.client.post(
+                path + "/transition", json={"action": "close"}
+            ).status_code,
+            200,
+        )
+        _, _, closed = self.call_tool(self.member_code, "bugpilot_get_bug", args)
+        self.assertEqual(closed, client.get(path).json())
+        self.assertEqual(closed["bug"]["status"], "closed")
+        self.assertFalse(closed["runs"])
+
     def test_full_lifecycle_submit_attach_wake_repair_reopen_and_close_auto_merge(self):
         woke = self.enterContext(patch("bugpilot.worker.wake_requests"))
 
+        merges = self.enterContext(patch("bugpilot.worker.wake_merges"))
         # 1. Member submits bug with pending attachment (`has_attachments=True` -> status 'more').
         res, _, created = self.call_tool(
             self.member_code,
@@ -325,6 +373,11 @@ class McpServerTests(unittest.TestCase):
             )
 
         # 4. Admin publishes test release via MCP (`release`), binding the commit.
+        _, _, fixed = self.call_tool(
+            self.admin_code,
+            "bugpilot_get_bug",
+            {"project_id": "P0001", "number": number},
+        )
         res, _, released = self.call_tool(
             self.admin_code,
             "bugpilot_transition_bug",
@@ -333,6 +386,7 @@ class McpServerTests(unittest.TestCase):
                 "number": number,
                 "action": "release",
                 "version": "v0.2.0-rc1",
+                "expected_revision": fixed["preview"]["revision"],
             },
         )
         self.assertFalse(res["isError"])
@@ -375,6 +429,20 @@ class McpServerTests(unittest.TestCase):
         self.assertTrue(stale_close["isError"])
         self.assertIn("409", stale_msg)
 
+        empty, message, _ = self.call_tool(
+            self.member_code,
+            "bugpilot_transition_bug",
+            {
+                "project_id": "P0001",
+                "number": number,
+                "action": "close",
+                "expected_run_id": None,
+                "expected_revision": detail["preview"]["revision"],
+            },
+        )
+        self.assertTrue(empty["isError"])
+        self.assertIn("409", message)
+
         closed_res, _, closed_data = self.call_tool(
             self.member_code,
             "bugpilot_transition_bug",
@@ -383,6 +451,7 @@ class McpServerTests(unittest.TestCase):
                 "number": number,
                 "action": "close",
                 "expected_run_id": acceptance_id,
+                "expected_revision": detail["preview"]["revision"],
                 "text": "复测通过",
             },
         )
@@ -392,12 +461,74 @@ class McpServerTests(unittest.TestCase):
         # Confirm auto-merge run was queued in database!
         with db.connect(write=False) as conn:
             merge_row = conn.execute(
-                "SELECT stage, result, branch FROM runs WHERE project_id='P0001' AND number=? AND stage='merge'",
+                "SELECT id, stage, result, branch FROM runs WHERE project_id='P0001' AND number=? AND stage='merge'",
                 (number,),
             ).fetchone()
         self.assertIsNotNone(merge_row)
         self.assertEqual(merge_row["result"], "queued")
         self.assertEqual(merge_row["branch"], "bugpilot/bug-P0001-1")
+        merges.assert_called_once()
+        with db.connect(write=True) as conn:
+            conn.execute(
+                "UPDATE runs SET result='waiting' WHERE id=?", (merge_row["id"],)
+            )
+        cancel = {
+            "project_id": "P0001",
+            "number": number,
+            "action": "cancel_merge",
+            "expected_run_id": merge_row["id"],
+        }
+        for invalid in (True, str(merge_row["id"])):
+            rejected, _, _ = self.call_tool(
+                self.admin_code,
+                "bugpilot_transition_bug",
+                {**cancel, "expected_run_id": invalid},
+            )
+            self.assertTrue(rejected["isError"])
+        rejected, message, _ = self.call_tool(
+            self.member_code, "bugpilot_transition_bug", cancel
+        )
+        self.assertTrue(rejected["isError"])
+        self.assertIn("403", message)
+        done, _, closed = self.call_tool(
+            self.admin_code, "bugpilot_transition_bug", cancel
+        )
+        self.assertFalse(done["isError"])
+        self.assertEqual(closed["bug"]["status"], "closed")
+        with db.connect() as conn:
+            self.assertEqual(
+                conn.execute(
+                    "SELECT result FROM runs WHERE id=?", (merge_row["id"],)
+                ).fetchone()[0],
+                "manual",
+            )
+
+    def test_stdio_only_uses_saved_admin_code_at_managed_endpoint(self):
+        message = json.dumps(
+            {
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": {"name": "bugpilot_list_projects", "arguments": {}},
+            }
+        )
+        with (
+            patch.dict(os.environ, BUGPILOT_CODE="", BUGPILOT_API_PORT="18761"),
+            patch.object(
+                mcp_server, "_local_admin_code", return_value="example"
+            ) as local,
+            patch.object(mcp_server, "_make_opener") as opener,
+        ):
+            for url in (
+                "http://127.0.0.1:18762",
+                "http://127.0.0.1:18761/other",
+                "https://bugs.example.org",
+            ):
+                output = io.StringIO()
+                mcp_server.run_stdio(url=url, stdin=io.StringIO(message), stdout=output)
+                self.assertTrue(json.loads(output.getvalue())["result"]["isError"])
+            local.assert_not_called()
+            opener.return_value.open.assert_not_called()
 
     def test_stdio_auto_auth_rotation_and_portable_bridge_local_screenshot(self):
         test_client = self.client
@@ -629,6 +760,16 @@ class McpServerTests(unittest.TestCase):
 
         # 管理员显式传 merge=True 关闭 num1 -> 排入 stage='merge' 且记录管理员确认标记。
         with patch("bugpilot.worker.wake_merges") as wake:
+            args = {"project_id": "P0002", "number": num1}
+            missing, message, _ = self.call_tool(
+                self.admin_code,
+                "bugpilot_transition_bug",
+                {**args, "action": "close", "merge": True},
+            )
+            self.assertTrue(missing["isError"])
+            self.assertIn("409", message)
+            wake.assert_not_called()
+            _, _, fixed = self.call_tool(self.admin_code, "bugpilot_get_bug", args)
             res_merge, _, data_merge = self.call_tool(
                 self.admin_code,
                 "bugpilot_transition_bug",
@@ -637,6 +778,8 @@ class McpServerTests(unittest.TestCase):
                     "number": num1,
                     "action": "close",
                     "merge": True,
+                    "expected_run_id": None,
+                    "expected_revision": fixed["preview"]["revision"],
                 },
             )
             self.assertFalse(res_merge["isError"], data_merge)

@@ -489,6 +489,10 @@ class WechatCase(unittest.TestCase):
 
     def act(self, action, client=None, number=None, check=None, **fields):
         """One state transition; with `check` the status code must match exactly."""
+        if action in {"release", "close"} and "expected_revision" not in fields:
+            fields["expected_revision"] = self.detail(client, number)["preview"][
+                "revision"
+            ]
         response = (client or self.client).post(
             f"/api/projects/P0001/bugs/{number or self.number}/transition",
             json={"action": action, **fields},
@@ -880,7 +884,14 @@ class ExecutorTest(WechatCase):
         final = self.ready()
         with patch("bugpilot.worker.wake_merges") as wake_merge:
             closed = self.member.post(
-                self.transition, json={"action": "close", "expected_run_id": final}
+                self.transition,
+                json={
+                    "action": "close",
+                    "expected_revision": self.detail(self.member)["preview"][
+                        "revision"
+                    ],
+                    "expected_run_id": final,
+                },
             )
         self.assertEqual(closed.status_code, 200, closed.text)
         self.assertEqual(
@@ -955,7 +966,14 @@ class ExecutorTest(WechatCase):
         # 关闭第一单不影响第三、四单继续复测。
         with patch("bugpilot.worker.wake_merges") as wake_merge:
             closed = self.member.post(
-                self.transition, json={"action": "close", "expected_run_id": first}
+                self.transition,
+                json={
+                    "action": "close",
+                    "expected_revision": self.detail(self.member)["preview"][
+                        "revision"
+                    ],
+                    "expected_run_id": first,
+                },
             )
         self.assertEqual(closed.status_code, 200, closed.text)
         wake_merge.assert_called_once()

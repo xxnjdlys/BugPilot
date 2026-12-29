@@ -173,6 +173,152 @@ def _platform(data: Transition, current: Preview, action: str) -> BuildPreview |
     return entry
 
 
+def _release(
+    ctx: Context,
+    pid: str,
+    number: int,
+    data: Transition,
+    current: Preview,
+    uploaded_apk: list[BuildPreview],
+    uploaded_ipa: list[BuildPreview],
+    label: str,
+) -> tuple[str, list[Path]]:
+    """Bind the test version and replace packages atomically after revision checks."""
+    packages: list[Path] = []
+    if not data.version:
+        raise HTTPException(422, "请提供测试版本")
+    if data.apk and android.config(ctx.conn, pid) is None:
+        raise HTTPException(409, "项目未登记 Android 预览，不能附安装包")
+    if data.ipa and not ios.is_configured(ios.config(ctx.conn, pid)):
+        raise HTTPException(409, "项目未登记 iOS 预览，不能附安装包")
+    version = data.version
+    label += f" {version}，等待复测"
+    bound = preview.bind_release(ctx.conn, pid, number, version)
+    if data.apk or data.ipa:
+        # 安装包与发布同事务：没有可绑定的修复提交，就没有发布记录可以挂。
+        if not bound:
+            raise HTTPException(409, "找不到唯一的修复提交，不能附安装包")
+        try:
+            if data.apk:
+                for item in uploaded_apk:
+                    # 替换：上一份上传的包随它那次发布一起让位。
+                    if item.run_id is not None:
+                        packages.extend(
+                            android.revoke(
+                                ctx.conn,
+                                pid,
+                                number,
+                                item.run_id,
+                                "已替换",
+                                ctx.user.name,
+                            )
+                        )
+                android.attach(ctx.conn, pid, number, data.apk)
+            if data.ipa:
+                for item in uploaded_ipa:
+                    if item.run_id is not None:
+                        packages.extend(
+                            ios.revoke(
+                                ctx.conn,
+                                pid,
+                                number,
+                                item.run_id,
+                                "已替换",
+                                ctx.user.name,
+                            )
+                        )
+                ios.attach(ctx.conn, pid, number, data.ipa)
+        except PreviewError as exc:
+            raise HTTPException(409, str(exc)) from exc
+        if data.apk and data.ipa:
+            label += "，附 Android 与 iOS 安装包"
+        elif data.ipa:
+            label += "，附 iOS 安装包"
+        else:
+            label += "，附安装包"
+    if bound and current.auto_merge:
+        label += (
+            f"；确认关闭后将把 {current.branch} 的 {bound[0][:12]} "
+            f"合入本地 {current.target_branch}"
+        )
+    return label, packages
+
+
+def _authorize_merge(
+    ctx: Context,
+    pid: str,
+    number: int,
+    data: Transition,
+    bug: Bug,
+    current: Preview,
+) -> tuple[int | None, str]:
+    """Record the exact authorization before closing and stopping previews."""
+    merge_id = None
+    unmerged = ""
+    merge_target = None
+    merge_analysis = ""
+    if ctx.user.admin:
+        # 管理员关闭始终默认不合入；仅显式传入 merge=True 时排入本地主分支合入。
+        if data.merge is True:
+            if os.getenv("BUGPILOT_PREVIEW_ID"):
+                raise HTTPException(409, "隔离预览实例不能合入本地主分支")
+            merge_target = (
+                preview.accepted(ctx.conn, pid, number)
+                if bug.status == "retest"
+                else None
+            ) or preview.mergeable(ctx.conn, pid, number)
+            if merge_target is None:
+                raise HTTPException(
+                    409, "找不到单仓库的唯一修复提交，无法合入本地主分支"
+                )
+            merge_analysis = preview.ADMIN_MERGE_NOTE
+    else:
+        wants_merge = (
+            bug.status == "retest"
+            and bool(ctx.require(pid)["auto_merge"])
+            and not os.getenv("BUGPILOT_PREVIEW_ID")
+        )
+        if wants_merge and current.auto_merge:
+            merge_target = preview.accepted(ctx.conn, pid, number)
+            if merge_target is None and current.branch:
+                unmerged = (
+                    "未自动合入：没有与当前修复提交绑定的预览或测试版本，"
+                    f"请手动合并分支 {current.branch}"
+                )
+        elif wants_merge and current.branch:
+            unmerged = "未自动合入：多仓库或多提交的工单需手动合并修复分支"
+    if merge_target is not None:
+        if not current._repository or not current.target_branch:
+            raise HTTPException(409, "无法核对登记仓库或主分支，请检查仓库后重新确认")
+        merge_id = ctx.conn.execute(
+            "INSERT INTO runs(project_id,number,stage,result,started_at,heartbeat,analysis,summary,branch,commits) "
+            "VALUES(?,?,'merge','queued',?,?,?,?,?,?)",
+            (
+                pid,
+                number,
+                db.now(),
+                int(time.time()),
+                merge_analysis,
+                f"等待合入本地 {current.target_branch}",
+                merge_target["branch"],
+                merge_target["commits"],
+            ),
+        ).lastrowid
+        ctx.conn.execute(
+            "INSERT INTO merge_authorizations(run_id,kind,repair_id,acceptance_id,repository,target_branch) "
+            "VALUES(?,?,?,?,?,?)",
+            (
+                merge_id,
+                "admin" if ctx.user.admin else "reporter",
+                current.repair_run_id,
+                current.acceptance_run_id,
+                current._repository,
+                current.target_branch,
+            ),
+        )
+    return merge_id, unmerged
+
+
 def transition(
     pid: str,
     number: int,
@@ -182,6 +328,24 @@ def transition(
 ) -> Bug:
     bug = ctx.bug(pid, number)
     action = data.action
+    if action == "cancel_merge":
+        ctx.require_admin()
+        if os.getenv("BUGPILOT_PREVIEW_ID") or bug.status != "closed":
+            raise HTTPException(409, "只能在正式实例取消已关闭问题的等待合入")
+        if data.model_fields_set - {"action", "expected_run_id", "text"}:
+            raise HTTPException(422, "取消等待只接受合入运行编号和备注")
+        message = "管理员已取消等待合入，修复分支保留，不再自动重试"
+        changed = ctx.conn.execute(
+            "UPDATE runs SET result='manual',error=?,finished_at=? WHERE project_id=? "
+            "AND number=? AND id=? AND stage='merge' AND result='waiting'",
+            (message, db.now(), pid, number, data.expected_run_id),
+        ).rowcount
+        if not changed:
+            raise HTTPException(409, "等待合入的运行已变化，请刷新问题详情")
+        ctx.event(
+            pid, number, "merge", message + (f"。{data.text}" if data.text else "")
+        )
+        return bug
     allowed, target, label = {
         "release": ({"modified"}, "retest", "提供测试版本"),
         "close": (
@@ -294,6 +458,25 @@ def transition(
             raise HTTPException(422, "当前操作不接受运行编号")
     elif action == "refresh_qr" or rebuild:
         raise HTTPException(422, "请提供当前预览运行编号")
+    if "expected_revision" in data.model_fields_set and action not in {
+        "release",
+        "close",
+        "reopen",
+    }:
+        raise HTTPException(422, "当前操作不接受修复版本")
+    # 旧客户端可以继续执行不触发合入的关闭。绑定发布或排队合入必须
+    # 回传确认时的版本，即使没有验收运行也不能只用 null 代表最新修复。
+    needs_revision = (action == "release" and current.commit) or (
+        action == "close"
+        and (data.merge or (not ctx.user.admin and current.merge_on_close))
+    )
+    if (
+        needs_revision or "expected_revision" in data.model_fields_set
+    ) and data.expected_revision != current.revision:
+        raise HTTPException(
+            409,
+            "修复版本或合入目标已变化，或缺少确认版本。请刷新问题详情并重新确认（旧客户端请升级）",
+        )
     if action in {"release", "manual", "more"} and busy:
         raise HTTPException(409, "请先停止当前隔离预览")
     # Only the preview actions have a platform branch; close, reopen and the rest share
@@ -323,114 +506,16 @@ def transition(
     version = bug.test_version
     packages: list[Path] = []
     if action == "release":
-        if not data.version:
-            raise HTTPException(422, "请提供测试版本")
-        if data.apk and android.config(ctx.conn, pid) is None:
-            raise HTTPException(409, "项目未登记 Android 预览，不能附安装包")
-        if data.ipa and not ios.is_configured(ios.config(ctx.conn, pid)):
-            raise HTTPException(409, "项目未登记 iOS 预览，不能附安装包")
+        label, packages = _release(
+            ctx, pid, number, data, current, uploaded_apk, uploaded_ipa, label
+        )
         version = data.version
-        label += f" {version}，等待复测"
-        bound = preview.bind_release(ctx.conn, pid, number, version)
-        if data.apk or data.ipa:
-            # 安装包与发布同事务：没有可绑定的修复提交，就没有发布记录可以挂。
-            if not bound:
-                raise HTTPException(409, "找不到唯一的修复提交，不能附安装包")
-            try:
-                if data.apk:
-                    for item in uploaded_apk:
-                        # 替换：上一份上传的包随它那次发布一起让位。
-                        if item.run_id is not None:
-                            packages.extend(
-                                android.revoke(
-                                    ctx.conn,
-                                    pid,
-                                    number,
-                                    item.run_id,
-                                    "已替换",
-                                    ctx.user.name,
-                                )
-                            )
-                    android.attach(ctx.conn, pid, number, data.apk)
-                if data.ipa:
-                    for item in uploaded_ipa:
-                        if item.run_id is not None:
-                            packages.extend(
-                                ios.revoke(
-                                    ctx.conn,
-                                    pid,
-                                    number,
-                                    item.run_id,
-                                    "已替换",
-                                    ctx.user.name,
-                                )
-                            )
-                    ios.attach(ctx.conn, pid, number, data.ipa)
-            except PreviewError as exc:
-                raise HTTPException(409, str(exc)) from exc
-            if data.apk and data.ipa:
-                label += "，附 Android 与 iOS 安装包"
-            elif data.ipa:
-                label += "，附 iOS 安装包"
-            else:
-                label += "，附安装包"
-        if bound and current.auto_merge:
-            label += (
-                f"；确认关闭后将把 {current.branch} 的 {bound[0][:12]} "
-                f"合入本地 {current.target_branch}"
-            )
     elif target == "pending":
         version = ""
     merge_id = None
     unmerged = ""
-    merge_target = None
-    merge_analysis = ""
     if action == "close":
-        if ctx.user.admin:
-            # 管理员关闭始终默认不合入；仅显式传入 merge=True 时排入本地主分支合入。
-            if data.merge is True:
-                if os.getenv("BUGPILOT_PREVIEW_ID"):
-                    raise HTTPException(409, "隔离预览实例不能合入本地主分支")
-                merge_target = (
-                    preview.accepted(ctx.conn, pid, number)
-                    if bug.status == "retest"
-                    else None
-                ) or preview.mergeable(ctx.conn, pid, number)
-                if merge_target is None:
-                    raise HTTPException(
-                        409, "找不到单仓库的唯一修复提交，无法合入本地主分支"
-                    )
-                merge_analysis = preview.ADMIN_MERGE_NOTE
-        else:
-            wants_merge = (
-                bug.status == "retest"
-                and bool(ctx.require(pid)["auto_merge"])
-                and not os.getenv("BUGPILOT_PREVIEW_ID")
-            )
-            if wants_merge and current.auto_merge:
-                merge_target = preview.accepted(ctx.conn, pid, number)
-                if merge_target is None and current.branch:
-                    unmerged = (
-                        "未自动合入：没有与当前修复提交绑定的预览或测试版本，"
-                        f"请手动合并分支 {current.branch}"
-                    )
-            elif wants_merge and current.branch:
-                unmerged = "未自动合入：多仓库或多提交的工单需手动合并修复分支"
-    if merge_target is not None:
-        merge_id = ctx.conn.execute(
-            "INSERT INTO runs(project_id,number,stage,result,started_at,heartbeat,analysis,summary,branch,commits) "
-            "VALUES(?,?,'merge','queued',?,?,?,?,?,?)",
-            (
-                pid,
-                number,
-                db.now(),
-                int(time.time()),
-                merge_analysis,
-                f"等待合入本地 {current.target_branch}",
-                merge_target["branch"],
-                merge_target["commits"],
-            ),
-        ).lastrowid
+        merge_id, unmerged = _authorize_merge(ctx, pid, number, data, bug, current)
     ctx.conn.execute(
         "UPDATE bugs SET status=?, test_version=? WHERE project_id=? AND number=?",
         (target, version, pid, number),

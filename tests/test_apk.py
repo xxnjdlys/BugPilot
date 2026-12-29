@@ -120,7 +120,11 @@ class ApkCase(BuildCase):
         return response
 
     def publish(self, token=None, version="0.1.0-debug 构建 3", check=200):
-        fields = {"action": "release", "version": version}
+        fields = {
+            "action": "release",
+            "expected_revision": self.detail()["preview"]["revision"],
+            "version": version,
+        }
         if token:
             fields["apk"] = token
         response = self.client.post(self.transition, json=fields)
@@ -439,7 +443,12 @@ class ReleaseTest(ApkCase):
         self.assertEqual(
             self.client.post(
                 self.transition,
-                json={"action": "release", "version": "x", "apk": unknown},
+                json={
+                    "action": "release",
+                    "expected_revision": self.detail()["preview"]["revision"],
+                    "version": "x",
+                    "apk": unknown,
+                },
             ).json()["detail"],
             "上传的安装包已失效，请重新上传",
         )
@@ -449,7 +458,12 @@ class ReleaseTest(ApkCase):
         self.assertEqual(
             self.client.post(
                 self.transition,
-                json={"action": "release", "version": "x", "apk": unknown},
+                json={
+                    "action": "release",
+                    "expected_revision": self.detail()["preview"]["revision"],
+                    "version": "x",
+                    "apk": unknown,
+                },
             ).status_code,
             409,
         )

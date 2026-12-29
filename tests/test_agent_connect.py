@@ -2,6 +2,7 @@ import io
 import json
 import os
 from pathlib import Path
+import re
 import runpy
 import tempfile
 import unittest
@@ -866,6 +867,13 @@ class AgentConnectTests(unittest.TestCase):
                     self.assertIn("bugpilot/" + manifest["logo"], names)
             catalog = json.loads(zf.read("bugpilot/tools_catalog.json"))
             self.assertEqual(catalog, mcp_server.tools_catalog())
+            guide = zf.read("bugpilot/skills/bugpilot/SKILL.md").decode()
+            self.assertEqual(
+                set(re.findall(r"\bbugpilot_[a-z_]+\b", guide)),
+                {tool["name"] for tool in catalog},
+            )
+            for key in ("expected_revision", "expected_run_id", "cancel_merge"):
+                self.assertIn(key, guide)
             readme = zf.read("bugpilot/README.md").decode()
             for option in ("--agent", "--all", "--path", "--remove-credentials"):
                 self.assertIn(option, readme)

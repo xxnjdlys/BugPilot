@@ -27,6 +27,7 @@ const props = defineProps<{
   pending: boolean
   busy: boolean
   error: string
+  snapshotRevision?: string | undefined
   snapshotRunId?: number | null | undefined
   acceptanceRunId: number | null
   attachmentCount?: number | undefined
@@ -86,7 +87,10 @@ const currentStatus = computed(() =>
   props.platform ? props.platform.status : props.preview?.status,
 )
 const acceptanceReplaced = computed(
-  () => acceptanceAction.value && props.snapshotRunId !== props.acceptanceRunId,
+  () =>
+    (acceptanceAction.value && props.snapshotRunId !== props.acceptanceRunId) ||
+    ((acceptanceAction.value || props.action === 'release') &&
+      props.snapshotRevision !== props.preview?.revision),
 )
 const previewReplaced = computed(
   () =>
@@ -349,6 +353,7 @@ function dismiss(event?: Event) {
 }
 
 function emitConfirm(body: Transition) {
+  if (props.snapshotRevision) body.expected_revision = props.snapshotRevision
   if (noteFiles.value.length) emit('confirm', body, [...noteFiles.value])
   else emit('confirm', body)
 }
@@ -378,7 +383,7 @@ function submit() {
   if (props.action === 'reopen') {
     emitConfirm({
       action: 'reopen',
-      ...(props.snapshotRunId != null ? { expected_run_id: props.snapshotRunId } : {}),
+      expected_run_id: props.snapshotRunId ?? null,
       ...(text ? { text } : {}),
     })
     return
@@ -509,7 +514,7 @@ function submit() {
           class="notice notice-warn"
           role="alert"
         >
-          复测版本已变化，请取消并核对新版本后重新确认。
+          修复、合入目标或复测版本已变化，请取消并重新核对。
         </p>
         <p
           v-else-if="previewReplaced"
@@ -597,19 +602,19 @@ function submit() {
           <div>重新出码不改变本轮复测版本；失败时保留旧码。距离上次出码不足 60 秒时无法发起。</div>
         </div>
         <p
-          v-else-if="action === 'release' && preview?.auto_merge && preview.commit"
+          v-else-if="action === 'release' && preview?.commit"
           id="action-dialog-effect"
           class="notice"
         >
-          <span
-            >{{
-              replacing ? '旧安装包会被移除，复测版本以这次填写的为准。' : ''
-            }}测试版本将绑定修复提交
-            <code class="mono">{{
-              preview.commit.slice(0, 8)
-            }}</code>；提报人或管理员确认关闭后合入本地
-            <strong>{{ preview.target_branch }}</strong>。请确认测试版本确实由这个提交构建。</span
-          >
+          <span>
+            <template v-if="replacing">旧安装包会被移除，复测版本以这次填写的为准。</template>
+            测试版本将绑定修复提交 <code class="mono">{{ preview.commit.slice(0, 8) }}</code>。
+            请确认测试版本由这个提交构建。
+            <template v-if="preview.auto_merge">
+              提报人确认关闭后会排队合入本地 <strong>{{ preview.target_branch }}</strong>。
+              管理员关闭时需另选合入。
+            </template>
+          </span>
         </p>
         <p v-else-if="action === 'release'" id="action-dialog-effect" class="notice">
           <!-- 替换时问题已在待复测：说明的是旧包被移除、版本换新。 -->
@@ -675,12 +680,13 @@ function submit() {
               </template>
               <template v-if="canChooseMerge">
                 <div v-if="mergeOnClose && preview?.commit && preview?.target_branch">
-                  <strong>关闭后将排队合入本地主分支</strong>
+                  <strong
+                    >关闭后将排队合入本地
+                    <span class="mono">{{ preview.target_branch }}</span> 分支</strong
+                  >
                   <p>
-                    目标：本地 <strong class="mono">{{ preview.target_branch }}</strong> 分支<span
+                    提交 <code class="mono">{{ preview.commit.slice(0, 8) }}</code>。<span
                       class="close-effect-part"
-                      >（提交 <code class="mono">{{ preview.commit.slice(0, 8) }}</code>）。</span
-                    ><span class="close-effect-part"
                       >不推送、不部署。{{
                         directClose && webPreviewActive ? '当前隔离预览会随之停止。' : ''
                       }}</span
@@ -731,8 +737,8 @@ function submit() {
         <p v-else-if="action === 'retry'" id="action-dialog-effect" class="notice">
           {{
             bug.status === 'more'
-              ? '补充信息会保留。确认后问题回到「待处理」，由系统调度，管理员也可点击「立即运行」。'
-              : '确认后问题回到「待处理」，由系统调度，管理员也可点击「立即运行」。'
+              ? '补充信息会保留。确认后问题回到「待处理」，由系统调度，管理员也可点击「立即请求修复」。'
+              : '确认后问题回到「待处理」，由系统调度，管理员也可点击「立即请求修复」。'
           }}
         </p>
         <p v-else-if="action === 'reopen'" id="action-dialog-effect" class="notice notice-warn">
