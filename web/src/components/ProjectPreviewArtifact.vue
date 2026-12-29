@@ -61,7 +61,10 @@ async function loadInstallLink() {
     AbortSignal.any([lifetime.signal, AbortSignal.timeout(10_000)]),
   )
   if (lifetime.signal.aborted) return
-  if (result && Date.parse(result.expires_at) > Date.now()) {
+  if (result === 'inaccessible') {
+    link.value = null
+    hadDirectLink.value = false
+  } else if (result && Date.parse(result.expires_at) > Date.now()) {
     link.value = result
     hadDirectLink.value = true
   }

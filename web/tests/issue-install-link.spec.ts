@@ -3,10 +3,12 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 import type { Bug, BuildPreview, InstallLink, Preview } from '../src/api'
 import IssueBuildPreview from '../src/components/IssueBuildPreview.vue'
 import * as installLinkMod from '../src/installLink'
-import { admin, bug, project } from './fixtures'
+import { admin, bug, project, reporter } from './fixtures'
 
 enableAutoUnmount(afterEach)
 afterEach(() => {
+  vi.useRealTimers()
+  vi.unstubAllGlobals()
   vi.restoreAllMocks()
 })
 
@@ -73,6 +75,7 @@ describe('30 分钟局域网免登直装二维码', () => {
       .spyOn(installLinkMod, 'requestInstallLink')
       .mockResolvedValueOnce(first)
       .mockResolvedValueOnce(second)
+      .mockResolvedValueOnce(null)
 
     const view = mount(IssueBuildPreview, {
       props: {
@@ -94,6 +97,7 @@ describe('30 分钟局域网免登直装二维码', () => {
       expect.any(AbortSignal),
     )
     expect(view.get('.qr-image').attributes('src')).toBe(first.qr_data_url)
+    expect(view.text()).toContain('该安装包的全部旧直装码')
     expect(view.text()).toContain('微信 / 相机扫码免登无线安装')
     expect(view.text()).not.toContain('局域网根证书')
 
@@ -106,5 +110,111 @@ describe('30 分钟局域网免登直装二维码', () => {
       expect.any(AbortSignal),
     )
     expect(view.get('.qr-image').attributes('src')).toBe(second.qr_data_url)
+    await view.setProps({ user: reporter })
+    expect(view.find('[data-od-id="copy-install-link"]').exists()).toBe(false)
+    expect(view.text()).not.toContain('该安装包的全部旧直装码')
+  })
+
+  it('同一安装包轮询时不重复签发，切换用户后丢弃旧请求', async () => {
+    let finish!: (value: InstallLink | null) => void
+    const pending = new Promise<InstallLink | null>((resolve) => {
+      finish = resolve
+    })
+    const spy = vi
+      .spyOn(installLinkMod, 'requestInstallLink')
+      .mockReturnValueOnce(pending)
+      .mockResolvedValue(null)
+    const view = mount(IssueBuildPreview, {
+      props: {
+        number: 51,
+        pid: project.id,
+        bug: issue,
+        user: admin,
+        preview,
+        runs: [],
+        buildReady: { android: false, ios: true },
+      },
+    })
+    await view.setProps({ preview: { ...preview, platforms: [{ ...readyIos }] } })
+    expect(spy).toHaveBeenCalledTimes(1)
+    await view.setProps({ user: reporter })
+    await view.setProps({ user: admin })
+    finish({
+      install_url: 'https://demo.invalid/install/expired',
+      qr_data_url: 'data:image/png;base64,ZXhhbXBsZQ==',
+      expires_at: new Date(Date.now() + 30 * 60_000).toISOString(),
+      platform: 'ios',
+      run_id: 51,
+      trusted_cert: false,
+    })
+    await flushPromises()
+    expect(spy).toHaveBeenCalledTimes(3)
+    expect(view.find('[data-od-id="copy-install-link"]').exists()).toBe(false)
+  })
+
+  it.each(['expired', 'denied'])('直装码不可用时恢复登录二维码 (%s)', async (reason) => {
+    vi.useFakeTimers()
+    const oneMinute = 60_000
+    const link = {
+      install_url: 'https://demo.invalid/install/example',
+      qr_data_url: 'data:image/png;base64,ZXhhbXBsZQ==',
+      expires_at: new Date(Date.now() + oneMinute).toISOString(),
+      platform: 'ios',
+      run_id: 51,
+      trusted_cert: false,
+    }
+    vi.stubGlobal(
+      'fetch',
+      vi
+        .fn()
+        .mockResolvedValueOnce(Response.json(link))
+        .mockResolvedValueOnce(new Response(null, { status: 503 }))
+        .mockResolvedValueOnce(new Response(null, { status: 403 })),
+    )
+    const view = mount(IssueBuildPreview, {
+      props: {
+        number: 51,
+        pid: project.id,
+        bug: issue,
+        user: reporter,
+        preview,
+        runs: [],
+        buildReady: { android: false, ios: true },
+      },
+    })
+    await flushPromises()
+    const refresh = () => view.get('[data-od-id="refresh-install-link"]').trigger('click')
+    await refresh()
+    await flushPromises()
+    expect(view.get('.qr-image').attributes('src')).toBe(link.qr_data_url)
+    if (reason === 'expired') await vi.advanceTimersByTimeAsync(oneMinute)
+    else await refresh()
+    await flushPromises()
+    expect(view.find('[data-od-id="copy-install-link"]').exists()).toBe(false)
+    expect(view.get('.qr-image').attributes('src')).toBe(readyIos.ios?.qr_url)
+  })
+
+  it('普通成员只能换掉自己签发的直装码', async () => {
+    vi.spyOn(installLinkMod, 'requestInstallLink').mockResolvedValue({
+      install_url: 'https://demo.invalid/install/example',
+      qr_data_url: 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAAB',
+      expires_at: new Date(Date.now() + 30 * 60_000).toISOString(),
+      platform: 'ios',
+      run_id: 51,
+      trusted_cert: false,
+    })
+    const view = mount(IssueBuildPreview, {
+      props: {
+        number: 51,
+        pid: project.id,
+        bug: issue,
+        user: reporter,
+        preview,
+        runs: [],
+        buildReady: { android: false, ios: true },
+      },
+    })
+    await flushPromises()
+    expect(view.text()).toContain('只会作废你为该安装包生成的旧直装码')
   })
 })

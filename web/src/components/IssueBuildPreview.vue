@@ -426,19 +426,35 @@ const isExternalEntry = computed(() => {
   return window.location.hostname.endsWith('.workers.dev')
 })
 
-// 30 分钟局域网免登直装二维码（按端 + 运行编号缓存，支持一键换新与复制直装链接）。
-const installLinks = shallowRef<Record<string, InstallLink>>({})
+// 免登直装链接绑定签发者、项目、端和运行编号。
+const installLinks = shallowRef<Record<string, InstallLink | undefined>>({})
 const installLinkPending = shallowRef(false)
 const installLinkCopied = shallowRef(false)
+let installRequest = 0
 let copyResetTimer: ReturnType<typeof setTimeout> | undefined
+
+watch([() => props.user.id, () => props.pid], () => {
+  installLinks.value = {}
+})
 
 const activeInstallKey = computed(() => {
   if (!pkg.value || current.value?.runId == null) return ''
-  return `${pkg.value.kind}:${current.value.runId}`
+  return `${props.user.id}:${props.pid}:${pkg.value.kind}:${current.value.runId}`
 })
 const activeInstallLink = computed<InstallLink | null>(() => {
   const key = activeInstallKey.value
   return key ? (installLinks.value[key] ?? null) : null
+})
+watch(activeInstallLink, (link, _, cleanup) => {
+  if (!link) return
+  const key = activeInstallKey.value
+  const timer = window.setTimeout(
+    () => {
+      installLinks.value = { ...installLinks.value, [key]: undefined }
+    },
+    Date.parse(link.expires_at) - Date.now(),
+  )
+  cleanup(() => window.clearTimeout(timer))
 })
 const activeTrustedCert = computed(() => activeInstallLink.value?.trusted_cert === true)
 const activeQrUrl = computed(() => activeInstallLink.value?.qr_data_url || pkg.value?.qrUrl || '')
@@ -486,7 +502,8 @@ function expireClockText(iso: string): string {
 }
 
 async function fetchInstallLink(kind: 'android' | 'ios', runId: number, revokePrevious = false) {
-  const key = `${kind}:${runId}`
+  const key = activeInstallKey.value
+  const request = ++installRequest
   installLinkPending.value = true
   try {
     const link = await requestInstallLink(
@@ -495,20 +512,24 @@ async function fetchInstallLink(kind: 'android' | 'ios', runId: number, revokePr
       { platform: kind, revoke_previous: revokePrevious },
       AbortSignal.timeout(10_000),
     )
-    if (link) {
-      installLinks.value = { ...installLinks.value, [key]: link }
+    if (link && request === installRequest && key === activeInstallKey.value) {
+      installLinks.value = {
+        ...installLinks.value,
+        [key]: link === 'inaccessible' ? undefined : link,
+      }
     }
   } finally {
-    installLinkPending.value = false
+    if (request === installRequest) installLinkPending.value = false
   }
 }
 
 watch(
-  () => [pkg.value?.kind, current.value?.runId] as const,
-  ([kind, runId]) => {
+  () => [activeInstallKey.value, pkg.value?.kind, current.value?.runId] as const,
+  ([key, kind, runId], previous) => {
+    if (key === previous?.[0] && installLinkPending.value) return
     installLinkCopied.value = false
+    installLinkPending.value = false
     if (!kind || runId == null) return
-    const key = `${kind}:${runId}`
     const existing = installLinks.value[key]
     const stillValid = existing && Date.parse(existing.expires_at) - Date.now() > 60_000
     if (!stillValid) {
@@ -1145,6 +1166,13 @@ function onSheetClose() {
                     {{ installLinkPending ? '更新中…' : '换新码' }}
                   </button>
                 </div>
+                <p class="quiet">
+                  {{
+                    admin
+                      ? '换新会作废该安装包的全部旧直装码。'
+                      : '换新只会作废你为该安装包生成的旧直装码。'
+                  }}
+                </p>
                 <p v-if="isExternalEntry" class="quiet">仅限同局域网 Wi-Fi 设备扫码直装。</p>
               </div>
             </div>

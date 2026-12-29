@@ -1,4 +1,4 @@
-import type { InstallLink, InstallLinkRequest } from './api'
+import { accessLost, type InstallLink, type InstallLinkRequest } from './api'
 
 export function safePackageDownloadUrl(url?: string): string {
   if (!url) return ''
@@ -21,7 +21,7 @@ export async function requestInstallLink(
   runId: number,
   body: InstallLinkRequest,
   signal?: AbortSignal,
-): Promise<InstallLink | null> {
+): Promise<InstallLink | 'inaccessible' | null> {
   if (typeof fetch !== 'function') return null
   const url = `/api/projects/${encodeURIComponent(pid)}/runs/${encodeURIComponent(String(runId))}/install-link`
   try {
@@ -32,7 +32,7 @@ export async function requestInstallLink(
       body: JSON.stringify(body),
       signal: signal ?? null,
     })
-    if (!response.ok) return null
+    if (!response.ok) return accessLost(response) ? 'inaccessible' : null
     const data: unknown = await response.json()
     if (
       !data ||

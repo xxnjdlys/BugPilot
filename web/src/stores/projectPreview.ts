@@ -1,6 +1,6 @@
 import { defineStore } from 'pinia'
 import { shallowRef } from 'vue'
-import { api, checked } from '../api'
+import { accessLost, api, checked } from '../api'
 import type { ProjectPreview } from '../api'
 
 interface CacheEntry {
@@ -20,10 +20,18 @@ export const useProjectPreviewStore = defineStore('projectPreview', () => {
   }
 
   function set(pid: string, data: ProjectPreview) {
+    inflight.delete(pid)
     entries.value = {
       ...entries.value,
       [pid]: { data, fetchedAt: Date.now() },
     }
+  }
+
+  function invalidate(pid: string) {
+    inflight.delete(pid)
+    const remaining = { ...entries.value }
+    delete remaining[pid]
+    entries.value = remaining
   }
 
   function prefetch(pid: string, maxAgeMs = DEFAULT_PREFETCH_TTL): Promise<void> {
@@ -39,13 +47,13 @@ export const useProjectPreviewStore = defineStore('projectPreview', () => {
       }),
     )
       .then((data) => {
-        set(pid, data)
+        if (inflight.get(pid) === task) set(pid, data)
       })
-      .catch(() => {
-        // 预取失败不影响进入页签后的正式加载与错误提示。
+      .catch((cause) => {
+        if (inflight.get(pid) === task && accessLost(cause)) invalidate(pid)
       })
       .finally(() => {
-        inflight.delete(pid)
+        if (inflight.get(pid) === task) inflight.delete(pid)
       })
     inflight.set(pid, task)
     return task
@@ -56,5 +64,5 @@ export const useProjectPreviewStore = defineStore('projectPreview', () => {
     inflight.clear()
   }
 
-  return { get, set, prefetch, clear }
+  return { get, set, prefetch, invalidate, clear }
 })

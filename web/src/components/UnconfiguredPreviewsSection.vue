@@ -54,8 +54,7 @@ const allUnconfigured = computed<GuideEntry[]>(() => {
       key: 'wechat',
       odId: 'unconfigured-wechat',
       title: '微信小程序预览',
-      description:
-        '在本机终端运行下方命令进入交互向导，自动识别构建脚本、产物目录与挂回项，一路选择即可完成登记。',
+      description: '在常驻 Mac 上确认构建脚本、产物目录和私钥。生成真实预览码会把构建包发往微信。',
       command: `bugpilot wechat set --project ${pid}`,
       recommended: rec.has('wechat'),
     })
@@ -66,7 +65,7 @@ const allUnconfigured = computed<GuideEntry[]>(() => {
       odId: 'unconfigured-android',
       title: 'Android 安装包',
       description:
-        '在本机终端运行下方命令进入交互向导，自动识别包名、本机密钥库/Debug 签名与构建配方，并可一键开启自动打包。',
+        '在常驻 Mac 上确认包名和签名方式。若向导无法确定构建命令或产物路径，需要手动提供。',
       command: `bugpilot android set --project ${pid}`,
       recommended: rec.has('android'),
     })
@@ -77,7 +76,7 @@ const allUnconfigured = computed<GuideEntry[]>(() => {
       odId: 'unconfigured-ios',
       title: 'iOS 安装包',
       description:
-        '在本机终端运行下方命令进入交互向导，自动从 Xcode 工程与本机描述文件识别 Bundle ID、签名证书与构建配方。',
+        '在常驻 Mac 上运行向导，识别应用标识和签名信息。部分项目还需要手动提供构建命令。',
       command: `bugpilot ios set --project ${pid}`,
       recommended: rec.has('ios'),
     })

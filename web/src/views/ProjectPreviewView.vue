@@ -21,7 +21,7 @@ import {
 } from 'lucide-vue-next'
 import { computed, nextTick, onScopeDispose, shallowRef, useTemplateRef, watch } from 'vue'
 import { RouterLink } from 'vue-router'
-import { api, checked, errorText } from '../api'
+import { accessLost, api, checked, errorText } from '../api'
 import type { Project, ProjectBuildPreview, ProjectPreview, ProjectPreviewAction } from '../api'
 import {
   buildStatusText,
@@ -105,6 +105,7 @@ watch(
       previewStore.set(pid, result)
     } catch (cause) {
       if (!active) return
+      if (accessLost(cause)) forgetPreview(pid)
       if (!data.value) error.value = errorText(cause)
       else actionError.value = errorText(cause)
     } finally {
@@ -285,6 +286,14 @@ interface Choice {
   label: string
 }
 const choice = shallowRef<Choice | null>(null)
+function forgetPreview(pid: string) {
+  previewStore.invalidate(pid)
+  data.value = undefined
+  actionError.value = ''
+  choice.value = null
+  closeDetails()
+  runLog.clear()
+}
 function allowed(action: ProjectPreviewAction['action'], entry: ProjectBuildPreview) {
   return action === 'start'
     ? canStart(entry)
@@ -313,22 +322,29 @@ async function submit(snapshot: Choice) {
   }
   busy.value = true
   actionError.value = ''
+  const pid = props.project.id
+  const uid = workspace.user?.id
+  const current = () =>
+    !lifetime.signal.aborted && pid === props.project.id && uid === workspace.user?.id
   try {
     const updated = await checked(
       api.POST('/api/projects/{pid}/preview', {
-        params: { path: { pid: props.project.id } },
+        params: { path: { pid } },
         body: snapshot.body,
         signal: AbortSignal.any([lifetime.signal, AbortSignal.timeout(25_000)]),
       }),
     )
-    if (!lifetime.signal.aborted) {
+    if (current()) {
       data.value = updated
-      previewStore.set(props.project.id, updated)
+      previewStore.set(pid, updated)
     }
   } catch (cause) {
-    if (!lifetime.signal.aborted) actionError.value = errorText(cause)
+    if (current()) {
+      if (accessLost(cause)) forgetPreview(pid)
+      actionError.value = errorText(cause)
+    }
   } finally {
-    if (!lifetime.signal.aborted) reload()
+    if (current()) reload()
     busy.value = false
     choice.value = null
   }
@@ -636,7 +652,7 @@ function choose(action: ProjectPreviewAction['action'], entry: ProjectBuildPrevi
       </template>
       <template v-else-if="result && workspace.user && !error">
         <ProjectPreviewArtifact
-          :key="selected.runId"
+          :key="`${workspace.user.id}:${project.id}:${selected.runId}`"
           :pid="project.id"
           :entry="result"
           :run-id="selected.runId"

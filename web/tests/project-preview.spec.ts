@@ -2,7 +2,7 @@ import { enableAutoUnmount, flushPromises, mount } from '@vue/test-utils'
 import { createPinia } from 'pinia'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { createMemoryHistory, createRouter } from 'vue-router'
-import { api } from '../src/api'
+import { api, ApiError } from '../src/api'
 import type { ProjectBuildPreview, ProjectPreview, User } from '../src/api'
 import { useProjectPreviewStore } from '../src/stores/projectPreview'
 import { useWorkspace } from '../src/stores/workspace'
@@ -137,6 +137,44 @@ describe('项目预览', () => {
     expect(view.get('.preview-dialog a[download]').attributes('href')).toBe(apk)
     expect(view.text()).not.toMatch(/查看日志|停止并移除|重新构建/)
     expect(post).not.toHaveBeenCalled()
+  })
+
+  it.each([401, 403, 404])('预览刷新返回 %i 时关闭详情并清空该项目缓存', async (status) => {
+    vi.spyOn(api, 'GET')
+      .mockResolvedValueOnce(ok(preview(android)))
+      .mockRejectedValueOnce(new ApiError(status, '当前不可访问'))
+    const { view } = await setup(reporter)
+    await view.get('.preview-controls button').trigger('click')
+    expect(view.get('.preview-dialog a[download]').attributes('href')).toBe(apk)
+    const cache = useProjectPreviewStore()
+    cache.set('another', preview(ios))
+    visibility('visible')
+    await flushPromises()
+    expect(view.text()).toContain('当前不可访问')
+    expect(view.find('.preview-row').exists()).toBe(false)
+    expect(view.find('.preview-dialog').exists()).toBe(false)
+    expect(cache.get(project.id)).toBeUndefined()
+    expect(cache.get('another')).toEqual(preview(ios))
+  })
+
+  it('退出登录后旧预取不能写回缓存或覆盖新请求', async () => {
+    const cache = useProjectPreviewStore(createPinia())
+    let finish!: (value: ReturnType<typeof ok<ProjectPreview>>) => void
+    const stale = new Promise<ReturnType<typeof ok<ProjectPreview>>>((resolve) => {
+      finish = resolve
+    })
+    vi.spyOn(api, 'GET')
+      .mockReturnValueOnce(stale)
+      .mockResolvedValueOnce(ok(preview(ios)))
+      .mockRejectedValueOnce(new ApiError(403, '无权限'))
+    const first = cache.prefetch(project.id)
+    cache.clear()
+    await cache.prefetch(project.id)
+    finish(ok(preview(android)))
+    await first
+    expect(cache.get(project.id)).toEqual(preview(ios))
+    await cache.prefetch(project.id, 0)
+    expect(cache.get(project.id)).toBeUndefined()
   })
 
   it('隔离副本没有构建、设置或签发安装令牌的入口', async () => {
@@ -379,6 +417,10 @@ describe('项目预览', () => {
     )
     expect(view.get('.preview-dialog img').attributes('src')).toBe(qr)
     expect(view.get('.preview-dialog').text()).toContain('局域网免登直装')
+    vi.mocked(fetch).mockResolvedValueOnce(new Response(null, { status: 403 }))
+    useWorkspace().user = admin
+    await flushPromises()
+    expect(view.get('.preview-dialog img').attributes('src')).not.toBe(qr)
   })
 
   it('查看日志与重新构建固定排在主按钮左侧，避免操作切换导致按钮位置跳动', async () => {
@@ -454,6 +496,12 @@ describe('项目预览', () => {
     await copyButton()?.trigger('click')
     await flushPromises()
     expect(view.get('.preview-dialog').text()).toContain('无法访问剪贴板，请手动复制。')
+    vi.mocked(api.GET).mockRejectedValueOnce(new ApiError(403, '日志权限已收回'))
+    await refreshButton()?.trigger('click')
+    await flushPromises()
+    expect(view.get('.preview-dialog').text()).toContain('日志权限已收回')
+    expect(view.find('.preview-dialog pre.build-log').exists()).toBe(false)
+    expect(copyButton()).toBeUndefined()
   })
 
   it('支持网页静态预览主分支展示、打开链接、扫码二维码以及缓存秒开', async () => {
