@@ -1672,6 +1672,31 @@ class ProjectRunTest(WechatCase):
         self.assertEqual(tuple(after), tuple(before))
         self.assertEqual(later, counts)
 
+    def test_subproject_install_and_build_use_only_the_checked_npm_root(self):
+        child = self.repo / "client"
+        child.mkdir()
+        for name in ("package.json", "package-lock.json"):
+            shutil.copyfile(self.repo / name, child / name)
+        (self.repo / "package.json").write_text('{"workspaces":["client"]}')
+        git(self.repo, "add", "package.json", "client")
+        git(self.repo, "commit", "-qm", "independently locked child")
+        self.configure("--dir", "client")
+        self.enable()
+        run_id = self.queue_project()
+        calls = []
+
+        def step(executor, name, argv, cwd, env, profile, log, timeout):
+            calls.append((argv, cwd))
+            if name != "依赖安装":
+                raise PreviewError("止于编译，不出码")
+
+        with patch.object(Executor, "_step", step):
+            self.assertEqual(wechat.run(), 0)
+        self.assertEqual(len(calls), 2, self.log(run_id))
+        for (argv, cwd), command in zip(calls, ("ci", "run"), strict=True):
+            self.assertEqual(cwd.name, "client")
+            self.assertEqual(argv[2:5], ["--prefix", str(cwd), command])
+
     def test_project_test_run_ready_view_refresh_failure_and_stop(self):
         run_id = self.queue_project()
         queued = self.row(run_id)

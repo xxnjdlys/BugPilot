@@ -2,7 +2,7 @@
 acceptance binding, member-safe views, and loopback-only Caddy config.
 
 Everything uses a temporary data root, a temporary Git repository and a small Vue/Vite
-fixture. No build command, model request or real project is touched."""
+fixture. Only fixture scripts run. No model request or real project is touched."""
 
 import json
 import os
@@ -476,6 +476,7 @@ class StaticPreviewTest(unittest.TestCase):
         self.assertIn("bind 127.0.0.1", config)
         self.assertIn(str(dist), config)
         self.assertIn("file_server", config)
+        self.assertNotIn("reverse_proxy", config)
         self.assertIn(token, config)
         self.assertIn(self.fix, config)
         self.assertIn("Content-Security-Policy", config)
@@ -621,6 +622,241 @@ class StaticPreviewTest(unittest.TestCase):
         self.assertEqual(uni_recipe["script"], "build:h5")
         self.assertEqual(uni_recipe["dist"], "dist/build/h5")
 
+    def test_next_recipe_requires_static_export_even_with_a_start_script(self):
+        site = self.root / "next"
+        site.mkdir()
+        (site / "package.json").write_text(
+            json.dumps(
+                {
+                    "scripts": {"build": "next build", "start": "next start"},
+                    "dependencies": {"next": "15.0.0"},
+                }
+            )
+        )
+        config = site / "next.config.mjs"
+        config.write_text("export default { output: 'standalone' }")
+        self.assertIsNone(static.detect_recipe(site))
+        config.write_text("export default { output: 'export' }")
+        recipe = static.detect_recipe(site)
+        self.assertEqual((recipe["script"], recipe["dist"]), ("build", "out"))
+        self.assertFalse(recipe["spa"])
+
+    def test_npm_recipe_needs_one_unambiguous_package_lock(self):
+        recipe = static.detect_recipe(self.repo)
+        self.assertTrue(recipe["node_lock_supported"])
+        self.assertTrue(recipe["legacy_vite"])
+        for other in ("pnpm-lock.yaml", "yarn.lock", "npm-shrinkwrap.json"):
+            with self.subTest(other=other):
+                (self.repo / other).touch()
+                recipe = static.detect_recipe(self.repo)
+                self.assertFalse(recipe["node_lock_supported"])
+                self.assertFalse(recipe["legacy_vite"])
+                (self.repo / other).unlink()
+        (self.repo / "package-lock.json").rename(self.repo / "npm-shrinkwrap.json")
+        recipe = static.detect_recipe(self.repo)
+        self.assertFalse(recipe["node_lock_supported"])
+        self.assertFalse(recipe["legacy_vite"])
+
+    def test_non_npm_projects_can_use_an_explicit_offline_export_script(self):
+        (self.repo / "package-lock.json").unlink()
+        (self.repo / "build.sh").write_text(
+            "set -eu\nmkdir dist\ncp index.html dist/\n"
+        )
+        for manager, lock in (("pnpm", "pnpm-lock.yaml"), ("yarn", "yarn.lock")):
+            with self.subTest(manager=manager):
+                (self.repo / lock).touch()
+                recipe = static.detect_recipe(self.repo)
+                self.assertEqual(recipe["lock"], manager)
+                self.assertFalse(recipe["node_lock_supported"])
+                self.assertFalse(recipe["legacy_vite"])
+                static.configure("set", "P0001", mode="script", script="build.sh")
+                with db.connect() as conn:
+                    config = static.config(conn, "P0001")
+                self.assertEqual(config["install_network"], "none")
+                self.assertEqual(config["build_network"], "none")
+                source = self.root / "snapshot"
+                shutil.copytree(
+                    self.repo, source, ignore=shutil.ignore_patterns(".git")
+                )
+                dist = self.root / manager
+                static.build(
+                    source,
+                    dist,
+                    self.root / "session",
+                    self.root / "export.log",
+                    [],
+                    cancel=lambda: False,
+                    on_start=lambda _: None,
+                    config=config,
+                )
+                self.assertEqual([p.name for p in dist.iterdir()], ["index.html"])
+                (self.repo / lock).unlink()
+
+    def test_workspace_checks_both_root_dependencies_and_child_package_controls(self):
+        source = self.root / "snapshot"
+        web = source / "web"
+        for scripts in (None, {"build": "npm run build --workspace web"}):
+            for file, content, valid in (
+                ("web/.npmrc", "save-exact=true", True),
+                ("web/.npmrc", "registry=https://example.invalid/", False),
+                ("web/pnpm-lock.yaml", "", False),
+                ("web/yarn.lock", "", False),
+                ("web/npm-shrinkwrap.json", "", False),
+                ("web/.pnpmfile.cjs", "", False),
+                ("web/package.json", {"packageManager": "pnpm@10.0.0"}, False),
+                ("package.json", {"packageManager": "yarn@4.0.0"}, False),
+                ("package-lock.json", {"resolved": "https://example.invalid/x"}, False),
+                ("package-lock.json", {"link": True, "resolved": "../web"}, False),
+            ):
+                with self.subTest(scripts=scripts, file=file, content=content):
+                    vite_tree(web)
+                    (web / "package-lock.json").unlink()
+                    root_package = {"workspaces": ["web"]}
+                    if scripts:
+                        root_package["scripts"] = scripts
+                    (source / "package.json").write_text(json.dumps(root_package))
+                    entry = (
+                        content
+                        if file == "package-lock.json"
+                        else {"link": True, "resolved": "web"}
+                    )
+                    (source / "package-lock.json").write_text(
+                        json.dumps(
+                            {
+                                "lockfileVersion": 3,
+                                "packages": {"node_modules/shop": entry},
+                            }
+                        )
+                    )
+                    path = source / file
+                    if path.name == "package.json":
+                        path.write_text(
+                            json.dumps(json.loads(path.read_text()) | content)
+                        )
+                    elif isinstance(content, str):
+                        path.write_text(content)
+                    recipe = static.detect_recipe(source)
+                    if valid:
+                        self.assertTrue(recipe["node_lock_supported"])
+                    elif path.name in (
+                        "package.json",
+                        "pnpm-lock.yaml",
+                        "yarn.lock",
+                        "npm-shrinkwrap.json",
+                    ):
+                        self.assertFalse(recipe["node_lock_supported"])
+                    # Stop at toolchain resolution so a regression never invokes npm.
+                    with (
+                        patch.object(
+                            static,
+                            "_resolve_node_flexible",
+                            side_effect=RuntimeError("node"),
+                        ) as resolve,
+                        self.assertRaises(RuntimeError if valid else PreviewError),
+                    ):
+                        static.build(
+                            source,
+                            self.root / "dist",
+                            self.root / "session",
+                            self.root / "build.log",
+                            [],
+                            cancel=lambda: False,
+                            on_start=lambda _: None,
+                            config=recipe,
+                        )
+                    self.assertEqual(resolve.called, valid)
+                    self.assertFalse(source.exists())
+
+    def test_root_lock_cannot_skip_an_intermediate_package_manager(self):
+        source = self.root / "snapshot"
+        web = source / "apps/web"
+        for name, contents in (
+            ("package.json", '{"packageManager":"pnpm@10.0.0"}'),
+            ("yarn.lock", ""),
+            (".npmrc", "script-shell=/bin/sh"),
+        ):
+            with self.subTest(name=name):
+                vite_tree(web)
+                (web / "package-lock.json").unlink()
+                (web.parent / name).write_text(contents)
+                (source / "package.json").write_text('{"workspaces":["apps/web"]}')
+                (source / "package-lock.json").write_text(
+                    '{"lockfileVersion":3,"packages":{}}'
+                )
+                with (
+                    patch.object(static, "_resolve_node_flexible") as resolve,
+                    self.assertRaisesRegex(
+                        PreviewError, "packageManager|独立锁文件|配置或钩子"
+                    ),
+                ):
+                    static.build(
+                        source,
+                        self.root / "dist",
+                        self.root / "session",
+                        self.root / "build.log",
+                        [],
+                        cancel=lambda: False,
+                        on_start=lambda _: None,
+                        config={
+                            "mode": "node",
+                            "dir": "apps/web",
+                            "script": "build",
+                            "dist": "dist",
+                        },
+                    )
+                resolve.assert_not_called()
+
+    def test_npm_install_and_build_stay_in_the_validated_workspace(self):
+        (self.root / "cache/npm/_cacache").mkdir(parents=True)
+        source = self.root / "snapshot"
+        web = source / "web"
+        tools = (self.root / "bin/node", self.root / "bin/npm", "24.20.0")
+
+        def run_step(_log, _label, argv, cwd, *_args, **_kwargs):
+            if "run" in argv:
+                (cwd / "dist").mkdir()
+                (cwd / "dist/index.html").write_text("export")
+
+        for independent, network in ((False, "none"), (True, "none"), (True, "https")):
+            with self.subTest(independent=independent, network=network):
+                vite_tree(web)
+                if not independent:
+                    (web / "package-lock.json").unlink()
+                (source / "package.json").write_text('{"workspaces":["web"]}')
+                (source / "package-lock.json").write_text(
+                    '{"lockfileVersion":3,"packages":'
+                    '{"node_modules/shop":{"link":true,"resolved":"web"}}}'
+                )
+                config = static.detect_recipe(source)
+                config.update(install_network=network, build_network="none")
+                with (
+                    patch.object(static, "_resolve_node_flexible", return_value=tools),
+                    patch.object(static, "_run_step", side_effect=run_step) as steps,
+                ):
+                    static.build(
+                        source,
+                        self.root / f"dist-{independent}-{network}",
+                        self.root / "session",
+                        self.root / "build.log",
+                        [],
+                        cancel=lambda: False,
+                        on_start=lambda _: None,
+                        config=config,
+                    )
+                install, build = steps.call_args_list
+                self.assertEqual(install.args[3], web if independent else source)
+                self.assertEqual(build.args[3], web)
+                self.assertEqual("--offline" in install.args[2], network == "none")
+                self.assertEqual(build.args[2][-2:], ["run", "build"])
+                for step, command in ((install, "ci"), (build, "run")):
+                    argv = step.args[2]
+                    self.assertIn(command, argv)
+                    if independent:
+                        self.assertIn("--prefix", argv)
+                        self.assertEqual(Path(argv[argv.index("--prefix") + 1]), web)
+                    else:
+                        self.assertNotIn("--prefix", argv)
+
     def test_build_direct_and_script_modes_and_refuse_tampered_script(self):
         # 1. Direct mode copies static assets and skips repo metadata/scripts
         src_direct = self.root / "snap-direct"
@@ -756,6 +992,8 @@ class StaticPreviewTest(unittest.TestCase):
         self.assertIn("bind 127.0.0.1 192.168.1.50", lan_cfg)
         self.assertIn("remote_ip private_ranges 127.0.0.0/8 ::1", lan_cfg)
         self.assertIn("try_files {path} {path}/index.html =404", lan_cfg)
+        self.assertIn("file_server", lan_cfg)
+        self.assertNotIn("reverse_proxy", lan_cfg)
         self.assertIn("img-src 'self' https: data: blob:", lan_cfg)
 
         info = static.configure(

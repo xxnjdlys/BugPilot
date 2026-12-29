@@ -1538,13 +1538,33 @@ def _valid_workspaces(raw) -> bool:
     return True
 
 
-def _manifest(work_root: Path, script: str, *, source: Path | None = None) -> None:
+def _npm_manager_supported(package: dict) -> bool:
+    manager = package.get("packageManager")
+    return manager is None or (
+        isinstance(manager, str)
+        and re.fullmatch(r"npm@\d+\.\d+\.\d+(?:\+[\w.]+)?", manager) is not None
+    )
+
+
+def _manifest(
+    work_root: Path,
+    script: str,
+    *,
+    source: Path | None = None,
+    script_root: Path | None = None,
+) -> None:
     """Dependency scope: npm with package-lock.json only, public HTTPS sources, optional
     in-repo npm workspaces, harmless .npmrc allowlist only, no foreign package-manager hooks."""
-    roots = (
-        [work_root] if source is None or source == work_root else [source, work_root]
-    )
-    for folder in roots:
+    # A static npm workspace can install at the root but run a child package's script.
+    script_root = script_root or work_root
+    children = []
+    folder = work_root
+    for part in script_root.relative_to(work_root).parts:
+        folder = folder / part
+        if any(os.path.lexists(folder / name) for name in detect._NODE_LOCKS):
+            raise PreviewError("子目录有独立锁文件，不能使用根目录的 package-lock.json")
+        children.append(folder)
+    for folder in dict.fromkeys((source or work_root, work_root, *children)):
         for hook in _HOOKS:
             if os.path.lexists(folder / hook):
                 raise PreviewError(
@@ -1553,24 +1573,28 @@ def _manifest(work_root: Path, script: str, *, source: Path | None = None) -> No
         _check_npmrc(folder / ".npmrc")
         if os.path.lexists(folder / "pnpm-workspace.yaml"):
             raise PreviewError("不支持多包工作区")
-    locks = [name for name in detect._NODE_LOCKS if (work_root / name).is_file()]
+    locks = [name for name in detect._NODE_LOCKS if os.path.lexists(work_root / name)]
     if not locks:
         raise PreviewError("缺少 package-lock.json：微信预览需要锁文件")
-    if locks != ["package-lock.json"]:
+    if locks != ["package-lock.json"] or not stat.S_ISREG(
+        (work_root / "package-lock.json").lstat().st_mode
+    ):
         raise PreviewError("只支持 package-lock.json，发现：" + "、".join(locks))
     package = _json(work_root / "package.json")
     has_workspaces = "workspaces" in package and package["workspaces"] is not None
     if has_workspaces and not _valid_workspaces(package["workspaces"]):
         raise PreviewError("不支持多包工作区：workspaces 配置不安全或格式无效")
-    manager = package.get("packageManager")
-    if manager is not None and (
-        not isinstance(manager, str)
-        or not re.fullmatch(r"npm@\d+\.\d+\.\d+(?:\+[\w.]+)?", manager)
-    ):
+    script_package = package
+    if not _npm_manager_supported(package):
         raise PreviewError(
             "packageManager 必须是 npm 且与锁文件一致；pnpm、Yarn、Bun 不支持"
         )
-    scripts = package.get("scripts")
+    for folder in children:
+        if folder == script_root or os.path.lexists(folder / "package.json"):
+            script_package = _json(folder / "package.json")
+            if not _npm_manager_supported(script_package):
+                raise PreviewError("子目录 packageManager 必须是 npm 且与锁文件一致")
+    scripts = script_package.get("scripts")
     if (
         not isinstance(scripts, dict)
         or not isinstance(scripts.get(script), str)
@@ -2026,6 +2050,7 @@ class Executor(shared.BuildExecutor):
         )
         script, dist = cfg[f"{target}_script"], cfg[f"{target}_dist"]
         _manifest(work_root, script, source=source)
+        command, scope = shared.npm_command(node, npm, source, work_root)
         before = _control_hashes(source)
         cache = cache_dir(pid)
         shared.private_dir(cache)
@@ -2034,9 +2059,7 @@ class Executor(shared.BuildExecutor):
         use_nm_cache = (
             type(self)._step is Executor._DEFAULT_STEP and "_step" not in self.__dict__
         )
-        nm_key = shared.node_modules_snapshot_key(
-            version, before, extra=project_dir or "."
-        )
+        nm_key = shared.node_modules_snapshot_key(version, before, extra=scope)
         nm_scope = f"wechat-{pid}"
         restored_nm = use_nm_cache and shared.restore_node_modules_snapshot(
             nm_scope, nm_key, work_root / "node_modules", source
@@ -2051,7 +2074,7 @@ class Executor(shared.BuildExecutor):
                 try:
                     self._step(
                         "依赖安装",
-                        [node, npm, "ci", "--no-audit", "--no-fund"],
+                        [*command, "ci", "--no-audit", "--no-fund"],
                         work_root,
                         _env(node, home, tmp, cache),
                         shared.sandbox_profile(
@@ -2103,7 +2126,7 @@ class Executor(shared.BuildExecutor):
         )
         self._step(
             "受控联网编译" if build_network == "https" else "断网编译",
-            [node, npm, "run", script],
+            [*command, "run", script],
             work_root,
             {
                 **_env(node, home, tmp, tmp / "npm-cache"),

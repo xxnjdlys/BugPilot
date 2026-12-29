@@ -2461,6 +2461,17 @@ def _has_nested_workspace_node_modules(source_root: Path, primary_nm: Path) -> b
     return False
 
 
+def npm_command(
+    node: Path, npm: Path, source: Path, install_root: Path
+) -> tuple[list[Path | str], str]:
+    """Pin independent subprojects to their checked lock, including the snapshot key."""
+    if install_root == source:
+        return [node, npm], "."
+    # npm otherwise searches parent workspaces even with cwd set to the child.
+    relative = install_root.relative_to(source).as_posix()
+    return [node, npm, "--prefix", str(install_root)], f"--prefix={relative}"
+
+
 def node_modules_snapshot_key(
     node_version: str,
     control_hashes: dict[str, str],

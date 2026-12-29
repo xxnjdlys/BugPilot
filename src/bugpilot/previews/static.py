@@ -221,6 +221,16 @@ def _parse_build_sh_dist(text: str) -> str:
     return "dist"
 
 
+def _node_lock_scope(directory: Path, root: Path) -> tuple[Path, list[str]]:
+    # Never fall back to the repo's npm lock over a project's own lock, even a broken link.
+    locks = [name for name in detect._NODE_LOCKS if os.path.lexists(directory / name)]
+    if not locks and directory != root:
+        return root, [
+            name for name in detect._NODE_LOCKS if os.path.lexists(root / name)
+        ]
+    return directory, locks
+
+
 def _detect_node_recipe(directory: Path, root: Path) -> dict | None:
     text = _read_small_text(directory / "package.json", root)
     if text is None:
@@ -335,24 +345,29 @@ def _detect_node_recipe(directory: Path, root: Path) -> dict | None:
     if not _NPM_SCRIPT.fullmatch(script_name):
         return None
 
-    locks = [
-        name
-        for name in detect._NODE_LOCKS
-        if _safe_file(directory / name, root) is not None
-    ]
-    if not locks and directory != root:
-        locks = [
-            name
-            for name in detect._NODE_LOCKS
-            if _safe_file(root / name, root) is not None
-        ]
+    from . import wechat
+
+    install_root, locks = _node_lock_scope(directory, root)
     lock_kind = detect._NODE_LOCKS[locks[0]] if locks else "none"
+    supported = (
+        locks == ["package-lock.json"]
+        and _safe_file(install_root / "package-lock.json", root) is not None
+        and wechat._npm_manager_supported(pkg)
+    )
+    if supported and install_root != directory:
+        try:
+            parent = json.loads(
+                _read_small_text(install_root / "package.json", root) or "null"
+            )
+        except ValueError:
+            parent = None
+        supported = isinstance(parent, dict) and wechat._npm_manager_supported(parent)
     legacy_vite = (
         rel_dir == "."
         and flavor == "vue"
         and "workspaces" not in pkg
         and raw_script.strip() == "vite build"
-        and lock_kind == "npm"
+        and supported
     )
     labels = {
         "vue": "Vue 前端项目",
@@ -374,7 +389,7 @@ def _detect_node_recipe(directory: Path, root: Path) -> dict | None:
         "spa": spa,
         "stack": flavor,
         "lock": lock_kind,
-        "node_lock_supported": lock_kind == "npm",
+        "node_lock_supported": supported,
         "legacy_vite": legacy_vite,
         "label": labels.get(flavor, "Web 前端项目"),
     }
@@ -941,7 +956,7 @@ def configure(
                     allow_dot=False,
                 )
 
-            chosen_install_net = install_network or "https"
+            chosen_install_net = install_network or "none"
             if chosen_install_net not in NETWORK_MODES:
                 raise PreviewError("依赖安装网络策略只支持 none 或 https")
             chosen_build_net = build_network or "none"
@@ -1781,51 +1796,15 @@ def build(
 
         # mode == "node"
         script_name = config["script"]
-        install_root = project_dir
-        if (
-            project_dir != source
-            and not (project_dir / "package-lock.json").is_file()
-            and (source / "package-lock.json").is_file()
-        ):
-            install_root = source
-        # Validate package.json & lockfile (npm public HTTPS registries only).
-        pkg = wechat._json(project_dir / "package.json")
-        scripts_map = pkg.get("scripts")
-        if (
-            not isinstance(scripts_map, dict)
-            or not isinstance(scripts_map.get(script_name), str)
-            or not scripts_map[script_name].strip()
-        ):
-            raise PreviewError(f"package.json 没有可执行的 {script_name} 脚本")
-        # Reuse wechat._manifest on install_root when script lives there, else validate install_root lockfile directly.
-        if install_root == project_dir:
-            wechat._manifest(project_dir, script_name, source=source)
-        else:
-            wechat._manifest(
-                install_root,
-                next(
-                    iter(
-                        wechat._json(install_root / "package.json").get("scripts", {})
-                        or {script_name: ""}
-                    ),
-                    script_name,
-                )
-                if isinstance(
-                    wechat._json(install_root / "package.json").get("scripts"), dict
-                )
-                and wechat._json(install_root / "package.json").get("scripts")
-                else "",
-                source=source,
-            ) if (
-                isinstance(
-                    wechat._json(install_root / "package.json").get("scripts"), dict
-                )
-                and wechat._json(install_root / "package.json").get("scripts")
-            ) else _validate_workspace_lock(install_root, source)
+        install_root, _ = _node_lock_scope(project_dir, source)
+        wechat._manifest(
+            install_root, script_name, source=source, script_root=project_dir
+        )
 
         node, npm, version = _resolve_node_flexible(
             source, config["dir"], config.get("node", "")
         )
+        command, scope = shared.npm_command(node, npm, source, install_root)
         runtime = node.resolve().parent.parent
         wechat._empty_npm_config(home)
 
@@ -1835,20 +1814,18 @@ def build(
             cache = session / "cache"
             shared.private_dir(cache)
             _copy_cache(host_cache, cache / "_cacache")
-            install_argv = [node, npm, "ci", "--offline", "--ignore-scripts"]
+            install_argv = [*command, "ci", "--offline", "--ignore-scripts"]
         else:
             cache_base = isolation.cache_home() / "static" / (pid or "shared")
             shared.private_dir(cache_base.parent)
             shared.private_dir(cache_base)
             cache = cache_base
-            install_argv = [node, npm, "ci", "--no-audit", "--no-fund"]
+            install_argv = [*command, "ci", "--no-audit", "--no-fund"]
 
         before = _node_control_hashes(source)
         use_nm_cache = install_net == "https" and _run_step is _DEFAULT_RUN_STEP
         nm_scope = f"static-{pid or 'shared'}"
-        nm_key = shared.node_modules_snapshot_key(
-            version, before, extra=install_root.relative_to(source).as_posix()
-        )
+        nm_key = shared.node_modules_snapshot_key(version, before, extra=scope)
         with shared.RunLog(log) as run_log:
             run_log.write(
                 f"== 静态预览构建 · Node.js {version} · npm run {script_name} · 产物 {rel_dist} ==\n".encode()
@@ -1921,7 +1898,7 @@ def build(
             _run_step(
                 run_log,
                 f"编译构建（npm run {script_name}）",
-                [node, npm, "run", script_name],
+                [*command, "run", script_name],
                 project_dir,
                 build_env,
                 shared.sandbox_profile(
@@ -1968,26 +1945,6 @@ def build(
             session.rmdir()
         except OSError:
             pass
-
-
-def _validate_workspace_lock(install_root: Path, source: Path) -> None:
-    from . import wechat
-
-    for folder in dict.fromkeys((source, install_root)):
-        for hook in wechat._HOOKS:
-            if os.path.lexists(folder / hook):
-                raise PreviewError(
-                    f"快照含包管理器配置或钩子 {hook}，不从仓库读取这类配置"
-                )
-        wechat._check_npmrc(folder / ".npmrc")
-        if os.path.lexists(folder / "pnpm-workspace.yaml"):
-            raise PreviewError("不支持多包工作区")
-    locks = [name for name in detect._NODE_LOCKS if (install_root / name).is_file()]
-    if locks != ["package-lock.json"]:
-        raise PreviewError("静态预览 Node 构建目前需要 package-lock.json 锁文件")
-    packages = wechat._json(install_root / "package-lock.json").get("packages")
-    if not isinstance(packages, dict):
-        raise PreviewError("只支持 lockfileVersion 3 的 package-lock.json")
 
 
 # ---- 静态托管入口 ------------------------------------------------------------------------------------
