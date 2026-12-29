@@ -28,6 +28,113 @@ from test_wechat_preview import PID
 
 
 class InstallLinkTests(IpaCase):
+    def test_member_can_only_rotate_their_own_install_links(self):
+        rid = self._upload_and_release_both()
+        path = f"/api/projects/{PID}/runs/{rid}/install-link"
+
+        def issue(client, rotate=False):
+            response = client.post(
+                path, json={"platform": "android", "revoke_previous": rotate}
+            )
+            self.assertEqual(response.status_code, 200)
+            return response.json()["install_url"].rsplit("/", 1)[1]
+
+        with patch.dict(os.environ, BUGPILOT_LAN_IP="192.168.8.88"):
+            admin = issue(self.client)
+            previous = issue(self.member)
+            fresh = issue(self.member, rotate=True)
+        with db.connect() as conn:
+            self.assertIsNotNone(install_page.resolve_token(conn, admin))
+            self.assertIsNone(install_page.resolve_token(conn, previous))
+            self.assertIsNotNone(install_page.resolve_token(conn, fresh))
+
+    def test_revoke_stops_member_downloads_and_ota_even_after_regrant(self):
+        rid = self._upload_and_release_both()
+        with db.connect(write=True) as conn:
+            uid = conn.execute(
+                "SELECT user_id FROM members WHERE project_id=?", (PID,)
+            ).fetchone()[0]
+            admin = conn.execute("SELECT id FROM users WHERE admin=1").fetchone()[0]
+
+            def links(owner):
+                apk = install_page.issue_token(
+                    conn, PID, rid, owner, platform="android"
+                )[0]
+                ipa = install_page.issue_token(conn, PID, rid, owner, platform="ios")[0]
+                ota = ios.issue_ota_token(conn, PID, rid, owner)[0]
+                return [
+                    (f"/install/{apk}", 410),
+                    (f"/install/{ipa}", 410),
+                    (f"/api/install/{apk}/apk", 410),
+                    (f"/api/install/{ipa}/ipa", 410),
+                    (f"/api/install/{ipa}/manifest.plist", 410),
+                    (
+                        f"/api/projects/{PID}/runs/{rid}/ipa/manifest.plist?token={ota}",
+                        401,
+                    ),
+                    (f"/api/projects/{PID}/runs/{rid}/ipa?token={ota}", 401),
+                ]
+
+            member_links, admin_links = links(uid), links(admin)
+        anon = self.enterContext(
+            TestClient(create_app("lan"), base_url="https://192.168.9.6:8443")
+        )
+
+        def check(items, active):
+            for index, (url, expired) in enumerate(items):
+                with self.subTest(index=index, active=active):
+                    self.assertEqual(
+                        anon.get(url).status_code, 200 if active else expired
+                    )
+
+        check(member_links, True)
+        grant = f"/api/team/members/{uid}/projects"
+        self.assertEqual(
+            self.client.put(grant, json={"projects": [PID, "P0002"]}).status_code, 200
+        )
+        self.assertEqual(
+            self.client.delete(f"/api/projects/{PID}/members/{uid}").status_code, 200
+        )
+        check(member_links, False)
+        check(admin_links, True)
+        self.assertEqual(
+            self.client.put(grant, json={"projects": [PID, "P0002"]}).status_code, 200
+        )
+        check(member_links, False)
+        for path in (grant, f"/api/team/members/{uid}"):
+            with db.connect(write=True) as conn:
+                member_links = links(uid)
+            self.assertEqual(
+                self.client.put(grant, json={"projects": [PID]}).status_code, 200
+            )
+            check(member_links, True)
+            if path == grant:
+                self.assertEqual(
+                    self.client.put(grant, json={"projects": ["P0002"]}).status_code,
+                    200,
+                )
+                self.assertEqual(
+                    self.client.put(grant, json={"projects": [PID]}).status_code, 200
+                )
+            else:
+                self.assertEqual(self.client.delete(path).status_code, 200)
+            check(member_links, False)
+            check(admin_links, True)
+
+    def test_unprivileged_historical_tokens_cannot_be_resolved(self):
+        rid = self._upload_and_release_both()
+        with db.connect(write=True) as conn:
+            uid = conn.execute(
+                "SELECT user_id FROM members WHERE project_id=?", (PID,)
+            ).fetchone()[0]
+            apk = install_page.issue_token(conn, PID, rid, uid, platform="android")[0]
+            ota = ios.issue_ota_token(conn, PID, rid, uid)[0]
+            conn.execute(
+                "DELETE FROM members WHERE project_id=? AND user_id=?", (PID, uid)
+            )
+            self.assertIsNone(install_page.resolve_token(conn, apk))
+            self.assertFalse(ios.verify_ota_token(conn, PID, rid, ota))
+
     def _upload_and_release_both(self) -> int:
         with db.connect(write=True) as conn:
             conn.execute(

@@ -133,9 +133,11 @@ def issue_token(
 
     conn.execute("DELETE FROM install_tokens WHERE expires_at<?", (now_iso,))
     if revoke_previous:
+        # 管理员可以作废该端全部链接。成员只能轮换自己签发的链接。
         conn.execute(
-            "DELETE FROM install_tokens WHERE project_id=? AND run_id=? AND platform=?",
-            (pid, run_id, chosen),
+            "DELETE FROM install_tokens WHERE project_id=? AND run_id=? AND platform=? "
+            "AND (user_id=? OR EXISTS (SELECT 1 FROM users WHERE id=? AND admin=1))",
+            (pid, run_id, chosen, user_id, user_id),
         )
     else:
         # Cap active tokens per (user, run, platform) so repeated page refreshes stay bounded.
@@ -173,7 +175,7 @@ def resolve_token(
     now_iso = db.now()
     row = conn.execute(
         "SELECT token_hash, project_id, number, platform, run_id, expires_at "
-        "FROM install_tokens WHERE token_hash=? AND expires_at>=?",
+        f"FROM install_tokens t WHERE token_hash=? AND expires_at>=? AND {db.INSTALL_GRANT}",
         (digest, now_iso),
     ).fetchone()
     if row is None or not hmac.compare_digest(row["token_hash"], digest):

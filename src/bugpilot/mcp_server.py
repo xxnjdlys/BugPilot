@@ -273,7 +273,8 @@ class CreateInstallLinkArgs(_ToolInput):
         default=None, description="同一次发布同时附带 APK 与 IPA 时指定 android 或 ios"
     )
     revoke_previous: bool = Field(
-        default=False, description="是否同时作废此前签发的未过期直装链接"
+        default=False,
+        description="换新同一运行同端的直装链接。普通成员只作废本人签发的旧链接，管理员作废该端全部旧链接。",
     )
 
 

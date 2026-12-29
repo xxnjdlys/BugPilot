@@ -332,6 +332,8 @@ CREATE TABLE IF NOT EXISTS notifications (
     event TEXT NOT NULL,
     -- 目标企业微信会话 ID（单聊 userid 或群 chat_id）
     chat_id TEXT NOT NULL,
+    -- 入队时的会话 ID → 本地用户 ID（JSON 对象，0 表示项目群，空串表示旧记录无凭据）
+    target_users TEXT NOT NULL DEFAULT '',
     -- 消息类型：markdown 文本或 image 图片
     msg_type TEXT NOT NULL CHECK(msg_type IN ('markdown','image')),
     -- Markdown 正文（≤20480 字节）或图片说明
@@ -358,6 +360,8 @@ CREATE TABLE IF NOT EXISTS mail_notifications (
     event TEXT NOT NULL,
     -- 收件企业微信成员 userid（JSON 数组；责任人规则与企业微信单聊一致，不含项目群）
     recipients TEXT NOT NULL,
+    -- 入队时的企业微信 userid → 本地用户 ID，逐人核对原绑定
+    target_users TEXT NOT NULL DEFAULT '',
     -- 邮件主题与渲染好的 HTML 正文
     subject TEXT NOT NULL,
     html TEXT NOT NULL,
@@ -649,6 +653,18 @@ def setup(*, upgrade: Callable[[], None] | None = None) -> None:
             elif maintenance():
                 raise ValueError("BugPilot 正在升级维护，请稍后重试")
             conn.executescript(SCHEMA)
+            # 旧队列只有地址，无法证明入队时的身份或群聊。保留已完成记录，取消其余派发。
+            for table in ("notifications", "mail_notifications"):
+                columns = {
+                    row[1] for row in conn.execute(f"PRAGMA table_info({table})")
+                }
+                if "target_users" not in columns:
+                    conn.execute(
+                        f"ALTER TABLE {table} ADD COLUMN target_users TEXT NOT NULL DEFAULT ''"
+                    )
+                    conn.execute(
+                        f"DELETE FROM {table} WHERE status IN ('queued','sending')"
+                    )
             # 旧库升级：users.code 存明文邀请码以便管理员随时查看；旧数据无法恢复，留空待重置。
             columns = {row[1] for row in conn.execute("PRAGMA table_info(users)")}
             if "code" not in columns:
@@ -875,6 +891,8 @@ def merge_identities(conn: sqlite3.Connection) -> int:
             )
         ]
         marks = ",".join("?" * len(dupes))
+        # 必须在合并授权之前判断旧令牌。合并后的项目并集不能恢复已撤销的链接。
+        prune_install_tokens(conn, keep)
         conn.execute(
             f"INSERT OR IGNORE INTO members(project_id,user_id) "
             f"SELECT project_id,? FROM members WHERE user_id IN ({marks})",
@@ -902,7 +920,14 @@ def merge_identities(conn: sqlite3.Connection) -> int:
                 (keep, binding[0], binding[1]),
             )
         # 迁移连接未开启外键级联，逐表清理。
-        for table in ("sessions", "members", "user_wecom", "wecom_binds"):
+        for table in (
+            "sessions",
+            "members",
+            "user_wecom",
+            "wecom_binds",
+            "install_tokens",
+            "ipa_ota_tokens",
+        ):
             conn.execute(f"DELETE FROM {table} WHERE user_id IN ({marks})", dupes)
         conn.execute(f"DELETE FROM users WHERE id IN ({marks})", dupes)
         merged += len(dupes)
@@ -959,6 +984,25 @@ def admin_identity() -> tuple[str, str]:
             "SELECT name, code FROM users WHERE admin=1 ORDER BY id LIMIT 1"
         ).fetchone()
     return (row["name"], row["code"]) if row else ("管理员", "")
+
+
+# 两种免登安装链接都以签发人当前的项目授权为准。t 是令牌表的别名。
+INSTALL_GRANT = """EXISTS (
+    SELECT 1 FROM users u WHERE u.id=t.user_id AND (
+        u.admin=1 OR EXISTS (
+            SELECT 1 FROM members m WHERE m.user_id=u.id AND m.project_id=t.project_id
+        )
+    )
+)"""
+
+
+def prune_install_tokens(conn: sqlite3.Connection, uid: int) -> None:
+    """撤权后、再次授权前清除失效令牌，防止历史链接在重新邀请时复活。"""
+    for table in ("install_tokens", "ipa_ota_tokens"):
+        conn.execute(
+            f"DELETE FROM {table} AS t WHERE t.user_id=? AND NOT {INSTALL_GRANT}",
+            (uid,),
+        )
 
 
 def setting(conn: sqlite3.Connection, key: str) -> str:

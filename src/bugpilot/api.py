@@ -378,10 +378,7 @@ def update_notify(data: NotifyUpdate, ctx: Ctx) -> NotifyStatus:
                     else row["wecom_name"]
                 )
             )
-            ctx.conn.execute(
-                "INSERT OR REPLACE INTO user_wecom(user_id, wecom_userid, wecom_name) VALUES(?,?,?)",
-                (row["id"], uid, name),
-            )
+            notify.set_user_wecom(ctx.conn, row["id"], uid, name)
     return notify.status(ctx.conn, probe=False)
 
 
@@ -423,14 +420,22 @@ def test_mail_notify(ctx: ReadCtx) -> NotifyTestResult:
 
 
 @router.put("/notify/bot-qr")
-async def upload_bot_qr(file: UploadFile, ctx: Ctx) -> NotifyStatus:
-    ctx.require_admin()
-    raw = await file.read(notify._BOT_QR_MAX_BYTES + 1)
+def upload_bot_qr(file: UploadFile, request: Request) -> NotifyStatus:
+    with db.connect() as conn:
+        initial = Context(conn, request)
+        initial.require_admin()
+    raw = file.file.read(notify._BOT_QR_MAX_BYTES + 1)
     try:
-        notify.save_bot_qr(raw)
+        encoded = notify.encode_bot_qr(raw)
     except notify.NotifyError as exc:
         raise HTTPException(400, str(exc)) from exc
-    return notify.status(ctx.conn, probe=False)
+    with db.connect(write=True) as conn:
+        ctx = Context(conn, request)
+        ctx.require_admin()
+        if initial.user.id != ctx.user.id:
+            raise HTTPException(409, "登录身份已变化，请重新上传")
+        notify.save_bot_qr(encoded)
+        return notify.status(conn, probe=False)
 
 
 @router.delete("/notify/bot-qr")
@@ -667,6 +672,7 @@ def update_project(
             "VALUES(?,?,?,?)",
             (pid, wecom_chatid, wecom_chat_name, notify_events_json),
         )
+        notify.recheck_pending(ctx.conn, pid=pid)
     if wechat._work():
         background_tasks.add_task(wechat.wake)
     return db.project(ctx.conn, projects.find(ctx.conn, pid))
@@ -728,7 +734,11 @@ def _identity(conn: sqlite3.Connection, data: Invite) -> tuple[int, str]:
         "SELECT id, code FROM users WHERE admin=0 AND email=? AND email!=''", (email,)
     ).fetchone()
     if saved:
-        return saved["id"], saved["code"]
+        uid = saved["id"]
+        # 全部撤权后再邀请沿用提报身份，不能让旧登录码或 MCP 凭据复活。
+        if not projects.grants(conn, uid):
+            return uid, _rotate_code(conn, uid)
+        return uid, saved["code"]
     code = secrets.token_urlsafe(20)
     return (
         conn.execute(
@@ -760,10 +770,8 @@ def invite(pid: str, data: Invite, request: Request) -> InviteResult:
         uid, code = _identity(conn, data)
         result = InviteResult(code=code)
         if data.wecom_userid:
-            conn.execute(
-                "INSERT OR REPLACE INTO user_wecom(user_id, wecom_userid, wecom_name) VALUES(?,?,?)",
-                (uid, data.wecom_userid, data.wecom_name),
-            )
+            notify.set_user_wecom(conn, uid, data.wecom_userid, data.wecom_name)
+        db.prune_install_tokens(conn, uid)
         conn.execute("INSERT OR IGNORE INTO members VALUES(?,?)", (pid, uid))
         if project["access"] != "both" or not email:
             return result
@@ -789,10 +797,7 @@ def update_member_notify(
     if not exists:
         raise HTTPException(404, "成员不存在")
     name = data.wecom_name if data.wecom_userid else ""
-    ctx.conn.execute(
-        "INSERT OR REPLACE INTO user_wecom(user_id, wecom_userid, wecom_name) VALUES(?,?,?)",
-        (uid, data.wecom_userid, name),
-    )
+    notify.set_user_wecom(ctx.conn, uid, data.wecom_userid, name)
     row = ctx.conn.execute(
         "SELECT u.*, coalesce(w.wecom_userid,'') AS wecom_userid, "
         "coalesce(w.wecom_name,'') AS wecom_name "
@@ -806,11 +811,10 @@ def update_member_notify(
 def revoke(pid: str, uid: int, ctx: Ctx) -> None:
     ctx.require_admin()
     ctx.require(pid)
-    if not ctx.conn.execute(
-        "DELETE FROM members WHERE project_id=? AND user_id=?", (pid, uid)
-    ).rowcount:
+    before = projects.grants(ctx.conn, uid)
+    if pid not in before:
         raise HTTPException(404, "成员不存在")
-    ctx.conn.execute("DELETE FROM sessions WHERE user_id=?", (uid,))
+    projects.set_grants(ctx.conn, uid, before, before - {pid}, scope=pid)
 
 
 def _rotate_code(conn: sqlite3.Connection, uid: int) -> str:
@@ -861,15 +865,6 @@ def _member_row(conn: sqlite3.Connection, uid: int) -> sqlite3.Row:
     if not row:
         raise HTTPException(404, "成员不存在")
     return row
-
-
-def _grants(conn: sqlite3.Connection, uid: int) -> list[str]:
-    return [
-        row[0]
-        for row in conn.execute(
-            "SELECT project_id FROM members WHERE user_id=? ORDER BY project_id", (uid,)
-        )
-    ]
 
 
 def _projects(conn: sqlite3.Connection, pids: list[str]) -> list[sqlite3.Row]:
@@ -934,6 +929,7 @@ def team_invite(data: TeamInvite, request: Request) -> InviteResult:
                 (data.name, email, db.digest(code), code),
             ).lastrowid
         conn.execute("DELETE FROM sessions WHERE user_id=?", (uid,))
+        db.prune_install_tokens(conn, uid)
         conn.executemany(
             "INSERT INTO members VALUES(?,?)", [(row["id"], uid) for row in selected]
         )
@@ -955,16 +951,8 @@ def team_grants(uid: int, data: TeamGrants, ctx: Ctx) -> TeamMember:
     ctx.require_admin()
     selected = _projects(ctx.conn, data.projects)
     row = _member_row(ctx.conn, uid)
-    before = set(_grants(ctx.conn, uid))
     after = {project["id"] for project in selected}
-    if before != after:
-        ctx.conn.execute("DELETE FROM members WHERE user_id=?", (uid,))
-        ctx.conn.executemany(
-            "INSERT INTO members VALUES(?,?)", [(pid, uid) for pid in sorted(after)]
-        )
-        # 收回授权后旧会话立即失效，侧边栏与接口的可见范围一起收口。
-        if before - after:
-            ctx.conn.execute("DELETE FROM sessions WHERE user_id=?", (uid,))
+    projects.set_grants(ctx.conn, uid, projects.grants(ctx.conn, uid), after)
     return TeamMember(**dict(row), projects=sorted(after))
 
 
@@ -972,8 +960,7 @@ def team_grants(uid: int, data: TeamGrants, ctx: Ctx) -> TeamMember:
 def team_remove(uid: int, ctx: Ctx) -> None:
     ctx.require_admin()
     _member_row(ctx.conn, uid)
-    ctx.conn.execute("DELETE FROM members WHERE user_id=?", (uid,))
-    ctx.conn.execute("DELETE FROM sessions WHERE user_id=?", (uid,))
+    projects.set_grants(ctx.conn, uid, projects.grants(ctx.conn, uid), set())
     # 历史记录引用的身份保留，与移除项目时的处理一致。
     if not ctx.conn.execute(
         "SELECT 1 FROM bugs WHERE reporter_id=?", (uid,)

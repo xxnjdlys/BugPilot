@@ -16,6 +16,7 @@ import secrets
 import sqlite3
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 from collections.abc import Callable
@@ -156,6 +157,8 @@ def is_enabled(conn: sqlite3.Connection) -> bool:
 
 def set_enabled(conn: sqlite3.Connection, enabled: bool) -> None:
     db.save_setting(conn, "notify_enabled", "1" if enabled else "0")
+    if not enabled:
+        conn.execute("DELETE FROM notifications WHERE status IN ('queued','sending')")
 
 
 def mail_enabled(conn: sqlite3.Connection) -> bool:
@@ -164,6 +167,10 @@ def mail_enabled(conn: sqlite3.Connection) -> bool:
 
 def set_mail_enabled(conn: sqlite3.Connection, enabled: bool) -> None:
     db.save_setting(conn, "notify_mail_enabled", "1" if enabled else "0")
+    if not enabled:
+        conn.execute(
+            "DELETE FROM mail_notifications WHERE status IN ('queued','sending')"
+        )
 
 
 def _trusted_cli_paths() -> list[Path]:
@@ -471,10 +478,15 @@ def _project_notify(conn: sqlite3.Connection, pid: str) -> tuple[str, set[str]]:
         return "", set(ALL_EVENT_CODES)
     events = set(ALL_EVENT_CODES)
     if row["notify_events"]:
+        events = set()
         try:
             parsed = json.loads(row["notify_events"])
             if isinstance(parsed, list):
-                events = {str(item) for item in parsed if str(item) in EVENT_MAP}
+                events = {
+                    item
+                    for item in parsed
+                    if isinstance(item, str) and item in EVENT_MAP
+                }
         except ValueError:
             pass
     return row["wecom_chatid"], events
@@ -534,22 +546,30 @@ def _valid_wecom_id(value: object) -> str:
     return text if text and _WECOM_ID.fullmatch(text) else ""
 
 
+def _authorized_user(
+    conn: sqlite3.Connection, pid: str, user_id: int
+) -> sqlite3.Row | None:
+    """历史提报人仍可留在 users 中，只有管理员及当前成员可以接收项目通知。"""
+    return conn.execute(
+        "SELECT u.id, w.wecom_userid FROM users u "
+        "LEFT JOIN user_wecom w ON w.user_id=u.id "
+        "WHERE u.id=? AND (u.admin=1 OR EXISTS "
+        "(SELECT 1 FROM members WHERE project_id=? AND user_id=u.id))",
+        (user_id, pid),
+    ).fetchone()
+
+
 def _resolve_person_targets(
     conn: sqlite3.Connection,
     event: str,
     bug_row: sqlite3.Row,
     actor_id: int | None,
-) -> tuple[list[str], bool]:
-    """按事件的责任人规则取管理员与提报人的企业微信 userid；不含项目群，也不通知操作者本人。
+) -> tuple[dict[str, int], bool]:
+    """按事件的责任人规则取企业微信 userid 与本地用户 ID；不含项目群，也不通知操作者本人。
     当提报人应收但无有效企业微信绑定时，兜底转通知管理员（仍遵守操作者本人不收）。
     """
     admin_row = _admin_wecom(conn)
-    reporter_row = conn.execute(
-        "SELECT u.id, coalesce(w.wecom_userid,'') AS wecom_userid "
-        "FROM users u LEFT JOIN user_wecom w ON w.user_id=u.id "
-        "WHERE u.id=?",
-        (bug_row["reporter_id"],),
-    ).fetchone()
+    reporter_row = _authorized_user(conn, bug_row["project_id"], bug_row["reporter_id"])
 
     want_admin = event in {
         "bug.created",
@@ -587,17 +607,17 @@ def _resolve_person_targets(
         and (actor_id is None or reporter_row["id"] != actor_id)
     )
 
-    targets: list[str] = []
+    targets: dict[str, int] = {}
     fallback = False
     if want_admin and admin_allowed:
-        targets.append(admin_uid)
+        targets[admin_uid] = admin_row["id"]
     if reporter_needed:
         if reporter_uid:
-            targets.append(reporter_uid)
+            targets.setdefault(reporter_uid, reporter_row["id"])
         elif admin_allowed:
-            targets.append(admin_uid)
+            targets[admin_uid] = admin_row["id"]
             fallback = True
-    return list(dict.fromkeys(targets)), fallback
+    return targets, fallback
 
 
 def _person_targets(
@@ -608,7 +628,7 @@ def _person_targets(
 ) -> list[str]:
     """按事件的责任人规则取管理员与提报人的企业微信 userid；不含项目群，也不通知操作者本人。"""
     targets, _ = _resolve_person_targets(conn, event, bug_row, actor_id)
-    return targets
+    return list(targets)
 
 
 def _render_markdown(
@@ -881,7 +901,9 @@ def enqueue(
     if not bug_row:
         return 0
     persons, reporter_fallback = _resolve_person_targets(conn, event, bug_row, actor_id)
-    targets = [t for t in (*persons, group_chatid) if t and _WECOM_ID.fullmatch(t)]
+    targets = persons.copy()
+    if wecom_on and _WECOM_ID.fullmatch(group_chatid):
+        targets.setdefault(group_chatid, 0)
     if not targets:
         return 0
     if reporter_fallback:
@@ -893,27 +915,34 @@ def enqueue(
     if wecom_on:
         content = _render_markdown(event, project_row, bug_row, url, detail)
         img_rel = _safe_image_rel(image_path)
-        for chat_id in dict.fromkeys(targets):
-            conn.execute(
-                "INSERT INTO notifications(project_id,number,event,chat_id,msg_type,content,image_path,created_at) "
-                "VALUES(?,?,?,?,?,?,?,?)",
-                (pid, number, event, chat_id, "markdown", content, "", stamp),
-            )
-            count += 1
-            if img_rel:
+        messages = [("markdown", content, "")]
+        if img_rel:
+            messages.append(("image", "", img_rel))
+        for chat_id, uid in targets.items():
+            evidence = json.dumps({chat_id: uid})
+            for kind, body, image in messages:
                 conn.execute(
-                    "INSERT INTO notifications(project_id,number,event,chat_id,msg_type,content,image_path,created_at) "
-                    "VALUES(?,?,?,?,?,?,?,?)",
-                    (pid, number, event, chat_id, "image", "", img_rel, stamp),
+                    "INSERT INTO notifications(project_id,number,event,chat_id,target_users,"
+                    "msg_type,content,image_path,created_at) VALUES(?,?,?,?,?,?,?,?,?)",
+                    (pid, number, event, chat_id, evidence, kind, body, image, stamp),
                 )
                 count += 1
     if mail_on and persons:
         # 邮件只发给责任人（管理员与提报人），项目群不抄送
         subject, html = _render_mail(event, project_row, bug_row, url, detail)
         conn.execute(
-            "INSERT INTO mail_notifications(project_id,number,event,recipients,subject,html,created_at) "
-            "VALUES(?,?,?,?,?,?,?)",
-            (pid, number, event, json.dumps(persons), subject, html, stamp),
+            "INSERT INTO mail_notifications(project_id,number,event,recipients,target_users,"
+            "subject,html,created_at) VALUES(?,?,?,?,?,?,?,?)",
+            (
+                pid,
+                number,
+                event,
+                json.dumps(list(persons)),
+                json.dumps(persons),
+                subject,
+                html,
+                stamp,
+            ),
         )
         count += 1
     return count
@@ -953,6 +982,81 @@ def _expired_24h(created_at: str, now_dt: datetime) -> bool:
     return (now_dt - created) >= timedelta(seconds=_CHANNEL_RETRY_TTL_SECONDS)
 
 
+def _validate_pending(
+    conn: sqlite3.Connection,
+    table: str,
+    row: sqlite3.Row,
+    *,
+    changed_user: int | None = None,
+) -> sqlite3.Row | None:
+    """在写事务内只缩减原收件人，不按最新地址、同名绑定或兜底规则改投。"""
+    mail = table == "mail_notifications"
+    try:
+        targets = json.loads(row["target_users"])
+        addresses = json.loads(row["recipients"]) if mail else [row["chat_id"]]
+        if not isinstance(targets, dict) or list(targets) != addresses:
+            targets = {}
+    except ValueError:
+        targets = {}
+    if targets and changed_user is not None and changed_user not in targets.values():
+        return row
+
+    allowed: dict[str, int] = {}
+    pid = row["project_id"]
+    group, events = _project_notify(conn, pid)
+    enabled = mail_enabled(conn) if mail else is_enabled(conn)
+    if enabled and row["event"] in events:
+        for address, uid in targets.items():
+            if type(uid) is not int or not _WECOM_ID.fullmatch(address):
+                continue
+            if uid == 0:
+                if not mail and address == group:
+                    allowed[address] = uid
+            elif 0 < uid <= 2**63 - 1:
+                user = _authorized_user(conn, pid, uid)
+                if user and user["wecom_userid"] == address:
+                    allowed[address] = uid
+
+    if not allowed:
+        conn.execute(f"DELETE FROM {table} WHERE id=?", (row["id"],))
+        return None
+    if mail and allowed != targets:
+        conn.execute(
+            "UPDATE mail_notifications SET recipients=?, target_users=? WHERE id=?",
+            (json.dumps(list(allowed)), json.dumps(allowed), row["id"]),
+        )
+        return conn.execute(
+            "SELECT * FROM mail_notifications WHERE id=?", (row["id"],)
+        ).fetchone()
+    return row
+
+
+def recheck_pending(
+    conn: sqlite3.Connection, *, pid: str | None = None, user_id: int | None = None
+) -> None:
+    """撤权、解绑或变更订阅时同事务取消，包括本批已认领但还没送出的记录。"""
+    for table, column in (
+        ("notifications", "chat_id"),
+        ("mail_notifications", "recipients"),
+    ):
+        rows = conn.execute(
+            f"SELECT id, project_id, event, target_users, {column} FROM {table} "
+            "WHERE status IN ('queued','sending') AND (? IS NULL OR project_id=?)",
+            (pid, pid),
+        ).fetchall()
+        for row in rows:
+            _validate_pending(conn, table, row, changed_user=user_id)
+
+
+def _sending_row(table: str, row_id: int) -> sqlite3.Row | None:
+    # 每次外呼前重新读取；整批认领后可能已撤权或缩减了混合邮件的收件人。
+    with db.connect(write=True) as conn:
+        row = conn.execute(
+            f"SELECT * FROM {table} WHERE id=? AND status='sending'", (row_id,)
+        ).fetchone()
+        return _validate_pending(conn, table, row) if row else None
+
+
 def _deliver_wecom(row: sqlite3.Row, media_cache: dict[str, str]) -> None:
     if row["msg_type"] == "image":
         img = _resolve_image(row["image_path"])
@@ -962,6 +1066,8 @@ def _deliver_wecom(row: sqlite3.Row, media_cache: dict[str, str]) -> None:
         if not media_id:
             media_id = _upload_image(img)
             media_cache[row["image_path"]] = media_id
+            if not _sending_row("notifications", row["id"]):
+                return
         _send_image(row["chat_id"], media_id)
     else:
         _send_markdown(row["chat_id"], row["content"])
@@ -1022,13 +1128,13 @@ def _drain_table(
             (stale_iso, _MAX_ATTEMPTS),
         )
         rows = conn.execute(
-            f"SELECT * FROM {table} "
+            f"SELECT id FROM {table} "
             "WHERE status='queued' AND (next_retry_at='' OR next_retry_at<=?) "
             "ORDER BY id LIMIT ?",
             (now_iso, limit),
         ).fetchall()
         if not rows:
-            return 0, 0, False
+            return 0, 0, True
         ids = [row["id"] for row in rows]
         marks = ",".join("?" for _ in ids)
         conn.execute(
@@ -1038,10 +1144,13 @@ def _drain_table(
     sent = 0
     failed = 0
     circuit_broken = False
-    for idx, row in enumerate(rows):
+    for idx, row_id in enumerate(ids):
         if idx > 0 and pacing > 0:
             time.sleep(pacing)
-        attempts = int(row["attempts"]) + 1
+        row = _sending_row(table, row_id)
+        if not row:
+            continue
+        attempts = int(row["attempts"])
         try:
             deliver(row, media_cache)
         except NotifyError as exc:
@@ -1064,18 +1173,19 @@ def _drain_table(
             else:
                 terminal = attempts >= _MAX_ATTEMPTS or "已不存在" in err
                 next_retry = "" if terminal else _next_retry(attempts)
-            remaining_ids = [r["id"] for r in rows[idx + 1 :]]
+            remaining_ids = ids[idx + 1 :]
             should_break = kind in {"auth_retry", "rate_limit", "permission_fatal"}
             with db.connect(write=True) as conn:
-                conn.execute(
-                    f"UPDATE {table} SET status=?, error=?, next_retry_at=? WHERE id=?",
+                failed += conn.execute(
+                    f"UPDATE {table} SET status=?, error=?, next_retry_at=? "
+                    "WHERE id=? AND status='sending'",
                     (
                         "failed" if terminal else "queued",
                         err,
                         next_retry,
                         row["id"],
                     ),
-                )
+                ).rowcount
                 if should_break and remaining_ids:
                     rem_marks = ",".join("?" for _ in remaining_ids)
                     conn.execute(
@@ -1084,18 +1194,16 @@ def _drain_table(
                         f"next_retry_at=? WHERE id IN ({rem_marks}) AND status='sending'",
                         (defer_until, *remaining_ids),
                     )
-            failed += 1
             if should_break:
                 circuit_broken = True
                 break
             continue
         with db.connect(write=True) as conn:
-            conn.execute(
+            sent += conn.execute(
                 f"UPDATE {table} SET status='sent', error='', sent_at=?, next_retry_at='' "
-                "WHERE id=?",
+                "WHERE id=? AND status='sending'",
                 (db.now(), row["id"]),
-            )
-        sent += 1
+            ).rowcount
     return sent, failed, circuit_broken
 
 
@@ -1122,7 +1230,7 @@ def drain(*, limit: int = 50) -> dict[str, int]:
                 expire_iso = (
                     now_dt - timedelta(seconds=_CHANNEL_RETRY_TTL_SECONDS)
                 ).isoformat(timespec="milliseconds")
-                sent_now, failed_now, broken = _drain_table(
+                sent_now, failed_now, stop = _drain_table(
                     table,
                     deliver,
                     limit=limit,
@@ -1134,7 +1242,7 @@ def drain(*, limit: int = 50) -> dict[str, int]:
                 )
                 sent += sent_now
                 failed += failed_now
-                if (sent_now == 0 and failed_now == 0) or broken:
+                if stop:
                     break
         return {"sent": sent, "failed": failed}
 
@@ -1230,7 +1338,7 @@ def bot_qr_path() -> Path | None:
     return path
 
 
-def save_bot_qr(raw: bytes) -> Path:
+def encode_bot_qr(raw: bytes) -> bytes:
     if not raw or len(raw) > _BOT_QR_MAX_BYTES:
         raise NotifyError("二维码图片不能为空且不能超过 5 MiB")
     try:
@@ -1241,16 +1349,23 @@ def save_bot_qr(raw: bytes) -> Path:
                 raise NotifyError("图片分辨率过大")
             out = io.BytesIO()
             img.convert("RGBA").save(out, format="PNG")
-            encoded = out.getvalue()
+            return out.getvalue()
     except (UnidentifiedImageError, OSError, ValueError) as exc:
         raise NotifyError("仅支持有效的 PNG / JPEG / WebP 图片") from exc
+
+
+def save_bot_qr(encoded: bytes) -> Path:
+    """Publish an already validated PNG while holding the administrative write lock."""
     dest = _bot_qr_file()
     dest.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-    tmp = dest.parent / f".bot-qr-{secrets.token_hex(6)}.png"
-    with tmp.open("xb") as fh:
-        fh.write(encoded)
-    tmp.chmod(0o600)
-    os.replace(tmp, dest)
+    fd, tmp = tempfile.mkstemp(dir=dest.parent, prefix=".bot-qr-", suffix=".png")
+    info = os.fstat(fd)
+    try:
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(encoded)
+        os.replace(tmp, dest)
+    finally:
+        db.unlink_owned(Path(tmp), info)
     return dest
 
 
@@ -1273,8 +1388,19 @@ def me_status(conn: sqlite3.Connection, user_id: int) -> MeWecomStatus:
     )
 
 
+def set_user_wecom(
+    conn: sqlite3.Connection, user_id: int, wecom_userid: str, name: str
+) -> None:
+    conn.execute(
+        "INSERT OR REPLACE INTO user_wecom(user_id, wecom_userid, wecom_name) VALUES(?,?,?)",
+        (user_id, wecom_userid, name),
+    )
+    recheck_pending(conn, user_id=user_id)
+
+
 def clear_user_wecom(conn: sqlite3.Connection, user_id: int) -> None:
     conn.execute("DELETE FROM user_wecom WHERE user_id=?", (user_id,))
+    recheck_pending(conn, user_id=user_id)
 
 
 def send_self_test(conn: sqlite3.Connection, user_id: int, user_name: str) -> str:
@@ -1472,10 +1598,7 @@ def verify_bind(
         else:
             candidate_chat_id = row["candidate_chat_id"]
             candidate_name = row["candidate_name"]
-            conn.execute(
-                "INSERT OR REPLACE INTO user_wecom(user_id, wecom_userid, wecom_name) VALUES(?,?,?)",
-                (user_id, candidate_chat_id, candidate_name),
-            )
+            set_user_wecom(conn, user_id, candidate_chat_id, candidate_name)
             conn.execute(
                 "UPDATE wecom_binds SET status='verified' WHERE id=?", (bind_id,)
             )

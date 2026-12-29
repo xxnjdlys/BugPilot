@@ -8120,6 +8120,10 @@ def _run_notify_cli(args: argparse.Namespace, ui: UI) -> int:
         msg = notify.send_test(args.chat_id)
         print(msg)
         return 0
+    if not ui.can_confirm and (
+        action == "bind" or (action == "bind-group" and not args.clear)
+    ):
+        raise ValueError("绑定通知对象需要在交互终端选择用户或群聊，请移除 --no-input")
     if action == "bind":
         with db.connect() as conn:
             rows = conn.execute(
@@ -8147,11 +8151,8 @@ def _run_notify_cli(args: argparse.Namespace, ui: UI) -> int:
             return 0
         target_row = next(r for r in rows if str(r["id"]) == chosen_id)
         default_kw = target_row["name"] if not target_row["admin"] else ""
-        keyword = (
-            input(
-                f"输入企业微信姓名/别名搜索关键词（回车默认 {default_kw or '跳过'}）："
-            ).strip()
-            or default_kw
+        keyword = ui.text_input(
+            "输入企业微信姓名或别名", default=default_kw, allow_cancel=True
         )
         if not keyword:
             print("已取消。")
@@ -8172,15 +8173,17 @@ def _run_notify_cli(args: argparse.Namespace, ui: UI) -> int:
         if not wecom_uid:
             return 0
         picked = next(c for c in candidates if c.userid == wecom_uid)
+        if not ui.confirm(
+            f"将 {target_row['name']} 的后续项目通知发给企业微信成员 {picked.name}（{picked.userid}）？",
+            default=False,
+        ):
+            return 0
         with db.connect(write=True) as conn:
-            conn.execute(
-                "INSERT OR REPLACE INTO user_wecom(user_id, wecom_userid, wecom_name) VALUES(?,?,?)",
-                (target_row["id"], picked.userid, picked.name),
-            )
+            notify.set_user_wecom(conn, target_row["id"], picked.userid, picked.name)
         print(
             f"已将 {target_row['name']} 绑定到企业微信：{picked.name} ({picked.userid})"
         )
-        if ui.confirm("是否立即发送一条测试消息验证？", default=True):
+        if ui.confirm("是否立即发送一条测试消息验证？", default=False):
             print(notify.send_test(picked.userid, picked.name))
         return 0
     if action == "bind-group":
@@ -8194,6 +8197,7 @@ def _run_notify_cli(args: argparse.Namespace, ui: UI) -> int:
                     "UPDATE project_notify SET wecom_chatid='', wecom_chat_name='' WHERE project_id=?",
                     (pid,),
                 )
+                notify.recheck_pending(conn, pid=pid)
             print(f"已取消项目 {pid} 的企业微信群抄送。")
             return 0
         sessions = [s for s in notify.list_sessions() if s.chat_type == "group"]
@@ -8210,6 +8214,11 @@ def _run_notify_cli(args: argparse.Namespace, ui: UI) -> int:
         if not chat_id:
             return 0
         picked = next(s for s in sessions if s.chat_id == chat_id)
+        if not ui.confirm(
+            f"将项目 {pid} 的后续通知抄送到企业微信群 {picked.chat_name}（{picked.chat_id}）？",
+            default=False,
+        ):
+            return 0
         with db.connect(write=True) as conn:
             existing = conn.execute(
                 "SELECT notify_events FROM project_notify WHERE project_id=?", (pid,)
@@ -8224,8 +8233,9 @@ def _run_notify_cli(args: argparse.Namespace, ui: UI) -> int:
                     existing["notify_events"] if existing else "",
                 ),
             )
+            notify.recheck_pending(conn, pid=pid)
         print(f"已将项目 {pid} 绑定到群聊：{picked.chat_name} ({picked.chat_id})")
-        if ui.confirm("是否立即向该群发送一条测试消息验证？", default=True):
+        if ui.confirm("是否立即向该群发送一条测试消息验证？", default=False):
             print(notify.send_test(picked.chat_id, picked.chat_name))
         return 0
     return 0

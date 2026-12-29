@@ -7,7 +7,7 @@ from unittest.mock import patch
 
 from fastapi.testclient import TestClient
 
-from bugpilot import db
+from bugpilot import db, notify
 from bugpilot.api import create_app
 from bugpilot.models import Cloudflare
 
@@ -115,9 +115,34 @@ class TeamTest(unittest.TestCase):
                 "VALUES('B',1,?,'于大双','登录失败',2,'登录','手机','1.0','打开','报错','t','t')",
                 (ids["c2"],),
             )
+            for pid in ("A", "B"):
+                rid = conn.execute(
+                    "INSERT INTO runs(project_id,stage,result,started_at,heartbeat,branch) "
+                    "VALUES(?,'build','ready','t',0,'main')",
+                    (pid,),
+                ).lastrowid
+                for owner in (ids["c1"], ids["c2"]):
+                    token = db.digest(f"{pid}-{owner}")
+                    conn.execute(
+                        "INSERT INTO install_tokens VALUES(?,?,NULL,'ios',?,?,'t','z')",
+                        (token, pid, rid, owner),
+                    )
+                    conn.execute(
+                        "INSERT INTO ipa_ota_tokens VALUES(?,?,?,?,'t','z')",
+                        (token, rid, pid, owner),
+                    )
         db.setup()
         keep, gone = ids["c1"], ids["c2"]
         with db.connect() as conn:
+            for table in ("install_tokens", "ipa_ota_tokens"):
+                self.assertEqual(
+                    [
+                        tuple(r)
+                        for r in conn.execute(f"SELECT project_id,user_id FROM {table}")
+                    ],
+                    [("A", keep)],
+                )
+            self.assertEqual(conn.execute("PRAGMA foreign_key_check").fetchall(), [])
             self.assertEqual(
                 [
                     row[0]
@@ -234,6 +259,28 @@ class TeamTest(unittest.TestCase):
         self.assertEqual(member.get("/api/team/members/1/code").status_code, 403)
         self.assertEqual(member.post("/api/team/members/1/code").status_code, 403)
         self.assertEqual(self.client().get("/api/team/members").status_code, 401)
+
+    def test_project_reinvite_rotates_code_after_last_grant_was_removed(self):
+        email = "retired@example.org"
+        code = self.invite("A", email=email)["code"]
+        member = self.client()
+        uid = self.login(member, code)["id"]
+        member.post("/api/projects/A/bugs", json={"description": "保留历史提报身份"})
+        self.assertEqual(self.admin.delete(f"/api/team/members/{uid}").status_code, 200)
+        fresh = self.invite("B", email=email)["code"]
+        self.assertEqual(
+            member.post("/api/login", json={"code": code}).status_code, 401
+        )
+        self.assertEqual(
+            member.post(
+                "/api/mcp",
+                headers={"Authorization": f"Bearer {code}"},
+                json={"jsonrpc": "2.0", "id": 1, "method": "tools/list"},
+            ).status_code,
+            401,
+        )
+        self.assertEqual(self.login(member, fresh)["id"], uid)
+        self.assertEqual(self.visible(member), ["B"])
 
     def test_team_invite_grants_code_and_remove(self):
         self.assertEqual(self.team(), [])
@@ -384,3 +431,49 @@ class TeamTest(unittest.TestCase):
         self.assertEqual(
             self.login(self.client(), failed.json()["code"])["name"], "张三"
         )
+
+    def test_notification_grants_do_not_follow_historical_reporter_on_reinvite(self):
+        member = self.client()
+        email = "member@example.org"
+        code = self.team_invite(email=email, projects=["A", "B"])["code"]
+        uid = self.login(member, code)["id"]
+        for pid in ("A", "B"):
+            member.post(f"/api/projects/{pid}/bugs", json={"description": pid})
+        with db.connect(write=True) as conn:
+            notify.set_enabled(conn, True)
+            notify.set_mail_enabled(conn, True)
+            conn.execute("INSERT INTO user_wecom VALUES(?, 'member', '')", (uid,))
+            for pid in ("A", "B"):
+                self.assertEqual(notify.enqueue(conn, "repair.more", pid, 1), 2)
+
+        def pending():
+            with db.connect() as conn:
+                return [
+                    [
+                        r[0]
+                        for r in conn.execute(
+                            f"SELECT project_id FROM {table} WHERE status IN ('queued','sending') ORDER BY id"
+                        )
+                    ]
+                    for table in ("notifications", "mail_notifications")
+                ]
+
+        path = f"/api/team/members/{uid}"
+        self.assertEqual(
+            self.admin.put(path + "/projects", json={"projects": ["B"]}).status_code,
+            200,
+        )
+        self.assertEqual(pending(), [["B"], ["B"]])
+        with db.connect(write=True) as conn:
+            self.assertEqual(notify.enqueue(conn, "repair.more", "A", 1), 0)
+        self.invite("A", email=email)
+        self.assertEqual(pending(), [["B"], ["B"]])
+        with db.connect(write=True) as conn:
+            self.assertEqual(notify.enqueue(conn, "repair.more", "A", 1), 2)
+        self.assertEqual(self.admin.delete(path).status_code, 200)
+        self.assertEqual(pending(), [[], []])
+        again = self.team_invite(email=email, projects=["A", "B"])
+        self.assertEqual(self.login(member, again["code"])["id"], uid)
+        self.assertEqual(pending(), [[], []])
+        with db.connect(write=True) as conn:
+            self.assertEqual(notify.enqueue(conn, "repair.more", "B", 1), 2)

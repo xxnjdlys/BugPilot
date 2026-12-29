@@ -7,6 +7,41 @@ from . import db
 from .models import Project, Repo
 
 
+def grants(conn: sqlite3.Connection, uid: int) -> set[str]:
+    return {
+        row[0]
+        for row in conn.execute(
+            "SELECT project_id FROM members WHERE user_id=?", (uid,)
+        )
+    }
+
+
+def set_grants(
+    conn: sqlite3.Connection,
+    uid: int,
+    before: set[str],
+    after: set[str],
+    *,
+    scope: str | None = None,
+) -> None:
+    """Apply an authorized membership change and invalidate affected resources together."""
+    from . import notify
+
+    if before == after:
+        return
+    removed = [(pid, uid) for pid in before - after]
+    conn.executemany("DELETE FROM members WHERE project_id=? AND user_id=?", removed)
+    # Prune before regranting so a revoked install link can never become valid again.
+    db.prune_install_tokens(conn, uid)
+    conn.executemany(
+        "INSERT INTO members VALUES(?,?)",
+        [(pid, uid) for pid in sorted(after - before)],
+    )
+    if removed:
+        notify.recheck_pending(conn, pid=scope, user_id=uid)
+        conn.execute("DELETE FROM sessions WHERE user_id=?", (uid,))
+
+
 def checked_repos(repos: list[dict]) -> str:
     if not 1 <= len(repos) <= 20:
         raise ValueError("需要关联 1 到 20 个仓库")

@@ -6,6 +6,7 @@ import subprocess
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 from fastapi.testclient import TestClient
 
@@ -381,6 +382,364 @@ class NotifyTests(unittest.TestCase):
                 "SELECT * FROM mail_notifications ORDER BY id"
             ).fetchall()
 
+    def _bound_reporter(self) -> int:
+        code = self.client.post(
+            "/api/projects/P1/members",
+            json={
+                "name": "张三",
+                "email": "test@example.org",
+                "wecom_userid": "member",
+            },
+        ).json()["code"]
+        member = self.enterContext(
+            TestClient(self.client.app, base_url="http://127.0.0.1")
+        )
+        uid = member.post("/api/login", json={"code": code}).json()["id"]
+        member.post("/api/projects/P1/bugs", json={"description": "通知撤权"})
+        self.client.patch(
+            "/api/notify",
+            json={"enabled": True, "mail_enabled": True, "admin_wecom_userid": "admin"},
+        )
+        return uid
+
+    def _chat_ids(self) -> list[str]:
+        return [
+            json.loads(call[4])["chat_id"]
+            for call in self._stub_calls()
+            if call[:3] == ["message", "aibot", "send"]
+        ]
+
+    def test_cli_binding_changes_cancel_messages_even_when_restored(self):
+        from argparse import Namespace
+        from unittest.mock import Mock
+        from bugpilot import __main__ as cli
+
+        uid = self._bound_reporter()
+        self.client.patch("/api/projects/P1", json={"wecom_chatid": "group"})
+        with db.connect(write=True) as conn:
+            self.assertEqual(notify.enqueue(conn, "bug.closed", "P1", 1), 4)
+        ui = Mock(spec=cli.UI)
+        ui.can_confirm = True
+        ui.select.side_effect = [
+            str(uid),
+            "other",
+            "other_group",
+            str(uid),
+            "other",
+            str(uid),
+            "member",
+            "other_group",
+            "group",
+        ]
+        ui.text_input.return_value = "测试"
+        ui.confirm.side_effect = [False, False] + [True, False] * 4
+        with (
+            patch.object(
+                notify,
+                "search_users",
+                return_value=[
+                    notify.WecomUser(userid=i, name=i) for i in ("member", "other")
+                ],
+            ),
+            patch.object(
+                notify,
+                "list_sessions",
+                return_value=[
+                    notify.WecomSession(chat_id=i, chat_type="group", chat_name=i)
+                    for i in ("group", "other_group")
+                ],
+            ),
+            patch.object(notify, "send_test") as send,
+        ):
+            group = Namespace(notify_action="bind-group", project="P1", clear=False)
+            self.assertEqual(
+                cli._run_notify_cli(Namespace(notify_action="bind"), ui), 0
+            )
+            self.assertEqual(cli._run_notify_cli(group, ui), 0)
+            with db.connect() as conn:
+                self.assertEqual(
+                    {r[0] for r in conn.execute("SELECT chat_id FROM notifications")},
+                    {"admin", "member", "group"},
+                )
+                self.assertEqual(
+                    conn.execute(
+                        "SELECT wecom_userid FROM user_wecom WHERE user_id=?", (uid,)
+                    ).fetchone()[0],
+                    "member",
+                )
+                self.assertEqual(notify._project_notify(conn, "P1")[0], "group")
+            for _ in range(2):
+                self.assertEqual(
+                    cli._run_notify_cli(Namespace(notify_action="bind"), ui), 0
+                )
+            for _ in range(2):
+                self.assertEqual(cli._run_notify_cli(group, ui), 0)
+            with db.connect() as conn:
+                self.assertEqual(
+                    [r[0] for r in conn.execute("SELECT chat_id FROM notifications")],
+                    ["admin"],
+                )
+                self.assertEqual(
+                    json.loads(self._mail_rows()[0]["recipients"]), ["admin"]
+                )
+            with db.connect(write=True) as conn:
+                self.assertEqual(notify.enqueue(conn, "bug.closed", "P1", 1), 4)
+            group.clear = True
+            self.assertEqual(cli._run_notify_cli(group, ui), 0)
+            with db.connect() as conn:
+                self.assertFalse(
+                    conn.execute(
+                        "SELECT 1 FROM notifications WHERE chat_id='group'"
+                    ).fetchone()
+                )
+            self.assertTrue(
+                all(c.kwargs["default"] is False for c in ui.confirm.call_args_list)
+            )
+            send.assert_not_called()
+
+    def test_invalid_event_selection_never_enables_events(self):
+        self._bound_reporter()
+        self.client.patch("/api/projects/P1", json={"wecom_chatid": "group"})
+        with db.connect(write=True) as conn:
+            for malformed in ("{", "null", "{}", "true"):
+                conn.execute(
+                    "UPDATE project_notify SET notify_events=? WHERE project_id='P1'",
+                    (malformed,),
+                )
+                self.assertEqual(notify.enqueue(conn, "bug.closed", "P1", 1), 0)
+
+    def test_wecom_identifiers_never_accept_callback_urls(self):
+        self._bound_reporter()
+        url = "https://notify.example.invalid/hook"
+        for method, path, field in (
+            ("PATCH", "/api/notify", "admin_wecom_userid"),
+            ("PATCH", "/api/projects/P1", "wecom_chatid"),
+            ("POST", "/api/notify/wecom/test", "chat_id"),
+        ):
+            with self.subTest(field=field):
+                result = self.client.request(method, path, json={field: url})
+                self.assertEqual(result.status_code, 422, result.text)
+        self.assertEqual(self._stub_calls(), [])
+        with db.connect(write=True) as conn:
+            self.assertEqual(notify.enqueue(conn, "preview.web_failed", "P1", 1), 2)
+        self.assertEqual(notify.drain(), {"sent": 2, "failed": 0})
+        self.assertEqual(self._chat_ids(), ["admin"])
+        self.assertEqual(self._mail_payloads()[0]["to"], {"userids": ["admin"]})
+
+    def test_preview_events_route_both_channels_by_platform_and_outcome(self):
+        self._bound_reporter()
+        self.client.patch("/api/projects/P1", json={"wecom_chatid": "group"})
+        with db.connect(write=True) as conn:
+            for platform in ("web", "qr", "apk", "ipa"):
+                for outcome, owner in (("ready", "member"), ("failed", "admin")):
+                    event = f"preview.{platform}_{outcome}"
+                    with self.subTest(event=event):
+                        self.assertEqual(notify.enqueue(conn, event, "P1", 1), 3)
+                        chats = conn.execute(
+                            "SELECT chat_id FROM notifications WHERE event=?", (event,)
+                        )
+                        self.assertCountEqual(
+                            [row[0] for row in chats], [owner, "group"]
+                        )
+                        mail = conn.execute(
+                            "SELECT recipients FROM mail_notifications WHERE event=?",
+                            (event,),
+                        )
+                        self.assertEqual(
+                            [json.loads(row[0]) for row in mail], [[owner]]
+                        )
+
+    def test_project_revoke_keeps_admin_and_group_but_not_old_personal_targets(self):
+        uid = self._bound_reporter()
+        self.client.patch("/api/projects/P1", json={"wecom_chatid": "group"})
+        with db.connect(write=True) as conn:
+            self.assertEqual(notify.enqueue(conn, "bug.closed", "P1", 1), 4)
+            conn.execute(
+                "UPDATE notifications SET status='sending' WHERE chat_id='member'"
+            )
+        self.assertEqual(
+            self.client.delete(f"/api/projects/P1/members/{uid}").status_code, 200
+        )
+        self.assertEqual(json.loads(self._mail_rows()[0]["recipients"]), ["admin"])
+        with db.connect(write=True) as conn:
+            self.assertIsNone(
+                conn.execute(
+                    "SELECT 1 FROM notifications WHERE chat_id='member' AND status IN ('queued','sending')"
+                ).fetchone()
+            )
+            self.assertEqual(notify.enqueue(conn, "repair.more", "P1", 1), 1)
+        self.client.post(
+            "/api/projects/P1/members",
+            json={"name": "张三", "email": "test@example.org"},
+        )
+        self.assertEqual(notify.drain(), {"sent": 4, "failed": 0})
+        self.assertEqual(self._chat_ids(), ["admin", "group", "group"])
+        self.assertEqual(self._mail_payloads()[0]["to"], {"userids": ["admin"]})
+
+    def test_dispatch_checks_original_user_binding_and_project_membership(self):
+        uid = self._bound_reporter()
+        self.client.patch("/api/projects/P1", json={"wecom_chatid": "group"})
+        with db.connect(write=True) as conn:
+            notify.enqueue(conn, "bug.closed", "P1", 1)
+            # 绕过 API 模拟队列取出后的配置变化，别人的同名绑定不能接收旧消息。
+            conn.execute(
+                "UPDATE user_wecom SET wecom_userid='new' WHERE user_id=?", (uid,)
+            )
+            conn.execute("UPDATE project_notify SET wecom_chatid='other'")
+        self.client.post(
+            "/api/projects/P1/members", json={"name": "乙", "wecom_userid": "member"}
+        )
+        self.assertEqual(notify.drain(), {"sent": 2, "failed": 0})
+        self.assertEqual(self._chat_ids(), ["admin"])
+        self.assertEqual(self._mail_payloads()[0]["to"], {"userids": ["admin"]})
+        with db.connect(write=True) as conn:
+            conn.execute("DELETE FROM project_notify")
+            self.assertEqual(notify.enqueue(conn, "repair.more", "P1", 1), 2)
+            conn.execute("DELETE FROM members WHERE user_id=?", (uid,))
+        self.stub_log.unlink(missing_ok=True)
+        self.assertEqual(notify.drain(), {"sent": 0, "failed": 0})
+        self.assertEqual(self._stub_calls(), [])
+
+    def test_restored_binding_group_event_and_channels_never_replay_old_notifications(
+        self,
+    ):
+        uid = self._bound_reporter()
+        self.client.patch("/api/projects/P1", json={"wecom_chatid": "group"})
+        with db.connect(write=True) as conn:
+            notify.enqueue(conn, "repair.more", "P1", 1)
+        for binding in ("other", "member"):
+            self.client.patch(
+                f"/api/projects/P1/members/{uid}", json={"wecom_userid": binding}
+            )
+        for group in ("other_group", "group"):
+            self.client.patch("/api/projects/P1", json={"wecom_chatid": group})
+        self.assertEqual(notify.drain(), {"sent": 0, "failed": 0})
+        with db.connect(write=True) as conn:
+            notify.enqueue(conn, "repair.more", "P1", 1)
+            notify.enqueue(conn, "bug.closed", "P1", 1)
+        for events in (["bug.closed"], ["repair.more", "bug.closed"]):
+            self.client.patch("/api/projects/P1", json={"notify_events": events})
+        self.client.patch("/api/notify", json={"enabled": False})
+        self.client.patch("/api/notify", json={"enabled": True})
+        self.assertEqual(notify.drain(), {"sent": 1, "failed": 0})
+        self.assertEqual(
+            self._mail_payloads()[0]["to"], {"userids": ["admin", "member"]}
+        )
+        with db.connect(write=True) as conn:
+            notify.enqueue(conn, "repair.more", "P1", 1)
+        self.client.patch("/api/notify", json={"mail_enabled": False})
+        self.assertEqual(notify.drain(), {"sent": 2, "failed": 0})
+        self.assertEqual(self._chat_ids(), ["member", "group"])
+        self.assertEqual(len(self._mail_payloads()), 1)
+
+    def test_revoke_during_send_cannot_resurrect_a_failed_or_claimed_message(self):
+        uid = self._bound_reporter()
+        with db.connect(write=True) as conn:
+            notify.enqueue(conn, "repair.more", "P1", 1)
+            notify.enqueue(conn, "repair.more", "P1", 1)
+
+        def revoke_and_fail(*_):
+            self.assertEqual(
+                self.client.delete(f"/api/projects/P1/members/{uid}").status_code, 200
+            )
+            self.client.post(
+                "/api/projects/P1/members",
+                json={"name": "张三", "email": "test@example.org"},
+            )
+            raise notify.NotifyError("发送失败")
+
+        with patch.object(
+            notify, "_send_markdown", side_effect=revoke_and_fail
+        ) as send:
+            notify.drain()
+        send.assert_called_once()
+        with db.connect(write=True) as conn:
+            conn.execute("UPDATE notifications SET next_retry_at=''")
+        self.assertEqual(notify.drain(), {"sent": 0, "failed": 0})
+        self.assertEqual(self._stub_calls(), [])
+
+    def test_mixed_mail_retry_never_readds_a_revoked_recipient(self):
+        uid = self._bound_reporter()
+        with db.connect(write=True) as conn:
+            notify.set_enabled(conn, False)
+            self.assertEqual(notify.enqueue(conn, "bug.closed", "P1", 1), 1)
+
+        def revoke_and_fail(recipients, *_):
+            self.assertEqual(recipients, ["admin", "member"])
+            self.client.delete(f"/api/projects/P1/members/{uid}")
+            self.client.post(
+                "/api/projects/P1/members",
+                json={"name": "张三", "email": "test@example.org"},
+            )
+            raise notify.NotifyError("发送失败")
+
+        with patch.object(notify, "_send_mail", side_effect=revoke_and_fail):
+            self.assertEqual(notify.drain(), {"sent": 0, "failed": 1})
+        with db.connect(write=True) as conn:
+            conn.execute("UPDATE mail_notifications SET next_retry_at=''")
+        self.assertEqual(notify.drain(), {"sent": 1, "failed": 0})
+        self.assertEqual(self._mail_payloads()[0]["to"], {"userids": ["admin"]})
+
+    def test_dispatch_checks_channels_and_events_even_without_configuration_hooks(self):
+        self._bound_reporter()
+        with db.connect(write=True) as conn:
+            for event in ("repair.more", "bug.closed"):
+                notify.enqueue(conn, event, "P1", 1)
+            db.save_setting(conn, "notify_enabled", "0")
+            conn.execute(
+                "INSERT INTO project_notify(project_id,notify_events) VALUES('P1',?)",
+                (json.dumps(["repair.more"]),),
+            )
+        self.assertEqual(notify.drain(), {"sent": 1, "failed": 0})
+        self.assertEqual(self._chat_ids(), [])
+        self.assertEqual(self._mail_payloads()[0]["to"], {"userids": ["member"]})
+        with db.connect(write=True) as conn:
+            notify.enqueue(conn, "repair.more", "P1", 1)
+            db.save_setting(conn, "notify_mail_enabled", "0")
+        self.assertEqual(notify.drain(), {"sent": 0, "failed": 0})
+        self.assertEqual(len(self._mail_payloads()), 1)
+
+    def test_image_rechecks_after_upload(self):
+        uid = self._bound_reporter()
+        qr = self.home / "wechat" / "qr.png"
+        qr.write_bytes(b"stub")
+        with db.connect(write=True) as conn:
+            self.assertEqual(
+                notify.enqueue(conn, "preview.qr_ready", "P1", 1, image_path=qr), 3
+            )
+
+        def upload(_):
+            with db.connect(write=True) as conn:
+                conn.execute("DELETE FROM members WHERE user_id=?", (uid,))
+            return "media"
+
+        with patch.object(notify, "_upload_image", side_effect=upload) as upload_image:
+            self.assertEqual(notify.drain(), {"sent": 1, "failed": 0})
+        upload_image.assert_called_once()
+        self.assertEqual(self._chat_ids(), ["member"])
+        self.assertEqual(self._mail_payloads(), [])
+
+    def test_legacy_queues_without_recipient_evidence_fail_closed(self):
+        self._bound_reporter()
+        with db.connect(write=True) as conn:
+            notify.enqueue(conn, "repair.more", "P1", 1)
+            notify.enqueue(conn, "repair.more", "P1", 1)
+            notify.enqueue(conn, "repair.more", "P1", 1)
+            for table in ("notifications", "mail_notifications"):
+                conn.execute(f"UPDATE {table} SET status='sent' WHERE id=1")
+                conn.execute(f"UPDATE {table} SET status='sending' WHERE id=2")
+                conn.execute(f"ALTER TABLE {table} DROP COLUMN target_users")
+        db.setup()
+        db.setup()
+        self.assertEqual(notify.drain(), {"sent": 0, "failed": 0})
+        self.assertEqual(self._stub_calls(), [])
+        with db.connect() as conn:
+            for table in ("notifications", "mail_notifications"):
+                self.assertEqual(
+                    [r[0] for r in conn.execute(f"SELECT status FROM {table}")],
+                    ["sent"],
+                )
+
     def test_mail_follows_wecom_person_targets(self):
         # 管理员未绑定企业微信时无法确定收件人
         unbound = self.client.post("/api/notify/mail/test").json()
@@ -440,6 +799,14 @@ class NotifyTests(unittest.TestCase):
         st = self.client.get("/api/notify/status").json()
         self.assertEqual((st["mail_queued"], st["mail_sent_24h"]), (0, 1))
 
+        # 企业微信总开关关闭时，邮件仍按同一时机发送
+        self.client.patch("/api/notify", json={"enabled": False})
+        with db.connect(write=True) as conn:
+            self.assertEqual(
+                notify.enqueue(conn, "repair.more", "P1", bug["number"]), 1
+            )
+        self.client.patch("/api/notify", json={"enabled": True})
+
         # 管理员确认关闭：操作者本人不收，邮件只发给提报人
         with db.connect(write=True) as conn:
             admin_id = conn.execute("SELECT id FROM users WHERE admin=1").fetchone()[0]
@@ -449,15 +816,8 @@ class NotifyTests(unittest.TestCase):
         self.assertEqual(inserted, 3)
         self.assertEqual(
             [json.loads(row["recipients"]) for row in self._mail_rows()[1:]],
-            [["woar_member_001"]],
+            [["woar_member_001"], ["woar_member_001"]],
         )
-
-        # 企业微信总开关关闭时，邮件仍按同一时机发送
-        self.client.patch("/api/notify", json={"enabled": False})
-        with db.connect(write=True) as conn:
-            self.assertEqual(
-                notify.enqueue(conn, "repair.more", "P1", bug["number"]), 1
-            )
 
         # 发送失败进入重试；wecom-cli 报错原文保留在队列里（微信侧 2 条照常发出）
         os.environ["STUB_MODE"] = "mail_fail"

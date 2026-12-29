@@ -1101,8 +1101,9 @@ def verify_ota_token(
     digest = _token_digest(raw_token)
     now_iso = db.now()
     row = conn.execute(
-        "SELECT token_hash FROM ipa_ota_tokens "
-        "WHERE token_hash=? AND project_id=? AND run_id=? AND expires_at>=?",
+        "SELECT token_hash FROM ipa_ota_tokens t "
+        "WHERE token_hash=? AND project_id=? AND run_id=? AND expires_at>=? "
+        f"AND {db.INSTALL_GRANT}",
         (digest, pid, run_id, now_iso),
     ).fetchone()
     if row is None or not hmac.compare_digest(row["token_hash"], digest):
