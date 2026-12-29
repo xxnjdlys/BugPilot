@@ -425,6 +425,29 @@ class InspectEnvTests(unittest.TestCase):
             self.assertEqual(inspect_env._which_trusted("fvm", self.home), str(alias))
             self.assertEqual(inspect_env._manager_entry("fvm", self.home), target)
 
+    def test_root_inspection_follows_registered_subdirectory_guide(self):
+        from bugpilot import db, guides, projects
+
+        self.init_git()
+        target = self.write("web/AGENTS.md", "Web instructions").parent
+        self.git("add", ".")
+        self.git(
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@example.invalid",
+            "commit",
+            "-qm",
+            "add guide",
+        )
+        db.setup()
+        info = projects.register(target, [], allow_model_data=True)
+        report = inspect_project(self.repo)
+        actual = guides.project_guides_report(info.id)["repositories"][0]
+        self.assertEqual(actual["baseline_files"], ["web/AGENTS.md"])
+        self.assertEqual(report["guides"]["baseline_files"], actual["baseline_files"])
+        self.assertFalse(report["recommendations"]["guide_needed"])
+
     def test_range_is_not_a_pin_and_path_cannot_supply_an_untrusted_manager(self):
         self.init_git()
         self.write("package.json", '{"engines":{"node":"<20"}}')

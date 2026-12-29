@@ -14,6 +14,34 @@ from bugpilot.__main__ import main
 
 
 class FormatTest(unittest.TestCase):
+    def test_credential_labels_and_prefixed_flags_survive_long_separators(self):
+        for label in (
+            "API_TOKEN=",
+            "x-auth-token: ",
+            "--client-secret ",
+            "--registry-token ",
+            "--password ",
+        ):
+            with self.subTest(label=label):
+                text = "-" * 256 + " " + label + "private-example"
+                self.assertNotIn("private-example", runlog.safe_line(text))
+        self.assertEqual(
+            runlog.safe_line("npm run build -- --mode dev"),
+            "npm run build -- --mode dev",
+        )
+
+    def test_legacy_tool_credentials_are_filtered_before_shortening(self):
+        # A literal shortened before checking can look like an ordinary prefix.
+        command = "echo " + "x" * (runlog._TOOL_LIMIT - 14) + " " + "sk-" + "a" * 30
+        event = {
+            "type": "tool_execution_start",
+            "toolName": "bash",
+            "args": {"command": command},
+        }
+        shown = runlog._format(json.dumps(event))
+        self.assertNotIn("sk-", shown)
+        self.assertIn("已隐藏", shown)
+
     def test_tool_calls_become_short_action_lines(self):
         cases = (
             (

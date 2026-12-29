@@ -1,8 +1,8 @@
 """Read one run's private log as a readable activity stream.
 
 `bugpilot log` turns the JSONL events that pi_agent streams into
-logs/agent/run-<id>.log into short lines: what the model said and every tool
-call, oldest first. `-f` keeps following the file while the Worker runs. A
+logs/agent/run-<id>.log into short tool activity lines. Older logs can include
+model text and tool arguments. `-f` follows while the Worker runs. A
 preview run (`runs.stage` of `wechat` or `build`) routes to the log its
 executor wrote under logs/<platform>/ instead, which is printed as escaped
 plain text.
@@ -10,9 +10,12 @@ plain text.
 
 from __future__ import annotations
 
+from contextlib import ExitStack, contextmanager
 import json
+import os
 from pathlib import Path
 import re
+import stat
 import time
 
 from . import db
@@ -48,24 +51,73 @@ def log_path(stage: str, run_id: int, *, platform: str = "") -> Path:
     return db.home() / "logs" / folder / f"run-{run_id}.log"
 
 
+def _check_log(fd: int) -> None:
+    info = os.fstat(fd)
+    if (
+        not stat.S_ISREG(info.st_mode)
+        or info.st_nlink != 1
+        or info.st_uid != os.getuid()
+    ):
+        raise OSError("拒绝读写不安全的运行日志")
+
+
+def open_log_writer(path: Path, *, append: bool) -> int:
+    """Check the opened directory and file before changing any existing log."""
+    parent = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        flags = os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK
+        if append:
+            flags |= os.O_APPEND
+        fd = os.open(path.name, flags, 0o600, dir_fd=parent)
+    finally:
+        os.close(parent)
+    try:
+        _check_log(fd)
+        os.fchmod(fd, 0o600)
+        if not append:
+            os.ftruncate(fd, 0)
+        return fd
+    except BaseException:
+        os.close(fd)
+        raise
+
+
+@contextmanager
+def _open_log(path: Path):
+    """Walk from the data root without following links, then check the open file."""
+    flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+    with ExitStack() as stack:
+        parent = None
+        for folder in (db.home(), "logs", path.parent.name):
+            parent = os.open(folder, flags | os.O_DIRECTORY, dir_fd=parent)
+            stack.callback(os.close, parent)
+        fd = os.open(path.name, flags, dir_fd=parent)
+        stack.callback(os.close, fd)
+        _check_log(fd)
+        with os.fdopen(fd, "rb", closefd=False) as handle:
+            yield handle
+
+
 def tail(stage: str, run_id: int, limit: int = _TAIL_BYTES) -> str | None:
     """The last `limit` bytes of a preview log, control characters escaped so it cannot
     forge a prompt or a QR. None while the executor has not created the file."""
     path = log_path(stage, run_id)
     try:
-        size = path.stat().st_size
-        with path.open("rb") as handle:
+        with _open_log(path) as handle:
+            size = os.fstat(handle.fileno()).st_size
             if size > limit:
                 handle.seek(size - limit)
                 handle.readline()
             data = handle.read(limit)
     except OSError:
         return None
-    return _escape(data.decode("utf-8", "replace"))
+    return "\n".join(
+        safe_line(line) for line in data.decode("utf-8", "replace").split("\n")
+    )
 
 
 def _short(text, limit):
-    return " ".join(str(text).split())[:limit]
+    return " ".join(safe_line(str(text)).split())[:limit]
 
 
 def _text_of(message):
@@ -74,7 +126,7 @@ def _text_of(message):
         return content
     if isinstance(content, list):
         return " ".join(
-            part.get("text", "") for part in content if isinstance(part, dict)
+            str(part.get("text", "")) for part in content if isinstance(part, dict)
         )
     return ""
 
@@ -98,16 +150,16 @@ def _format(line):
     """One printable line per event; a non-JSON line (old stderr tail) passes through."""
     try:
         event = json.loads(line)
-    except ValueError:
-        return line
+    except (ValueError, RecursionError):
+        return safe_line(line)
     if not isinstance(event, dict):
         return None
     kind = event.get("type")
     if kind == "tool_execution_start":
-        return _tool_line(event.get("toolName") or "?", event.get("args"))
+        return safe_line(_tool_line(event.get("toolName") or "?", event.get("args")))
     if kind == "message_end":
         message = event.get("message") or {}
-        if message.get("role") != "assistant":
+        if not isinstance(message, dict) or message.get("role") != "assistant":
             return None
         text = _short(_text_of(message), _TEXT_LIMIT)
         return f"● {text}" if text else None
@@ -159,7 +211,7 @@ def _plain(handle, state, ui: UI | None = None):
         if not line.endswith("\n"):
             break
         state["pending"] = ""
-        escaped = _escape(line.rstrip("\n"))
+        escaped = safe_line(line.rstrip("\n"))
         if ui is not None and ui.styled:
             print(f"{ui.dim('│')}  {escaped}", flush=True)
         else:
@@ -174,6 +226,29 @@ def _escape(text: str) -> str:
     return _CONTROL.sub(lambda m: f"\\x{ord(m.group()):04x}", text)
 
 
+# Match key suffixes directly and scan a flag's first "--" only once. Build
+# output often contains long rows of dashes, which must not trigger backtracking.
+_CREDENTIAL = re.compile(
+    r"""(?:\b|(?<=_))(?:token|authorization|cookie|password|passwd|secret|api[_-]?key|invite[_-]?code|bugpilot[_-]code)["']?\s*[:=]\s*\S"""
+    r"|(?<![\w-])(?>[\w-]*?--)(?:[\w-]*-)?(?:token|password|passwd|secret|api-key)\s+\S"
+    r"""|--code(?:=|\s+)["']?[\w-]{6,}|\bbearer\s+\S""",
+    re.I,
+)
+
+
+def contains_credential(text: str) -> bool:
+    from .repair import _SECRET
+
+    return bool(_CREDENTIAL.search(text) or _SECRET.search(text))
+
+
+def safe_line(text: str) -> str:
+    """Filter older logs too. Do not echo credentials or terminal escapes."""
+    if contains_credential(text):
+        return "[已隐藏可能包含凭据的日志]"
+    return _escape(text)
+
+
 def _stage_label(row) -> str:
     """A build run names its platform: `Android 预览`."""
     if row["stage"] == "build" and row["platform"]:
@@ -181,14 +256,18 @@ def _stage_label(row) -> str:
     return RUN_STAGE_LABELS.get(row["stage"], row["stage"])
 
 
-def _pick(conn, run_id, follow):
+def _pick(conn, run_id, follow, *, project_id=None):
     sql = (
-        "SELECT r.id, r.project_id, r.number, r.stage, r.result, r.started_at,"
+        "SELECT r.id, r.project_id, r.number, r.stage, r.result, r.started_at,r.summary,r.error,"
         " p.name AS project, b.platform FROM runs r JOIN projects p ON p.id=r.project_id"
         " LEFT JOIN build_runs b ON b.run_id=r.id"
     )
     if run_id is not None:
         return conn.execute(sql + " WHERE r.id=?", (run_id,)).fetchone()
+    if project_id is not None:
+        return conn.execute(
+            sql + " WHERE r.project_id=? ORDER BY r.id DESC LIMIT 1", (project_id,)
+        ).fetchone()
     if follow:
         row = conn.execute(
             sql
@@ -217,7 +296,7 @@ def _format_time(raw: str) -> str:
 
 def _subject(row) -> str:
     scope = "主分支预览" if row["number"] is None else f"Bug #{row['number']}"
-    return f"{row['project']} · {scope}"
+    return f"{safe_line(row['project'])} · {scope}"
 
 
 def pick_run_interactive(conn, ui: UI):
@@ -262,6 +341,13 @@ def _render_header(row, ui: UI) -> None:
 
 def _stream_run(row, *, follow: bool, ui: UI) -> int:
     _render_header(row, ui)
+    if row["stage"] == "merge":
+        ui.write(
+            safe_line(row["error"] or row["summary"] or "本地合入不产生 Agent 日志。")
+        )
+        if ui.styled:
+            ui.end()
+        return 0
     # WeChat, Android, iOS and static preview logs come from executors; repair logs from Pi.
     preview = row["stage"] in ("wechat", "build", "preview")
     log = (
@@ -269,7 +355,7 @@ def _stream_run(row, *, follow: bool, ui: UI) -> int:
         if preview
         else db.home() / "logs" / "agent" / f"run-{row['id']}.log"
     )
-    if not log.exists():
+    if not os.path.lexists(log):
         if preview:
             msg = f"这次{_stage_label(row)}运行还没有日志文件，执行器认领后才会创建。"
             if ui.styled:
@@ -291,9 +377,9 @@ def _stream_run(row, *, follow: bool, ui: UI) -> int:
             ui.note(wait_msg)
         else:
             print(wait_msg, flush=True)
-        while not log.exists():
+        while not os.path.lexists(log):
             time.sleep(_FOLLOW_SECONDS)
-    with log.open("rb") as handle:
+    with _open_log(log) as handle:
         state = {"pending": ""}
         emitter = _plain if preview else _emit
         emitter(handle, state, ui)
@@ -331,7 +417,9 @@ def run_log(args, ui: UI | None = None) -> int:
                     return 1
                 return 0
         else:
-            row = _pick(conn, run_id, follow)
+            row = _pick(
+                conn, run_id, follow, project_id=getattr(args, "project_id", None)
+            )
             if row is None:
                 msg = "没有找到这次运行。" if run_id is not None else "还没有运行记录。"
                 if ui.styled:

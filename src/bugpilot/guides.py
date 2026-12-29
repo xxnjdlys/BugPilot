@@ -11,8 +11,9 @@ from __future__ import annotations
 
 import json
 import os
-from pathlib import Path, PurePosixPath
+from pathlib import Path
 import re
+import shlex
 import sqlite3
 import stat
 import subprocess
@@ -20,9 +21,9 @@ import tempfile
 import threading
 import time
 
-from . import db, detect, host, isolation, projects, repair
+from . import db, detect, host, isolation, projects, repair, runlog
 
-MAX_GUIDE_CHARS = 6000
+MAX_GUIDE_CHARS = repair.MAX_GUIDE_CHARS
 DEFAULT_VERIFY_TIMEOUT = 300
 MAX_VERIFY_TIMEOUT = 900
 _VERIFY_MAX_FILES = 30_000
@@ -111,12 +112,12 @@ def validate_content(raw: str) -> str:
             f"开发规范超过 {MAX_GUIDE_CHARS} 字符上限（当前 {len(text)} 字符），请精简后重试"
         )
     for index, line in enumerate(text.splitlines(), 1):
-        if repair._SECRET.search(line):
+        if runlog.contains_credential(line):
             raise ValueError(
                 f"开发规范第 {index} 行包含疑似凭据或键值赋值示例（如 API_KEY=...）；"
                 "请仅保留配置变量名、移除赋值符号与示例值后重试"
             )
-    if repair._SECRET.search(text):
+    if runlog.contains_credential(text):
         raise ValueError("开发规范包含疑似凭据，请移除敏感内容后重试")
     return text + "\n"
 
@@ -236,26 +237,6 @@ def validate_toolchains(
     return merged
 
 
-def guide_candidate_paths(guide_dir: str = ".") -> list[str]:
-    """Ordered standard guide paths from repository root down to `guide_dir`."""
-    rel = PurePosixPath(guide_dir or ".")
-    chain = [PurePosixPath(".")]
-    if rel != PurePosixPath(".") and repair._posix_path(rel.as_posix()):
-        parts: list[str] = []
-        for part in rel.parts:
-            parts.append(part)
-            chain.append(PurePosixPath(*parts))
-    candidates: list[str] = []
-    for folder in chain:
-        for name in detect._GUIDES:
-            item = (
-                name if folder == PurePosixPath(".") else f"{folder.as_posix()}/{name}"
-            )
-            if item not in candidates:
-                candidates.append(item)
-    return candidates
-
-
 def _git_bytes(
     repo_root: Path, *args: str, limit: int = 4 * 1024 * 1024
 ) -> bytes | None:
@@ -312,54 +293,34 @@ def _safe_worktree_file(path: Path, root: Path) -> bool:
         return False
 
 
-def _usable_blob_text(raw: bytes | None) -> tuple[bool, str]:
-    """Check whether a tracked guide blob satisfies `repair._safe_text` constraints."""
-    if raw is None:
-        return False, "无法读取主分支文件内容"
-    if len(raw) > repair._MAX_FILE or b"\0" in raw:
-        return (
-            False,
-            f"超过 {repair._MAX_FILE // 1024} KiB 或包含二进制字节，修复时将跳过",
-        )
-    try:
-        text = raw.decode("utf-8", "strict")
-    except UnicodeError:
-        return False, "不是有效的 UTF-8 文本，修复时将跳过"
-    if not text.strip():
-        return False, "文件为空"
-    if repair._SECRET.search(text):
-        return False, "包含疑似凭据或键值赋值示例，修复时将跳过"
-    return True, ""
-
-
 def inspect_repo_guides(
     repo_root: Path,
     branch: str,
     *,
     guide_dir: str = ".",
+    registered_paths: tuple[str, ...] = (),
     managed_content: str = "",
     managed_updated_at: str = "",
     toolchains: dict[str, str] | None = None,
 ) -> dict:
     """Compare baseline-tracked guides, working-tree guides and BugPilot managed guide."""
-    candidates = guide_candidate_paths(guide_dir)
+    candidates = repair.guide_candidate_paths(guide_dir, registered_paths)
     working_tree_files = [
         rel for rel in candidates if _safe_worktree_file(repo_root / rel, repo_root)
     ]
     tracked_candidates: list[str] = []
     usable_baseline_files: list[str] = []
+    sizes = {}
     notes: list[str] = []
 
     if branch and not branch.startswith("-"):
         ref = f"refs/heads/{branch}"
-        listing = _git_bytes(
-            repo_root, "ls-tree", "-r", "--name-only", "-z", "--end-of-options", ref
-        )
+        listing = _git_bytes(repo_root, "ls-tree", "-r", "-z", "--end-of-options", ref)
         if listing is not None:
             tracked_set = {
-                entry.decode("utf-8", "replace")
+                entry.partition(b"\t")[2].decode("utf-8", "replace")
                 for entry in listing.split(b"\0")
-                if entry
+                if entry.startswith((b"100644 blob ", b"100755 blob "))
             }
             for rel in candidates:
                 if rel not in tracked_set:
@@ -371,9 +332,10 @@ def inspect_repo_guides(
                     f"{ref}:{rel}",
                     limit=repair._MAX_FILE + 1024,
                 )
-                ok, reason = _usable_blob_text(blob)
-                if ok:
+                text, reason = repair.guide_text(blob)
+                if text:
                     usable_baseline_files.append(rel)
+                    sizes[rel] = len(text)
                     if rel in working_tree_files and blob is not None:
                         try:
                             local_bytes = (repo_root / rel).read_bytes()
@@ -390,15 +352,19 @@ def inspect_repo_guides(
         rel for rel in working_tree_files if rel not in tracked_candidates
     ]
     has_managed = bool(managed_content.strip())
+    managed = repair.managed_guide_text(managed_content)
+    if has_managed and not managed:
+        notes.append("托管规范内容无效，修复时将跳过，请重新登记")
     if usable_baseline_files:
         effective_source = "repository"
-        if has_managed:
+        if managed:
             notes.append(
                 f"主分支 {branch} 已包含规范（{'、'.join(usable_baseline_files)}），"
                 "BugPilot 内部规范已自动休眠（可运行 bugpilot guide export 对比或 remove 清理）"
             )
-    elif has_managed:
+    elif managed:
         effective_source = "managed"
+        sizes["AGENTS.md"] = len(managed)
     else:
         effective_source = "none"
         if uncommitted_files and branch:
@@ -406,7 +372,13 @@ def inspect_repo_guides(
                 f"工作区存在 {'、'.join(uncommitted_files)}，但尚未提交至主分支 {branch}，隔离修复不可见"
             )
 
+    for path, length in sizes.items():
+        if length > MAX_GUIDE_CHARS:
+            notes.append(
+                f"{path} 超过 {MAX_GUIDE_CHARS} 字符，单份规范将截断，修复时需补读原文件"
+            )
     return {
+        "guide_sizes": sizes,
         "effective_source": effective_source,
         "ready": effective_source != "none",
         "baseline_branch": branch,
@@ -474,6 +446,32 @@ def select_project_repos(row: sqlite3.Row, selector: str | None = None) -> list[
     return matched
 
 
+def _guide_snapshot(
+    row: sqlite3.Row, repo: dict, stored: dict, *, commit: str | None = None
+) -> str:
+    """Bind a wizard decision to the checkout, registered settings and existing guide."""
+    root = Path(repo["path"])
+    if commit is None:
+        oid = _git_bytes(
+            root,
+            "rev-parse",
+            "--verify",
+            "--end-of-options",
+            "refs/heads/" + repo["branch"] + "^{commit}",
+        )
+        commit = oid.decode("ascii").strip() if oid else ""
+    return db.digest(
+        json.dumps(
+            [
+                projects.registration_snapshot(root, root, [row]),
+                stored.get(repo["path"]),
+                commit,
+            ],
+            sort_keys=True,
+        )
+    )
+
+
 def save_repo_guide(
     pid: str,
     *,
@@ -481,6 +479,7 @@ def save_repo_guide(
     content: str | None = None,
     toolchain_updates: dict[str, str] | None = None,
     clear_toolchains: bool = False,
+    expected: str | None = None,
 ) -> dict:
     """Validate and persist a managed guide and/or fallback toolchains for one repository."""
     if content is None and not toolchain_updates and not clear_toolchains:
@@ -500,6 +499,9 @@ def save_repo_guide(
         repo_path = target["path"]
         repo_root = Path(repo_path)
         existing_map = load_for_project(conn, actual_pid)
+        before = _guide_snapshot(row, target, existing_map)
+        if expected is not None and before != expected:
+            raise ValueError("项目、主分支或托管规范已变化，未保存，请重新确认")
         current = existing_map.get(
             repo_path, {"content": "", "toolchains": {}, "updated_at": ""}
         )
@@ -520,6 +522,8 @@ def save_repo_guide(
         current_paths = {r["path"] for r in json.loads(row["repos"])}
         if repo_path not in current_paths:
             raise ValueError("目标仓库已不再关联该项目，请刷新后重试")
+        if _guide_snapshot(row, target, load_for_project(conn, actual_pid)) != before:
+            raise ValueError("项目、主分支或托管规范已变化，未保存，请重新确认")
         if not new_content and not new_toolchains:
             conn.execute(
                 "DELETE FROM repo_guides WHERE project_id=? AND repo_path=?",
@@ -577,25 +581,34 @@ def remove_repo_guide(
     return project_guides_report(actual_pid, repo_selector=repo_selector)
 
 
-def project_guides_report(pid: str | None, *, repo_selector: str | None = None) -> dict:
+def project_guides_report(
+    pid: str | None, *, repo_selector: str | None = None, for_wizard: bool = False
+) -> dict:
     """Inspect effective guide status across a project's repositories."""
     with db.connect() as conn:
         row = projects.find(conn, pid)
         actual_pid = row["id"]
-        selected = select_project_repos(row, repo_selector)
+        selected = {repo["path"] for repo in select_project_repos(row, repo_selector)}
         stored = load_for_project(conn, actual_pid)
 
     items = []
-    for repo in selected:
+    # The repair budget covers the project, even when the CLI shows only one repo.
+    for repo in select_project_repos(row):
         repo_path = repo["path"]
         entry = stored.get(
             repo_path, {"content": "", "toolchains": {}, "updated_at": ""}
         )
         content = str(entry["content"])
+        snapshot = (
+            _guide_snapshot(row, repo, stored)
+            if for_wizard and repo_path in selected
+            else None
+        )
         info = inspect_repo_guides(
             Path(repo_path),
             repo.get("branch", ""),
             guide_dir=repo.get("guide_dir") or ".",
+            registered_paths=tuple(repo.get("guides") or []),
             managed_content=content,
             managed_updated_at=str(entry["updated_at"]),
             toolchains=dict(entry["toolchains"]),  # type: ignore[arg-type]
@@ -608,13 +621,34 @@ def project_guides_report(pid: str | None, *, repo_selector: str | None = None) 
                 "guide_dir": repo.get("guide_dir") or ".",
                 **info,
                 "managed_content": content,
+                **({"snapshot": snapshot} if for_wizard else {}),
             }
         )
+    limits = repair.guide_plan([item["guide_sizes"] for item in items])
+    for item, plan in zip(items, limits):
+        sizes = item["guide_sizes"]
+        status = repair.guide_status(item["effective_source"], sizes, plan)
+        item["guide_status"] = status
+        if status["source"] == "managed" and (status["truncated"] or status["omitted"]):
+            item["ready"] = False
+            item["notes"].append(
+                "多仓规范总预算不足，托管规范无法完整提供，请缩短规范，否则涉及该仓库的修复须转人工"
+            )
+            continue
+        for path in status["truncated"]:
+            if plan[path] < min(sizes[path], MAX_GUIDE_CHARS):
+                item["notes"].append(
+                    f"{path} 受多仓规范总预算限制，预计截断到 {plan[path]} 字符，修复时需补读原文件"
+                )
+        if status["omitted"]:
+            item["notes"].append(
+                f"以下规范超出本轮自动输入预算，修复时需补读：{'、'.join(status['omitted'])}"
+            )
     return {
         "ok": True,
         "project_id": actual_pid,
         "project_name": row["name"],
-        "repositories": items,
+        "repositories": [item for item in items if item["path"] in selected],
     }
 
 
@@ -691,7 +725,7 @@ def detect_validation_commands(
 
     def add(cmd: str, hint: str) -> None:
         cleaned = cmd.strip()
-        if cleaned and cleaned not in seen:
+        if cleaned and cleaned not in seen and not runlog.contains_credential(cleaned):
             seen.add(cleaned)
             candidates.append((cleaned, hint))
 
@@ -820,7 +854,7 @@ def detect_validation_commands(
             test_cmd = "npm test"
             vitest_cmd = "npx vitest run"
 
-        prefix = "" if subdir in ("", ".") else f"cd {subdir} && "
+        prefix = "" if subdir in ("", ".") else f"cd {shlex.quote(subdir)} && "
         steps: list[str] = [install_cmd]
         if "check" in scripts and not _is_watch_script(scripts["check"]):
             steps.append(f"{pm_bin} run check")
@@ -843,6 +877,7 @@ def detect_validation_commands(
                     for k, v in scripts.items()
                     if "mp-weixin" in k.lower()
                     and "build" in k.lower()
+                    and re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_.:-]*", k)
                     and not _is_watch_script(v)
                 ),
                 "",
@@ -905,9 +940,16 @@ def detect_validation_commands(
 
 
 def generate_default_guide(
-    repo_root: Path, stacks: list[dict], verify_command: str = ""
+    repo_root: Path,
+    stacks: list[dict],
+    verify_command: str = "",
+    *,
+    verified: bool = False,
+    custom: bool = False,
 ) -> str:
     """Build a safe, concise Simplified Chinese managed guide tailored to detected stacks."""
+    if verify_command.strip():
+        verify_command = validate_verify_command(verify_command)
     stack_labels: list[str] = []
     for item in stacks:
         name = str(item.get("stack") or "")
@@ -969,16 +1011,22 @@ def generate_default_guide(
             "- 若当前工作树或子目录已预克隆依赖目录（如 `node_modules/` 已存在），请直接跳过 `npm ci` / `pnpm install` / `yarn install` 安装前缀、仅运行后续检查与测试命令，避免清空已克隆依赖。",
         ]
     )
-    if verify_command.strip():
+    source = "用户指定" if custom else "自动推荐"
+    if verify_command.strip() and verified:
         lines.extend(
             [
-                "- 标准自动化验证命令：",
+                f"- 标准自动化验证命令（{source}，登记时在主分支沙箱实测通过）",
                 "  ```sh",
                 f"  {verify_command.strip()}",
                 "  ```",
             ]
         )
     else:
+        if verify_command.strip():
+            candidate = json.dumps(verify_command.strip(), ensure_ascii=False)
+            lines.append(
+                f"- {source}的候选命令未验证通过，仅供排查，不要直接执行。{candidate}"
+            )
         lines.append(
             "- 请按仓库清单运行非交互语法检查、静态分析与单元测试，并在报告中如实记录。"
         )
@@ -1011,12 +1059,23 @@ def generate_default_guide(
     return validate_content("\n".join(lines))
 
 
+def validate_verify_command(command: str) -> str:
+    """Validate before any interactive echo, persistence or sandbox execution."""
+    cmd = command.strip()
+    if not cmd:
+        raise ValueError("请提供要在隔离沙箱中验证的命令")
+    if runlog.contains_credential(cmd):
+        raise ValueError("验证命令包含疑似凭据，已拒绝执行。请移除敏感值后重试。")
+    return cmd
+
+
 def verify_in_sandbox(
     pid: str | None,
     command: str,
     *,
     repo_selector: str | None = None,
     timeout: int = DEFAULT_VERIFY_TIMEOUT,
+    expected: str | None = None,
 ) -> dict[str, object]:
     """Run a non-destructive validation command in a disposable baseline snapshot sandbox.
 
@@ -1025,9 +1084,7 @@ def verify_in_sandbox(
     """
     from .previews import shared
 
-    cmd = command.strip()
-    if not cmd:
-        raise ValueError("请提供要在隔离沙箱中验证的命令")
+    cmd = validate_verify_command(command)
     if (
         isinstance(timeout, bool)
         or not isinstance(timeout, int)
@@ -1047,7 +1104,10 @@ def verify_in_sandbox(
             names = "、".join(r["name"] for r in selected)
             raise ValueError(f"多仓库项目请用 --repo 指定要验证的仓库（可选：{names}）")
         target = selected[0]
-        stored = load_for_project(conn, actual_pid).get(target["path"], {})
+        guides = load_for_project(conn, actual_pid)
+        if expected is not None and _guide_snapshot(row, target, guides) != expected:
+            raise ValueError("项目、主分支或托管规范已变化，未执行，请重新确认")
+        stored = guides.get(target["path"], {})
         toolchains = dict(stored.get("toolchains") or {})  # type: ignore[arg-type]
 
     repo_root = Path(target["path"])
@@ -1082,6 +1142,21 @@ def verify_in_sandbox(
         )
         try:
             repair._baseline(repo_entry, git_home)
+            if expected is not None:
+                # Bind the archive to the exact object just checked by repair._baseline.
+                # Resolving the branch again here would miss a concurrent move and reset.
+                with db.connect() as conn:
+                    row = projects.find(conn, actual_pid)
+                    current = _guide_snapshot(
+                        row,
+                        target,
+                        load_for_project(conn, actual_pid),
+                        commit=repo_entry.base,
+                    )
+                    if current != expected:
+                        raise ValueError(
+                            "项目、主分支或托管规范已变化，未执行，请重新确认"
+                        )
             archive = repair._git(
                 repo_entry.source, git_home, "archive", "--format=tar", repo_entry.base
             )
@@ -1092,12 +1167,16 @@ def verify_in_sandbox(
                 file_size=_VERIFY_MAX_FILE_BYTES,
                 total=_VERIFY_MAX_TOTAL_BYTES,
             )
-        except (repair.RepairError, shared.PreviewError) as exc:
+            profile_text = isolation.bash_profile(
+                task_root, [], session_dir, cwd=snapshot_dir, secrets=[repo_root]
+            )
+        except (
+            repair.RepairError,
+            shared.PreviewError,
+            isolation.IsolationError,
+        ) as exc:
             raise ValueError(str(exc)) from None
 
-        profile_text = isolation.bash_profile(
-            task_root, [], session_dir, cwd=snapshot_dir
-        )
         profile_file = session_dir / "verify.sb"
         profile_file.write_text(profile_text, encoding="utf-8")
         profile_file.chmod(0o600)
@@ -1153,6 +1232,7 @@ def verify_in_sandbox(
 
         duration = round(time.monotonic() - started, 2)
         scrubbed = shared.scrub(bytes(tail)).decode("utf-8", "replace")
+        scrubbed = "\n".join(runlog.safe_line(line) for line in scrubbed.split("\n"))
         path_entries = [p for p in env.get("PATH", "").split(os.pathsep) if p]
         return {
             "ok": (not timed_out) and proc.returncode == 0,

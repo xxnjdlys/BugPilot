@@ -1,14 +1,15 @@
 """Seatbelt policy for the Pi Agent's bash tool. Pi itself stays outside: it keeps the credentials.
 
-The policy is best effort, not a hard boundary: the Agent may read most of the system
-and use the network. Credentials and BugPilot data are unreadable, and only the task,
-its temporary directories, the tool caches and the repair branch's Git data are writable.
+The user's home and source checkouts are hidden except for the runtime, caches
+and Git metadata that verification needs. Outbound access is limited to DNS, 443
+and local test services. This profile assumes trusted projects and package caches.
 """
 
 import json
 import os
 from pathlib import Path
 import shutil
+import stat
 import subprocess
 
 from . import host
@@ -20,7 +21,7 @@ AGENT_TIMEOUT = 900
 DEFAULT_BASH_TIMEOUT = 180
 MAX_BASH_TIMEOUT = 420
 SOFT_TURN_LIMIT = 30
-# Readable everywhere else, a tool-enabled Agent still never sees these.
+# Extra exclusions for other execution profiles and private manager settings.
 _AGENT_SECRETS = (
     ".ssh",
     ".gnupg",
@@ -34,6 +35,10 @@ _AGENT_SECRETS = (
     ".kimi",
     ".kimi-code",
     ".config/gh",
+    ".config/gcloud",
+    ".config/bugpilot",
+    ".gradle/gradle.properties",
+    ".m2/settings.xml",
     ".git-credentials",
     ".netrc",
     ".npmrc",
@@ -70,14 +75,6 @@ _GLOBAL_NODE_MODULES = ("/opt/homebrew/lib/node_modules", "/usr/local/lib/node_m
 
 class IsolationError(Exception):
     """The registered task cannot be safely executed on this machine."""
-
-
-def _q(value):
-    return json.dumps(str(value), ensure_ascii=False)
-
-
-def _paths(paths, kind="subpath"):
-    return " ".join(f"({kind} {_q(path)})" for path in dict.fromkeys(paths))
 
 
 def agent_secrets():
@@ -171,6 +168,21 @@ def cache_home() -> Path:
         .expanduser()
         .resolve()
     )
+
+
+def checked_agent_cache(protected) -> Path:
+    """Validate before host-side pre-seeding as well as sandbox setup."""
+    cache = cache_home()
+    if any(
+        path.is_relative_to(cache) or cache.is_relative_to(path)
+        for path in (Path(item).resolve() for item in protected)
+    ):
+        raise IsolationError("隔离执行目录冲突，缓存不能覆盖仓库、密钥或任务目录")
+    for tool in _CACHES.values():
+        directory = cache / tool
+        if directory.resolve() != directory:
+            raise IsolationError("隔离缓存包含不受信任的链接")
+    return cache
 
 
 def cache_env():
@@ -267,8 +279,16 @@ def flutter_sdk_writable_literals(home: Path | None = None) -> list[Path]:
     for cache_dir in sdk_dirs:
         for filename in _FLUTTER_CACHE_STAMP_FILES:
             target = cache_dir / filename
-            if not target.is_symlink():
-                literals.append(target)
+            try:
+                info = target.lstat()
+            except FileNotFoundError:
+                pass  # Flutter may create its own lock on first use.
+            except OSError:
+                continue
+            else:
+                if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+                    continue
+            literals.append(target)
     return literals
 
 
@@ -365,55 +385,115 @@ def bash_env(session, *, repositories=(), toolchains=None):
     }
 
 
-def bash_profile(task, sources, session, cwd=None, secrets=()):
-    """The Seatbelt profile the Agent's bash tool runs under.
+def _runtime_paths(home: Path) -> list[Path]:
+    # Restrict manager access to installed executables, SDKs and read-only caches.
+    # Never follow a redirected manager root to an unrelated part of HOME.
+    roots = [
+        ".n",
+        ".nvm/versions/node",
+        ".volta/tools",
+        ".local/share/mise/installs",
+        ".asdf/installs",
+        ".local/share/fnm/node-versions",
+        "Library/Application Support/fnm/node-versions",
+        ".local/share/uv/python",
+        ".pyenv",
+        ".sdkman/candidates",
+        ".sdkman/src",
+        ".sdkman/libexec",
+        ".gvm/gos",
+        ".fvm/versions",
+        "fvm/versions",
+        ".pub-cache/hosted",
+        ".pub-cache/global_packages/fvm",
+        ".rbenv/versions",
+        ".rustup/toolchains",
+        "Library/Android/sdk",
+        "Library/Caches/ms-playwright",
+    ]
+    candidates = [home / path for path in (*roots, *host.USER_MANAGER_REL_BINS)]
+    candidates.extend(host.flutter_sdk_roots(home))
+    directories = [
+        path
+        for path in dict.fromkeys(candidates)
+        if path.is_dir() and path.resolve() == path and path != home
+    ]
+    # SDKMAN's launcher reads platform and candidate names while sourcing the
+    # shell API. Personal settings, extensions and other scripts stay hidden.
+    for name in ("bin/sdkman-init.sh", "var/candidates", "var/platform"):
+        path = home / ".sdkman" / name
+        if path.is_file() and path.resolve() == path and path.stat().st_nlink == 1:
+            directories.append(path)
+    return directories
 
-    Seatbelt matches canonical paths, and the last matching rule wins: credentials
-    (the user's own directories, the BugPilot data root and any extra `secrets` such as
-    Pi's agent directory) are denied first, then the task itself is allowed back in,
-    including when it sits under the otherwise hidden worktree root. Ancestors only
-    expose metadata so Node and npm can `lstat`/`realpath` their way down to the worktree.
-    """
+
+def bash_profile(task, sources, session, cwd=None, secrets=()):
+    """Apply the build sandbox's local-test policy to Agent and guide commands."""
+    from . import db
+    from .previews import shared
+
     status = host.probe_host(sandbox_path=SANDBOX)
     if not status.supported or not status.sandbox_ready:
         raise IsolationError(status.reason or "缺少可用的 macOS sandbox-exec")
+    home = Path.home().resolve()
     task = Path(task).resolve()
     session = Path(session).resolve()
-    cwd = Path(cwd or task).resolve()
+    if cwd is not None and not Path(cwd).resolve().is_relative_to(task):
+        raise IsolationError("命令工作目录必须位于当前任务内")
+    sources = [Path(source).resolve() for source in sources]
     worktrees = (
-        Path(
-            os.environ.get(
-                "BUGPILOT_WORKTREES", str(Path.home() / ".bugpilot" / "worktrees")
-            )
-        )
+        Path(os.environ.get("BUGPILOT_WORKTREES", home / ".bugpilot/worktrees"))
         .expanduser()
-        .absolute()
         .resolve()
     )
-    repair = _paths(
-        [
-            Path(source).resolve() / ".git" / name
-            for source in sources
-            for name in _AGENT_GIT
-        ]
+    private = [
+        Path(path).expanduser().resolve() for path in (*agent_secrets(), *secrets)
+    ]
+    previews = shared.previews_root()
+    read = _runtime_paths(home)
+    if gradle := shared.host_gradle_ro_cache():
+        read.append(gradle[1])
+    git_dirs = [source / ".git" for source in sources]
+    git_writes = [git / name for git in git_dirs for name in _AGENT_GIT]
+    hidden = [session, worktrees, previews, *sources, *private]
+    cache = checked_agent_cache(hidden)
+    writes = [task, session / "home", session / "tmp", cache, *git_writes]
+    if any(path.resolve() != path for path in [*git_dirs, *writes]):
+        raise IsolationError("隔离执行目录包含不受信任的链接")
+    if any(
+        path.is_relative_to(root)
+        for root in [*writes, *git_dirs]
+        for path in [home, *hidden]
+    ) or any(git.is_relative_to(path) for git in git_dirs for path in private):
+        raise IsolationError("隔离执行目录不能覆盖用户、密钥或仓库目录")
+    # Runtime exceptions come after HOME in the profile. Do not re-open a
+    # protected directory that overlaps a manager installation or its cache.
+    read = [
+        root
+        for root in read
+        if not any(
+            root.is_relative_to(path) or path.is_relative_to(root) for path in hidden
+        )
+    ]
+    profile = shared.sandbox_profile(
+        deny=[
+            home,
+            _user_temp(),
+            Path("/private/tmp"),
+            Path("/private/var/tmp"),
+            *hidden,
+        ],
+        read=[*read, *git_dirs],
+        write=writes,
+        network="local",
+        write_literals=[
+            item
+            for item in flutter_sdk_writable_literals(home)
+            if not any(item.is_relative_to(path) for path in hidden)
+        ],
     )
-    # Sibling worktrees stay unreadable, but tools still need to stat ancestors.
-    restrict = (
-        f"(deny file-read* (subpath {_q(worktrees)}))\n"
-        if task.parent == worktrees
-        else ""
-    )
-    metadata = _paths(
-        [parent for path in (task, cwd, session) for parent in path.parents],
-        "literal",
-    )
-    flutter_locks = _paths(flutter_sdk_writable_literals(), "literal")
-    extra_writes = f" {flutter_locks}" if flutter_locks else ""
-    return f"""(version 1)
-(allow default)
-(deny file-read* {_paths([*agent_secrets(), *(Path(s).expanduser().resolve() for s in secrets)])})
-{restrict}(allow file-read* (subpath {_q(task)}))
-(allow file-read-metadata {metadata})
-(deny file-write*)
-(allow file-write* {_paths([task, session, _user_temp(), "/private/var/tmp", "/private/tmp", "/dev", cache_home()])} {repair}{extra_writes})
-"""
+    # Local servers and test sockets are needed for builds. Keep the real API,
+    # external origin and HTTPS gateway off limits, including custom ports.
+    for port in {db.lan_port(), db.api_port(), db.external_port()}:
+        profile += f'(deny network-outbound (remote ip "localhost:{port}"))\n'
+    return profile

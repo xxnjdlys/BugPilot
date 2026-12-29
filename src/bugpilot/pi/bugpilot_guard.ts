@@ -9,9 +9,8 @@
  *      command in Pi's process group, so ending the Pi run ends everything it started.
  *   2. `read`/`edit`/`write`/`grep`/`find`/`ls` are checked in `tool_call`: the path is
  *      normalised exactly like Pi does before execution (Unicode spaces, leading `@`,
- *      `~`, `file://`, resolved against Pi's cwd), resolved to the real path of its
- *      nearest existing ancestor plus the missing tail (a new file may sit under a
- *      symlinked directory), and must stay inside the task root and away from `.git`.
+ *      `~`, `file://`, resolved against Pi's cwd), then checked component by component
+ *      inside the task root, rejecting links, special files and `.git`.
  *      The check and Pi's own file access are two steps: a symlink swapped in between by
  *      a concurrent command can still slip through. That residual race is accepted.
  *   3. `bash` commands that start a browser directly are refused in `tool_call` as well: inside
@@ -71,42 +70,40 @@ function normalise(input: string): string {
   return path.resolve(CWD, value);
 }
 
-// The real path of the nearest existing ancestor joined with the part that does not
-// exist yet: `write` creates parent directories, so a missing tail under a symlinked
-// directory would otherwise look like it stayed inside the task.
-function realTarget(file: string): string {
-  let current = file;
-  const tail: string[] = [];
-  for (;;) {
-    try {
-      return path.join(fs.realpathSync(current), ...tail);
-    } catch {
-      const parent = path.dirname(current);
-      if (parent === current) return file;
-      tail.unshift(path.basename(current));
-      current = parent;
-    }
-  }
-}
-
-function withinTask(raw: string): { ok: boolean; relative: string } {
-  const target = realTarget(normalise(raw));
-  const relative = path.relative(TASK_ROOT, target);
-  // "" is the task root itself: ls/grep/find default to it.
-  const ok = !relative.startsWith("..") && !path.isAbsolute(relative);
-  return { ok, relative };
-}
-
-function touchesGit(relative: string): boolean {
-  return relative.split(path.sep).includes(".git");
-}
-
+// Check each component without following symbolic links. A missing tail is fine
+// for a new output; an unreadable ancestor or dangling link is not a missing tail.
 function fileToolCheck(tool: string, input: Record<string, unknown>): string | undefined {
   if (!FILE_TOOLS.has(tool)) return undefined;
   const raw = input.path;
-  const { ok, relative } = withinTask(typeof raw === "string" && raw ? raw : ".");
-  if (!ok) return `BugPilot：路径越界，只能在任务目录内操作：${TASK_ROOT}`;
-  if (touchesGit(relative)) return "BugPilot：不能修改 .git；提交由 BugPilot 完成";
+  const fallback = ["find", "grep", "ls"].includes(tool);
+  if (typeof raw !== "string" && !(raw == null && fallback)) {
+    return "BugPilot：路径无效";
+  }
+  try {
+    const target = normalise(typeof raw === "string" && raw ? raw : ".");
+    const relative = path.relative(TASK_ROOT, target);
+    if (relative === ".." || relative.startsWith(".." + path.sep) || path.isAbsolute(relative)) {
+      return "BugPilot：路径越界，只能在任务目录内操作";
+    }
+    const parts = relative.split(path.sep);
+    if (parts.some(part => part.toLowerCase() === ".git")) {
+      return "BugPilot：不能访问 .git；提交由 BugPilot 完成";
+    }
+    let current = TASK_ROOT;
+    for (const part of parts) {
+      current = path.join(current, part);
+      const info = fs.lstatSync(current, { throwIfNoEntry: false });
+      if (!info) break;
+      if (info.isSymbolicLink() || (!info.isDirectory() && (!info.isFile() || info.nlink !== 1))) {
+        return "BugPilot：路径包含符号链接、共享文件或特殊文件";
+      }
+      if (current === target && info.isDirectory() && ["read", "write", "edit"].includes(tool)) {
+        return "BugPilot：请选择任务目录内的普通文件";
+      }
+    }
+  } catch {
+    return "BugPilot：无法安全确认文件路径";
+  }
   return undefined;
 }
 

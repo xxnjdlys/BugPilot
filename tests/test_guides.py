@@ -143,6 +143,62 @@ class ManagedGuidesTests(unittest.TestCase):
         )
         return info.id
 
+    def test_wizard_guide_write_rechecks_existing_guide_and_baseline(self):
+        pid = self.register_primary()
+
+        def snapshot():
+            return guides.project_guides_report(pid, for_wizard=True)["repositories"][
+                0
+            ]["snapshot"]
+
+        previous = snapshot()
+        guides.save_repo_guide(pid, content="原有规范")
+        with self.assertRaisesRegex(ValueError, "已变化"):
+            guides.save_repo_guide(pid, content="覆盖", expected=previous)
+        previous = snapshot()
+        self.write_repo("test.mjs", "console.log('changed')\n")
+        _git(self.repo, "commit", "-qam", "changed baseline")
+        with self.assertRaisesRegex(ValueError, "已变化"):
+            guides.save_repo_guide(pid, content="覆盖", expected=previous)
+        self.assertEqual(
+            guides.project_guides_report(pid)["repositories"][0]["managed_content"],
+            "原有规范\n",
+        )
+
+    def test_wizard_verification_binds_the_exact_archived_commit(self):
+        pid = self.register_primary()
+        expected = guides.project_guides_report(pid, for_wizard=True)["repositories"][
+            0
+        ]["snapshot"]
+        baseline = repair_module._baseline
+
+        def move_branch(repo, home):
+            original = _git(self.repo, "rev-parse", "HEAD")
+            _git(self.repo, "commit", "--allow-empty", "-qm", "changed before archive")
+            baseline(repo, home)
+            _git(self.repo, "update-ref", "refs/heads/develop", original)
+
+        with (
+            patch.object(repair_module, "_baseline", side_effect=move_branch),
+            patch.object(repair_module, "_git", wraps=repair_module._git) as git,
+            self.assertRaisesRegex(ValueError, "已变化"),
+        ):
+            guides.verify_in_sandbox(pid, "node test.mjs", expected=expected)
+        self.assertFalse(any("archive" in call.args for call in git.call_args_list))
+
+    def test_verify_protects_raw_command_and_sandbox_output(self):
+        pid = self.register_primary()
+        with self.assertRaisesRegex(ValueError, "凭据"):
+            guides.verify_in_sandbox(pid, "run --password=do-not-print")
+        command = "CI=1; echo ci=$CI; printf '%s=%s\\n' API_TOKEN do-not-print"
+        code, out = self.run_cli(
+            "guide", "verify", "--project", pid, "--command", command, "--json"
+        )
+        self.assertEqual(code, 0, out)
+        result = json.loads(out)
+        self.assertIn("ci=1", result["output"])
+        self.assertNotIn("do-not-print", result["output"])
+
     def test_guide_lifecycle_uncommitted_detection_and_repository_precedence(self):
         # 1. No guide at all -> inspect flags guide_needed and effective_source == 'none'.
         initial_scan = inspect_env.inspect_project(self.repo)
@@ -244,7 +300,7 @@ class ManagedGuidesTests(unittest.TestCase):
             agents.Profile("mock", "mock-1"),
             Path("/usr/bin/true"),
             Path("/usr/bin/true"),
-            agent_dir=self.home,
+            agent_dir=self.home / ".pi/agent",
         )
 
         def capture_invoke(runtime, session, images, prompt, *, task, log=None):
@@ -408,6 +464,34 @@ class ManagedGuidesTests(unittest.TestCase):
         t_data = json.loads(t_out)
         self.assertFalse(t_data["ok"])
         self.assertTrue(t_data["timed_out"])
+
+    def test_single_repo_status_uses_project_budget_for_managed_guide(self):
+        other = self.repos_parent / "helper"
+        other.mkdir()
+        _git(other, "init", "-q", "-b", "develop")
+        self.write_repo("main.py", "print(1)\n", root=other)
+        self.write_repo("AGENTS.md", "1234567890", root=other)
+        _git(other, "add", ".")
+        _git(other, "commit", "-qm", "initial")
+        pid = self.register_primary(extra_repos=[other])
+        guides.save_repo_guide(
+            pid, repo_selector="legacy-app", content="# Rules for this repository"
+        )
+        with patch.object(repair_module, "_GUIDE_BUDGET", 16):
+            selected = guides.project_guides_report(pid, repo_selector="legacy-app")[
+                "repositories"
+            ]
+            full = guides.project_guides_report(pid)["repositories"]
+        self.assertEqual(
+            selected, [item for item in full if item["name"] == "legacy-app"]
+        )
+        self.assertEqual(selected[0]["guide_status"]["truncated"], ["AGENTS.md"])
+        self.assertIn("转人工", "".join(selected[0]["notes"]))
+        self.assertFalse(selected[0]["ready"])
+        self.assertIn(
+            "补读",
+            "".join(next(item for item in full if item["name"] == "helper")["notes"]),
+        )
 
     def test_unlinking_repo_or_removing_project_cleans_managed_guides(self):
         second = self.repos_parent / "helper-svc"

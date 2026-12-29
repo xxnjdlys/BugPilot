@@ -3,10 +3,11 @@
 Pi itself runs outside the sandbox because it keeps the credentials; its `bash`
 tool enters Seatbelt through the bundled guard extension. `invoke` feeds the prompt
 on stdin, reads the JSON event stream and returns the `bugpilot_report` arguments
-together with a classified failure and tool statistics. Raw stderr never leaves the
-private log.
+together with a classified failure and tool statistics. The private activity log
+contains only known tool names, report status and the process exit code.
 """
 
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 import json
 import os
@@ -17,7 +18,7 @@ import tempfile
 import threading
 import time
 
-from . import isolation
+from . import isolation, runlog
 from .agents import Runtime
 from .isolation import SYSTEM_PATH
 
@@ -38,7 +39,7 @@ ARGS = (
     "--no-approve",
     "--offline",
 )
-_STDERR_KEEP = 64 * 1024
+_TOOL_NAMES = frozenset(TOOLS.split(","))
 _MAX_OUTPUT = 256 * 1024 * 1024
 _DETAIL = 200
 _TERM_GRACE = 10
@@ -57,6 +58,9 @@ class AgentResult:
 
 
 def _brief(text):
+    # Check the full message before truncation could split a token in two.
+    if runlog.contains_credential(text):
+        return "服务商错误信息含疑似凭据，已脱敏"
     return " ".join(text.split())[:_DETAIL]
 
 
@@ -84,6 +88,8 @@ def _parse(stream, started):
         kind = event.get("type")
         if kind == "tool_execution_start":
             name = event.get("toolName")
+            if not isinstance(name, str) or name not in _TOOL_NAMES:
+                name = "other"
             calls[name] = calls.get(name, 0) + 1
             if name == "bugpilot_report":
                 pending[event.get("toolCallId")] = event.get("args")
@@ -133,27 +139,62 @@ def _parse(stream, started):
     )
 
 
-def _drain(pipe, sink, tail, overflow):
-    """Copy a pipe into a file (stdout) or just its last bytes (stderr); never buffer it all."""
+@contextmanager
+def _activity_log(path):
+    if path is None:
+        yield None
+        return
+    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    fd = runlog.open_log_writer(path, append=False)
+    with os.fdopen(fd, "wb", buffering=0) as handle:
+        yield handle
+
+
+def _activity(line):
+    """Only fixed labels survive. Tool arguments can contain arbitrary source and credentials."""
+    try:
+        event = json.loads(line)
+    except (ValueError, RecursionError):
+        return None
+    if not isinstance(event, dict) or event.get("type") != "tool_execution_start":
+        return None
+    name = event.get("toolName")
+    if not isinstance(name, str) or name not in _TOOL_NAMES:
+        return None
+    args = {}
+    if name == "bugpilot_report" and isinstance(event.get("args"), dict):
+        status = event["args"].get("status")
+        if status in ("modified", "more", "manual"):
+            args["status"] = status
+    return (
+        json.dumps(
+            {"type": "tool_execution_start", "toolName": name, "args": args}
+        ).encode()
+        + b"\n"
+    )
+
+
+def _drain(pipe, sink, log, errors):
+    """Parse raw JSONL only from an anonymous file. Stream safe activity to the CLI."""
     size = 0
-    while True:
-        # read1 returns whatever the pipe already holds, so the run log stays live
-        # even when events trickle in slower than one 64 KiB block.
-        chunk = pipe.read1(65536)
-        if not chunk:
-            return
+    line_start = True
+    while chunk := pipe.readline(65536):
+        # Keep consuming the pipe after an error so the child can still exit.
+        if errors:
+            continue
         size += len(chunk)
-        if sink is not None:
-            if size <= _MAX_OUTPUT:
-                sink.write(chunk)
-                # The run log is read live with `bugpilot log -f`; keep it current.
-                sink.flush()
-            else:
-                overflow.append(size)
-        if tail is not None:
-            tail.extend(chunk)
-            if len(tail) > _STDERR_KEEP:
-                del tail[:-_STDERR_KEEP]
+        if size > _MAX_OUTPUT:
+            errors.append("输出超过 256 MiB")
+            continue
+        try:
+            sink.write(chunk)
+            # Large event bodies and partial lines are not activity records.
+            if line_start and log is not None and chunk.endswith(b"\n"):
+                if activity := _activity(chunk):
+                    log.write(activity)
+        except OSError:
+            errors.append("无法完整记录 Agent 输出")
+        line_start = chunk.endswith(b"\n")
 
 
 def _terminate(process):
@@ -243,37 +284,21 @@ def invoke(
     # Piped stdin and @file text are concatenated without a separator; end the prompt with a newline.
     started = time.monotonic()
     timed_out = False
-    overflow = []
-    stderr = bytearray()
-    if log is None:
-        output = tempfile.TemporaryFile()
-    else:
-        # The JSONL stream lands in the run log as it arrives so `bugpilot log -f`
-        # can follow the Agent live; the stderr tail is appended after parsing
-        # so the stream part stays line-clean.
-        log.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-        output = os.fdopen(
-            os.open(log, os.O_RDWR | os.O_CREAT | os.O_TRUNC, 0o600), "r+b"
-        )
-    try:
+    errors = []
+    with tempfile.TemporaryFile() as output, _activity_log(log) as activity:
         process = subprocess.Popen(
             argv,
             cwd=root,
             env=env,
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
             start_new_session=True,
         )
-        readers = [
-            threading.Thread(target=_drain, args=args, daemon=True)
-            for args in (
-                (process.stdout, output, None, overflow),
-                (process.stderr, None, stderr, overflow),
-            )
-        ]
-        for reader in readers:
-            reader.start()
+        reader = threading.Thread(
+            target=_drain, args=(process.stdout, output, activity, errors), daemon=True
+        )
+        reader.start()
         try:
             process.stdin.write(
                 (prompt if prompt.endswith("\n") else prompt + "\n").encode()
@@ -291,20 +316,22 @@ def invoke(
             except ProcessLookupError:
                 pass
             process.wait()
-            for reader in readers:
-                reader.join(timeout=5)
-            for pipe in (process.stdin, process.stdout, process.stderr):
+            reader.join(timeout=5)
+            for pipe in (process.stdin, process.stdout):
                 if pipe is not None:
                     pipe.close()
+        if errors:
+            return AgentResult(error="crashed", detail=errors[0])
         output.seek(0)
         report, failure, stats = _parse(output, started)
         stats["thinking"] = effective_thinking
-        if log is not None:
-            output.write(stderr)
-    finally:
-        output.close()
-    if overflow:
-        return AgentResult(error="crashed", detail="输出超过 256 MiB", stats=stats)
+        if activity is not None:
+            activity.write(
+                json.dumps(
+                    {"type": "agent_exit", "exit_code": process.returncode}
+                ).encode()
+                + b"\n"
+            )
     if report is not None:
         # The worktree decides; a retried provider error or a late crash does not undo a report.
         return AgentResult(report=report, exit_code=process.returncode, stats=stats)

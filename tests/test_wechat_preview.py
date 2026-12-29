@@ -4155,6 +4155,67 @@ class BoundaryTest(WechatCase):
         self.assertIn("不足 60 秒", again.text)
         self.assertEqual(self.state(run_id)[1]["qr_error"], "出码失败，旧二维码保留")
 
+    def test_run_logs_refuse_hard_links_before_appending(self):
+        original = self.root / "unrelated"
+        original.write_bytes(b"original")
+        path = self.root / "build.log"
+        os.link(original, path)
+        with self.assertRaises(OSError):
+            with shared.RunLog(path) as log:
+                log.write(b"build\n")
+        self.assertEqual(original.read_bytes(), b"original")
+
+    def test_run_logs_filter_credentials_across_arbitrary_pipe_chunks(self):
+        path = self.root / "build.log"
+        data = (
+            "准备编译 npm run build\n"
+            "-----BEGIN PRIVATE KEY-----\nprivate-material\n-----END PRIVATE KEY-----\n"
+            "Cookie: session=private-cookie\n"
+            "https://example.test/?token=private-token\n"
+            "sk-" + "a" * 32 + "\n"
+            "编译结束\n"
+            "Authorization: Bearer private-example"
+        ).encode()
+        with shared.RunLog(path) as log:
+            for byte in data:
+                log.write(bytes([byte]))
+        saved = path.read_text()
+        self.assertNotIn("private-", saved)
+        self.assertNotIn("sk-", saved)
+        self.assertIn("准备编译 npm run build", saved)
+        self.assertIn("编译结束", saved)
+
+    def test_run_logs_bound_unterminated_lines_and_resume_at_the_next_line(self):
+        path = self.root / "build.log"
+        with shared.RunLog(path) as log:
+            log.write(b"Authorization: " + b"x" * 65536)
+            log.write(b"private-tail")
+            log.write(b"\nnext step\n")
+        self.assertNotIn(b"private-tail", path.read_bytes())
+        self.assertIn(b"next step\n", path.read_bytes())
+        with shared.RunLog(self.root / "short.log", limit=100) as log:
+            log.write(b"x" * 200)
+        self.assertTrue(
+            (self.root / "short.log").read_bytes().endswith(shared.LOG_TRUNCATED)
+        )
+
+    def test_discarding_a_long_line_does_not_lose_a_split_key_header(self):
+        path = self.root / "build.log"
+        with shared.RunLog(path) as log:
+            log.write(b"x" * 65537)
+            log.write(b"-----BEGIN RSA PRI")
+            log.write(
+                b"VATE KEY-----\nfixture-body\n-----END RSA PRIVATE KEY-----\nnext step\n"
+            )
+            log.write(b"y" * 65537 + b"-----BEGIN PRIVATE KEY-----\n")
+            log.write(b"second-body\n-----END PRIVATE KEY-----\nfinished\n")
+        data = path.read_bytes()
+        self.assertNotIn(b"fixture-body", data)
+        self.assertNotIn(b"second-body", data)
+        self.assertIn(b"next step", data)
+        self.assertIn(b"finished", data)
+        self.assertLess(len(data), 512)
+
     def test_run_logs_stop_at_the_size_limit_with_a_marker(self):
         path = self.root / "limited.log"
         with shared.RunLog(path, wechat._keys(), limit=2000) as log:

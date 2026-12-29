@@ -122,7 +122,8 @@ class AgentIsolationTest(unittest.TestCase):
         self.session = self.home / "session"
         for name in ("home", "tmp"):
             (self.session / name).mkdir(parents=True)
-        self.script = self.home / "stand-in.py"
+        # Test programs themselves must live in the task's private sandbox.
+        self.script = self.session / "tmp" / "stand-in.py"
         self.script.write_text(STAND_IN)
         listener = socket.create_server(("127.0.0.1", 0))
         self.addCleanup(listener.close)
@@ -229,7 +230,7 @@ class AgentIsolationTest(unittest.TestCase):
         with patch.dict(os.environ, BUGPILOT_WORKTREES=str(codex / "worktrees")):
             report = self.run_stand_in(work)
             # Only the task opens up; the rest of that directory stays unreadable.
-            probe = self.home / "probe.py"
+            probe = self.session / "tmp" / "probe.py"
             probe.write_text(f"open({str(secret)!r}).read()\n")
             profile = self.session / "probe.sb"
             profile.write_text(
@@ -259,7 +260,7 @@ class AgentIsolationTest(unittest.TestCase):
         sibling_file = sibling / "secret.txt"
         sibling_file.write_text("sibling worktree\n")
         secret = self.pi / "auth.json"
-        probe = self.home / "meta_probe.py"
+        probe = self.session / "tmp" / "meta_probe.py"
         probe.write_text(
             """import os, pathlib, socket, sys
 work, sibling, secret, port = (
@@ -310,6 +311,67 @@ with socket.create_connection(("127.0.0.1", port), timeout=5):
             "cache", isolation.bash_profile(self.work, [self.source], self.session)
         )
 
+    def test_private_home_checkout_and_control_files_are_not_exposed(self):
+        outside = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        files = [
+            self.home / "personal.txt",
+            self.home / ".config/bugpilot/credentials.json",
+            self.home / ".gradle/gradle.properties",
+            self.source / "draft.txt",
+            self.session / "control.json",
+            outside / "other-session.txt",
+        ]
+        for path in files:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text("fixture")
+        cache = self.home / ".gradle/caches/modules-2"
+        cache.mkdir(parents=True, mode=0o700)
+        (cache / "read-only").write_text("cached")
+        probe = """
+import json,sys,pathlib
+blocked = []
+for name in sys.argv[1:]:
+    path = pathlib.Path(name)
+    for operation in (path.read_bytes, lambda: path.write_bytes(b"changed")):
+        try:
+            operation()
+        except PermissionError:
+            blocked.append(True)
+        else:
+            blocked.append(False)
+print(json.dumps(blocked))
+"""
+        results = self.sandbox(
+            [sys.executable, "-c", probe, *files, cache / "read-only"], self.work
+        )
+        self.assertEqual(results, [True] * (2 * len(files)) + [False, True])
+        self.assertTrue(all(path.read_text() == "fixture" for path in files))
+
+    def test_reserved_local_services_are_out_of_bounds_but_local_tests_still_work(self):
+        with patch.dict(os.environ, BUGPILOT_API_PORT=str(self.port)):
+            profile = isolation.bash_profile(self.work, [self.source], self.session)
+            self.assertIn("(deny network*)", profile)
+            self.assertIn('(remote ip "*:443")', profile)
+            self.assertIn('(remote ip "*:53")', profile)
+            self.assertIn("(deny appleevent-send)", profile)
+            result = self.sandbox(
+                [
+                    sys.executable,
+                    "-c",
+                    """import json,socket,sys
+try:
+    socket.create_connection(("127.0.0.1", int(sys.argv[1])), timeout=1).close()
+except PermissionError:
+    print(json.dumps("denied"))
+else:
+    print(json.dumps("unexpected"))
+""",
+                    str(self.port),
+                ],
+                self.work,
+            )
+            self.assertEqual(result, "denied")
+
     def test_agent_gets_a_temporary_home_and_no_inherited_credentials(self):
         with patch.dict(
             os.environ,
@@ -343,10 +405,12 @@ with socket.create_connection(("127.0.0.1", port), timeout=5):
         )
 
     def test_extra_secret_directories_such_as_a_custom_pi_agent_dir_are_denied(self):
-        custom = self.home / "custom-agent"
-        custom.mkdir()
+        # Even if an operator puts a private directory inside a manager root,
+        # the runtime read exception must not make it accessible.
+        custom = self.home / ".n" / "custom-agent"
+        custom.mkdir(parents=True)
         (custom / "auth.json").write_text("custom pi login\n")
-        probe = self.home / "custom_probe.py"
+        probe = self.session / "tmp" / "custom_probe.py"
         probe.write_text(f"open({str(custom / 'auth.json')!r}).read()\n")
         profile = self.session / "custom.sb"
         profile.write_text(
@@ -363,6 +427,20 @@ with socket.create_connection(("127.0.0.1", port), timeout=5):
         )
         self.assertNotEqual(denied.returncode, 0)
         self.assertIn(str(custom.resolve()), profile.read_text())
+
+    def test_untrusted_cache_and_git_overlaps_refuse_execution(self):
+        with patch.dict(os.environ, BUGPILOT_CACHE=str(self.source / "cache")):
+            with self.assertRaises(isolation.IsolationError):
+                isolation.bash_profile(self.work, [self.source], self.session)
+        for directory in (self.home / ".bugpilot/cache", self.source / ".git"):
+            with self.subTest(directory=directory):
+                with self.assertRaises(isolation.IsolationError):
+                    isolation.bash_profile(
+                        self.work,
+                        [self.source],
+                        self.session,
+                        secrets=[directory / "private"],
+                    )
 
     def test_profile_refuses_to_run_without_sandbox_exec(self):
         with patch.object(isolation, "SANDBOX", "/nonexistent/sandbox-exec"):
@@ -396,6 +474,38 @@ with socket.create_connection(("127.0.0.1", port), timeout=5):
         for directory in (gvm_bin, gradle_bin, fvm_bin):
             self.assertIn(str(directory), entries)
 
+    def test_sdkman_and_fvm_launchers_can_only_read_their_runtime(self):
+        runtime_files = {
+            ".sdkman/bin/sdkman-init.sh": 'source "$SDKMAN_DIR/src/sdkman-main.sh"\n',
+            ".sdkman/src/sdkman-main.sh": 'cat "$SDKMAN_DIR/var/platform"\n',
+            ".sdkman/var/platform": '["sdkman",',
+            ".pub-cache/bin/fvm": '#!/bin/bash\ncat "$(dirname "$0")/../global_packages/fvm/bin/start"\n',
+            ".pub-cache/global_packages/fvm/bin/start": '"fvm"]',
+        }
+        private = [
+            ".sdkman/etc/config",
+            ".sdkman/bin/private",
+            ".pub-cache/global_packages/private/bin/start",
+        ]
+        for name in [*runtime_files, *private]:
+            path = self.home / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(runtime_files.get(name, "private"))
+        (self.home / ".pub-cache/bin/fvm").chmod(0o700)
+        command = 'source "$SDKMAN_DIR/bin/sdkman-init.sh" && fvm'
+        self.assertEqual(
+            self.sandbox(["/bin/bash", "-ec", command], self.work), ["sdkman", "fvm"]
+        )
+        probe = "import os,sys,json; print(json.dumps([os.access(p, os.R_OK) for p in sys.argv[1:]]))"
+        args = [sys.executable, "-c", probe, *(self.home / name for name in private)]
+        self.assertEqual(self.sandbox(args, self.work), [False] * len(private))
+        self.assertTrue(
+            all(
+                (self.home / name).read_text() == text
+                for name, text in runtime_files.items()
+            )
+        )
+
     def test_flutter_fvm_cache_cocoapods_and_sdk_lock_literals_are_configured(self):
         sdk_cache = self.home / "fvm/versions/3.41.7/bin/cache"
         sdk_bin = self.home / "fvm/versions/3.41.7/bin"
@@ -404,13 +514,16 @@ with socket.create_connection(("127.0.0.1", port), timeout=5):
         flutter_exe.write_text("#!/bin/sh\n")
         flutter_exe.chmod(0o755)
 
-        with patch(
-            "bugpilot.inspect_env.agent_tool_env",
-            return_value={
-                "PATH": str(sdk_bin),
-                "FLUTTER_ROOT": str(sdk_bin.parent),
-                "FLUTTER_SUPPRESS_ANALYTICS": "true",
-            },
+        with (
+            patch("bugpilot.host._pub_official_reachable", return_value=True),
+            patch(
+                "bugpilot.inspect_env.agent_tool_env",
+                return_value={
+                    "PATH": str(sdk_bin),
+                    "FLUTTER_ROOT": str(sdk_bin.parent),
+                    "FLUTTER_SUPPRESS_ANALYTICS": "true",
+                },
+            ),
         ):
             env = isolation.bash_env(self.session, repositories=[self.source])
         self.assertEqual(env["FVM_CACHE_PATH"], str((self.home / "fvm").resolve()))
@@ -438,6 +551,19 @@ with socket.create_connection(("127.0.0.1", port), timeout=5):
         profile = isolation.bash_profile(self.work, [self.source], self.session)
         for item in expected_literals:
             self.assertIn(f'(literal "{item}")', profile)
+
+    def test_flutter_lock_exceptions_never_cover_protected_or_shared_files(self):
+        sdk = self.home / "fvm/versions/3.41.7"
+        cache = sdk / "bin/cache"
+        cache.mkdir(parents=True)
+        lock = cache / "lockfile"
+        os.link(self.pi / "auth.json", lock)
+        self.assertNotIn(lock, isolation.flutter_sdk_writable_literals(self.home))
+        profile = isolation.bash_profile(
+            self.work, [self.source], self.session, secrets=[sdk]
+        )
+        for name in ("engine.realm", "engine.stamp"):
+            self.assertNotIn(f'(literal "{cache / name}")', profile)
 
 
 if __name__ == "__main__":

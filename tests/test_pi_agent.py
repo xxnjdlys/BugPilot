@@ -1,6 +1,7 @@
 """The real Pi guard extension against a scripted OpenAI-compatible mock: no model, no network."""
 
 import http.server
+import io
 import json
 import os
 from pathlib import Path
@@ -391,6 +392,30 @@ class PiAgentTest(unittest.TestCase):
         events = [json.loads(line) for line in raw.splitlines() if line.strip()]
         starts = [e for e in events if e.get("type") == "tool_execution_start"]
         self.assertEqual([e.get("toolName") for e in starts], ["bugpilot_report"])
+        self.assertEqual(starts[0]["args"], {"status": "modified"})
+        self.assertNotIn("mock analysis", raw)
+        self.assertNotIn("Fix the bug.", raw)
+
+    def test_file_tools_refuse_ambiguous_files_and_git_variants(self):
+        self.server.script["unsafe_paths"] = [
+            {"read": {"path": "linked-copy"}},
+            {"write": {"path": "dangling", "content": "x"}},
+            {"write": {"path": "extra/.Git/config", "content": "x"}},
+            {"read": {"path": "pipe-file"}},
+            {"bugpilot_report": REPORT},
+        ]
+        sibling = self.task.parent / "other-task"
+        os.link(sibling / "secret.txt", self.task / "linked-copy")
+        (self.task / "dangling").symlink_to(sibling / "missing.txt")
+        (self.task / "pipe-file").mkdir()
+        result = self.invoke("unsafe_paths")
+        self.assertEqual(result.report, REPORT)
+        self.assertEqual(len(self.tool_results()), 4)
+        for _, text in self.tool_results():
+            self.assertIn("BugPilot", text)
+            self.assertNotIn("sibling worktree", text)
+        self.assertFalse((sibling / "missing.txt").exists())
+        self.assertFalse((self.task / "extra/.Git").exists())
 
     def test_report_tool_tells_the_model_to_write_a_brief_chinese_report(self):
         self.invoke("report")
@@ -678,6 +703,53 @@ class PiAgentTest(unittest.TestCase):
 
 
 class PiAgentParseTest(unittest.TestCase):
+    def setUp(self):
+        self.enterContext(patch.object(isolation, "bash_env", return_value={}))
+
+    def test_logs_refuse_linked_files_before_truncation(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        original = root / "existing.txt"
+        original.write_text("unrelated")
+        (root / "soft").symlink_to(original)
+        os.link(original, root / "shared")
+        for name in ("soft", "shared"):
+            with (
+                self.subTest(name=name),
+                self.assertRaises((OSError, isolation.IsolationError)),
+            ):
+                with pi_agent._activity_log(root / name):
+                    self.fail("opened a shared log")
+            self.assertEqual(original.read_text(), "unrelated")
+
+    def test_activity_log_refuses_a_redirected_directory(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        outside = root / "outside"
+        outside.mkdir()
+        (outside / "run.log").write_text("unrelated")
+        (root / "agent").symlink_to(outside, target_is_directory=True)
+        with self.assertRaises((OSError, isolation.IsolationError)):
+            with pi_agent._activity_log(root / "agent/run.log"):
+                pass
+        self.assertEqual((outside / "run.log").read_text(), "unrelated")
+
+    def test_provider_failure_filters_credentials_before_truncating(self):
+        for field in ("token=", "Cookie: session=", "bugpilot --code "):
+            with self.subTest(field=field):
+                value = "401 " + field + "private-example"
+                self.assertNotIn("private-example", pi_agent._brief(value))
+        self.assertEqual(pi_agent._brief("401 Invalid API key"), "401 Invalid API key")
+
+    def test_interrupted_run_capture_must_not_accept_partial_output(self):
+        class NoSpace:
+            def write(self, _data):
+                raise OSError("insufficient disk space")
+
+        stream = io.BytesIO(b"first line\nsecond line\n")
+        errors = []
+        pi_agent._drain(stream, NoSpace(), None, errors)
+        self.assertTrue(errors)
+        self.assertEqual(stream.read(), b"")
+
     def test_parse_clears_transient_error_on_assistant_recovery_and_retry_success(self):
         # 1. Real Pi order: error -> successful assistant message_end -> auto_retry_end(success=True).
         real_order = [
@@ -790,6 +862,44 @@ class PiAgentParseTest(unittest.TestCase):
             0.0,
         )
         self.assertEqual(failure, "自动重试失败")
+
+    def test_persistent_activity_log_excludes_event_values_raw_errors_and_stderr(self):
+        tmp = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        task, session, agent_dir = tmp / "task", tmp / "session", tmp / "agent"
+        for folder in (task, session, agent_dir):
+            folder.mkdir()
+        log = tmp / "activity"
+        log.touch(mode=0o644)
+        log.chmod(0o644)
+        script = tmp / "pi.py"
+        script.write_text("""import sys,json
+sys.stdin.read()
+print("private-stderr",file=sys.stderr)
+print("invalid-private-line")
+print(json.dumps({"type":"message_end","message":{"role":"assistant","content":"private-answer"}}))
+print(json.dumps({"type":"tool_execution_start","toolName":"bash","args":{"command":"private-command"}}))
+print(json.dumps({"type":"tool_execution_start","toolName":"private-custom-tool"}))
+print(json.dumps({"type":"tool_execution_end","toolName":"bash","result":{"content":"private-result"}}))
+print(json.dumps({"type":"auto_retry_end","success":False,"finalError":"401 Bearer private-token-example"}))
+sys.exit(1)
+""")
+        runtime = agents.Runtime(
+            agents.Profile("mock", "mock-1"),
+            Path(sys.executable),
+            script,
+            agent_dir=agent_dir,
+        )
+        with patch.object(isolation, "bash_profile", return_value="(version 1)\n"):
+            result = pi_agent.invoke(
+                runtime, session, [], "Example", task=(task, []), log=log
+            )
+        self.assertEqual(result.error, "crashed")
+        self.assertNotIn("private-", log.read_text())
+        self.assertNotIn("private-", result.detail)
+        self.assertEqual(log.stat().st_mode & 0o777, 0o600)
+        self.assertEqual(result.stats["tool_calls"], 2)
+        self.assertNotIn("private-", json.dumps(result.stats))
+        self.assertIn("bash", log.read_text())
 
     def test_invoke_preserves_parsed_failure_on_nonzero_exit_code(self):
         with tempfile.TemporaryDirectory() as tmp:

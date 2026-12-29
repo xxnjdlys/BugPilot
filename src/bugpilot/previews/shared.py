@@ -29,7 +29,7 @@ from urllib.parse import urlparse
 
 from PIL import Image, UnidentifiedImageError
 
-from .. import db, detect, host, isolation, repair
+from .. import db, detect, host, isolation, repair, runlog
 
 
 MARKER = ".bugpilot-preview"
@@ -683,7 +683,7 @@ def default_deny(repos: list[str] = ()) -> list[Path]:
     ]
 
 
-_PEM_BEGIN = re.compile(rb"-----BEGIN [A-Z0-9 ]{0,40}PRIVATE KEY-----")
+_PEM_MARKER = re.compile(rb"-----(BEGIN|END) [A-Z0-9 ]{0,40}PRIVATE KEY-----")
 _PEM = re.compile(
     rb"-----BEGIN [A-Z0-9 ]{0,40}PRIVATE KEY-----.*?"
     rb"(?:-----END [A-Z0-9 ]{0,40}PRIVATE KEY-----|\Z)",
@@ -694,10 +694,7 @@ _TOKEN = re.compile(
     rb"\b(?:eyJ[\w-]{5,}\.[\w-]{5,}\.[\w-]{5,}|gh[pousr]_[A-Za-z0-9]{20,}|"
     rb"github_pat_[A-Za-z0-9_]{20,}|xox[a-z]-[\w-]{10,}|AKIA[A-Z0-9]{16}|AIza[\w-]{25,})"
 )
-# Keys and tokens never contain whitespace or quotes: cutting only at a delimiter keeps
-# each one whole, whatever the chunk boundaries of the pipe.
-_DELIMITERS = (b"\n", b" ", b'"', b"'", b",", b";", b":")
-_HOLD = 8192
+_LOG_LINE_LIMIT = 64 * 1024
 
 
 def scrub(data: bytes, *private: Path) -> bytes:
@@ -706,15 +703,18 @@ def scrub(data: bytes, *private: Path) -> bytes:
     for path in private:
         data = data.replace(str(path).encode(), "[私钥文件]".encode())
     data = data.replace(str(Path.home()).encode(), b"~")
-    return _TOKEN.sub(hidden, _PEM.sub(hidden, data))
+    data = _TOKEN.sub(hidden, _PEM.sub(hidden, data))
+    return b"\n".join(
+        hidden if runlog.contains_credential(line.decode("utf-8", "replace")) else line
+        for line in data.split(b"\n")
+    )
 
 
 class RunLog:
     """A private log that streams untrusted output and scrubs across chunk boundaries.
 
-    Output is only cut at a delimiter, so a key or token is never split between two writes;
-    an unfinished key block holds the stream until its END line, so the base64 body lines of
-    a split key are never written either. After `limit` bytes only a truncation mark remains."""
+    Check complete lines so a pipe read cannot split a credential from its label
+    or break a PEM header. Discard oversized lines without buffering them forever."""
 
     def __init__(self, path: Path, *private: Path, limit=LOG_LIMIT):
         self.path = path
@@ -723,11 +723,10 @@ class RunLog:
         self.size = 0
         self.buffer = b""
         self.in_key = False
+        self.skip_line = False
         self.lock = threading.Lock()
         private_dir(path.parent)
-        self.handle = os.open(
-            path, os.O_WRONLY | os.O_CREAT | os.O_APPEND | os.O_NOFOLLOW, 0o600
-        )
+        self.handle = runlog.open_log_writer(path, append=True)
 
     def write(self, chunk: bytes) -> None:
         if not chunk:
@@ -735,20 +734,31 @@ class RunLog:
         with self.lock:
             if self.handle is None:
                 return
-            self.buffer += chunk
-            # A very long line without any delimiter is cut anyway to bound memory.
-            limit = (
-                len(self.buffer) - _HOLD
-                if len(self.buffer) >= 65536
-                else len(self.buffer)
-            )
-            cut = max(self.buffer.rfind(mark, 0, limit) for mark in _DELIMITERS) + 1
-            if cut <= 0:
-                cut = limit if len(self.buffer) >= 65536 else 0
-            if cut <= 0:
-                return
-            emit, self.buffer = self.buffer[:cut], self.buffer[cut:]
-            self._emit(emit)
+            lines = (self.buffer + chunk).split(b"\n")
+            self.buffer = lines.pop()
+            for line in lines:
+                if self.skip_line or len(line) > _LOG_LINE_LIMIT:
+                    self._discard_line(line)
+                    self.skip_line = False
+                else:
+                    self._emit(line + b"\n")
+                if self.handle is None:
+                    return
+            if self.skip_line or len(self.buffer) > _LOG_LINE_LIMIT:
+                self._discard_line(self.buffer)
+                self.skip_line = True
+                # Keep enough overlap to recognize a split PEM marker (at most
+                # 68 bytes). Never print this suffix, even on close.
+                self.buffer = self.buffer[-68:]
+
+    def _track_keys(self, data: bytes) -> None:
+        for marker in _PEM_MARKER.finditer(data):
+            self.in_key = marker[1] == b"BEGIN"
+
+    def _discard_line(self, data: bytes) -> None:
+        if not self.skip_line:
+            self._emit("[已省略超长日志行]\n".encode())
+        self._track_keys(data)
 
     def _emit(self, data: bytes) -> None:
         if self.in_key:
@@ -758,9 +768,7 @@ class RunLog:
             data = data[end.end() :]
             self.in_key = False
         clean = scrub(data, *self.private)
-        begin = _PEM_BEGIN.search(data)
-        if begin and not _PEM_END.search(data, begin.end()):
-            self.in_key = True
+        self._track_keys(data)
         if self.size + len(clean) >= self.limit:
             # The mark is always last: whatever is still buffered is dropped with the rest.
             clean = clean[: max(self.limit - self.size, 0)] + LOG_TRUNCATED
@@ -768,7 +776,8 @@ class RunLog:
         self.size += len(clean)
         os.write(self.handle, clean)
         if self.size >= self.limit:
-            self._close_locked()
+            os.close(self.handle)
+            self.handle = None
 
     def close(self) -> None:
         with self.lock:
@@ -779,13 +788,13 @@ class RunLog:
         if self.handle is None:
             return
         try:
-            if self.buffer and not self.in_key:
-                tail = scrub(self.buffer, *self.private)
-                os.write(self.handle, tail)
+            if self.buffer and not self.skip_line:
+                tail, self.buffer = self.buffer, b""
+                self._emit(tail)
         finally:
-            self.buffer = b""
-            os.close(self.handle)
-            self.handle = None
+            if self.handle is not None:
+                os.close(self.handle)
+                self.handle = None
 
     def __enter__(self):
         return self

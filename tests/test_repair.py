@@ -77,7 +77,7 @@ class TestRepair(unittest.TestCase):
             agents.Profile("mock", "mock-1"),
             Path("/usr/bin/true"),
             Path("/usr/bin/true"),
-            agent_dir=self.root,
+            agent_dir=self.root / ".pi/agent",
         )
 
     def add_repo(self, name="alpha", body="value = 1\n", checks=None, extra=None):
@@ -156,6 +156,36 @@ class TestRepair(unittest.TestCase):
         self.assertIn("符号链接", result["blocker"])
         self.assertFalse(self.trees.exists())
 
+    def test_unsafe_cache_is_rejected_before_preparing_worktrees_or_seeding(self):
+        source = self.add_repo(extra={"pubspec.lock": "packages: {}\n"})
+        linked = self.root / "linked"
+        linked.mkdir()
+        (linked / "pub").symlink_to(source, target_is_directory=True)
+        for cache in (source / "cache", self.runtime.agent_dir / "cache", linked):
+            with (
+                self.subTest(cache=cache),
+                patch.dict(os.environ, BUGPILOT_CACHE=str(cache)),
+            ):
+                result = self.run_repair()
+                self.assertEqual(result["result"], "manual")
+                self.assertIn("缓存", result["blocker"])
+                self.assertEqual(result["commits"], [])
+                self.assertFalse(self.trees.exists())
+                self.assertFalse((source / "cache").exists())
+                self.assertFalse((self.runtime.agent_dir / "cache").exists())
+
+    def test_unavailable_isolation_stops_repair(self):
+        self.add_repo()
+        with patch.object(
+            repair_module.pi_agent,
+            "invoke",
+            side_effect=isolation.IsolationError("隔离不可用"),
+        ):
+            result = self.run_repair()
+        self.assertEqual(result["result"], "manual")
+        self.assertEqual(result["blocker"], "隔离不可用")
+        self.assertEqual(result["commits"], [])
+
     def test_oauth_secrets_in_ticket_are_not_forwarded(self):
         self.add_repo()
         result = self.run_repair(
@@ -169,6 +199,33 @@ class TestRepair(unittest.TestCase):
         self.assertIn("疑似凭据", result["error"])
         self.assertNotIn("synthetic-fixture", str(result))
         self.assertFalse(self.trees.exists())
+
+    def test_credentials_rejected_in_both_directions(self):
+        from bugpilot import guides
+
+        for value in (
+            "Cookie: session=fixture",
+            "token=fixture",
+            "Authorization: Basic fixture",
+            "tool --code fixture",
+            "https://name:fixture@localhost",
+            "DEV_AUTH_TOKEN=fixture-value",
+        ):
+            with self.subTest(value=value):
+                with self.assertRaisesRegex(repair_module.RepairError, "疑似凭据"):
+                    repair_module._ticket_payload({"steps": value})
+                with self.assertRaisesRegex(ValueError, "疑似凭据"):
+                    guides.validate_content(value)
+                self.assertFalse(repair_module.guide_text(value.encode())[0])
+                self.assertFalse(repair_module.managed_guide_text(value))
+                self.assertIsNone(
+                    repair_module._report({**AGENT_DONE, "summary": value})
+                )
+        self.assertIsNotNone(
+            repair_module._report(
+                {**AGENT_DONE, "summary": "修复 Cookie 过期后未刷新页面"}
+            )
+        )
 
     def test_unsafe_repo_name_is_rejected_before_any_worktree(self):
         self.add_repo()
@@ -385,6 +442,91 @@ class TestRepair(unittest.TestCase):
         ):
             self.assertIn(path.casefold(), repair_module._PROTECTED)
 
+    def test_guide_budget_covers_each_repository_before_secondary_guides(self):
+        entries = []
+        for i in range(20):
+            directory = self.root / str(i)
+            directory.mkdir()
+            files = {"AGENTS.md": "x" * 6100, "CLAUDE.md": "Details"}
+            for filename, text in files.items():
+                (directory / filename).write_text(text)
+            entries.append(
+                repair_module.Repo(
+                    str(i), directory, directory, "main", "", [], [], tracked=files
+                )
+            )
+        payload = repair_module._agent_payload(entries, {})
+        self.assertEqual(
+            [item["repo"] for item in payload["guides"]], [str(i) for i in range(20)]
+        )
+        self.assertTrue(all(item["path"] == "AGENTS.md" for item in payload["guides"]))
+        self.assertLessEqual(
+            sum(len(item["content"]) for item in payload["guides"]), 16 * 6000
+        )
+        for repo in payload["repositories"]:
+            self.assertEqual(repo["guide_status"]["truncated"], ["AGENTS.md"])
+            self.assertEqual(repo["guide_status"]["omitted"], ["CLAUDE.md"])
+
+    def test_blank_tracked_guide_falls_back_to_managed_and_uses_same_inspection(self):
+        from bugpilot import guides
+
+        repo = self.add_repo(extra={"AGENTS.override.md": "  \n", "AGENTS.md": "\n"})
+        settings = repair_module.Repo(
+            "alpha",
+            repo,
+            repo,
+            "main",
+            "",
+            [],
+            [],
+            tracked={"AGENTS.md": "", "AGENTS.override.md": ""},
+            managed_guide="  Saved\n",
+        )
+        shown = guides.inspect_repo_guides(
+            repo, "main", managed_content=settings.managed_guide
+        )
+        self.assertEqual(shown["effective_source"], "managed")
+        payload = repair_module._agent_payload([settings], {})
+        self.assertEqual(
+            payload["guides"],
+            [{"repo": "alpha", "path": "AGENTS.md", "content": "Saved"}],
+        )
+        self.assertEqual(
+            payload["repositories"][0]["guide_status"]["source"], "managed"
+        )
+        settings.managed_guide = " "
+        payload = repair_module._agent_payload([settings], {})
+        self.assertEqual(payload["guides"], [])
+        self.assertEqual(payload["repositories"][0]["guide_status"]["source"], "none")
+
+    def test_incomplete_managed_guide_blocks_whole_commit_only_if_repo_changed(self):
+        self.add_repo()
+        self.add_repo("beta")
+        self.repos[1]["managed_guide"] = "Rules for beta"
+        both = {
+            "alpha": {"value.py": "value = 2\n"},
+            "beta": {"value.py": "value = 3\n"},
+        }
+        for round, budget in enumerate((5, 0), 1):
+            with (
+                self.subTest(budget=budget),
+                patch.object(repair_module, "_GUIDE_BUDGET", budget),
+            ):
+                with self.agent(both):
+                    result = self.run_repair(round=round)
+                self.assertEqual(result["result"], "manual")
+                self.assertIn("beta", result["error"])
+                self.assertIn("托管规范", result["error"])
+                self.assertEqual(result["commits"], [])
+                self.assertNotIn("commit", self.stages)
+        with (
+            patch.object(repair_module, "_GUIDE_BUDGET", 5),
+            self.agent({"alpha": both["alpha"]}),
+        ):
+            result = self.run_repair(round=3)
+        self.assertEqual(result["result"], "modified", result)
+        self.assertEqual(len(result["commits"]), 1)
+
     def test_agent_edits_to_the_protected_boundary_are_left_for_a_human(self):
         root = self.add_repo(
             extra={
@@ -532,6 +674,25 @@ class TestRepair(unittest.TestCase):
             result = self.run_repair()
         self.assertEqual(result["result"], "modified", result)
         self.assertEqual(len(result["commits"]), 1)
+
+    def test_added_credentials_in_documentation_require_manual_review(self):
+        self.add_repo(extra={"docs/old.md": "No example yet\n"})
+        for index, (path, text) in enumerate(
+            (
+                ("docs/old.md", "No example yet\n-----BEGIN PRIVATE KEY-----\n"),
+                ("docs/sub/notes.md", "token: ghp_" + "a" * 36 + "\n"),
+                ("docs/example.md", "export API_KEY=sk-proj-" + "t" * 34 + "\n"),
+            ),
+            1,
+        ):
+            with (
+                self.subTest(path=path),
+                self.agent({"alpha": {path: text}}, stage=True),
+            ):
+                result = self.run_repair(round=index)
+                self.assertEqual(result["result"], "manual")
+                self.assertIn("疑似凭据", result["error"])
+                self.assertFalse(result["commits"])
 
     def test_settings_ui_generated_types_and_styles_do_not_need_a_human(self):
         # P0002 #4: a pure UI fix was held for AgentSettingsForm.vue ('settings')
@@ -701,6 +862,14 @@ class TestRepair(unittest.TestCase):
         self.assertEqual(res_secret["result"], "manual")
         self.assertNotIn("sk-abcdefghijklmnop", str(res_secret))
         self.assertIn("已脱敏", res_secret["error"])
+        self.assertNotIn("私密日志", res_secret["error"])
+
+        with self.agent(
+            outcome=AgentResult(error="crashed", detail="Cookie: sid=fixture")
+        ):
+            cookie = self.run_repair(round=3)
+        self.assertIn("已脱敏", cookie["error"])
+        self.assertNotIn("fixture", str(cookie))
 
         unknown_outcome = AgentResult(error="unexpected_code")
         with self.agent(
@@ -781,6 +950,10 @@ echo ok
         seen = {}
 
         def invoke(runtime, session, images, prompt, *, task, log=None):
+            # The sandbox no longer executes scripts from the user's home.
+            temp_script = session / "tmp" / stand_in.name
+            temp_script.write_bytes(stand_in.read_bytes())
+            temp_script.chmod(0o700)
             profile = session / "bash.sb"
             profile.write_text(
                 isolation.bash_profile(task[0], task[1], session, cwd=task[0])
@@ -791,7 +964,7 @@ echo ok
             env["BUGPILOT_TEST_HOME"] = str(self.root)
             seen.update(env=env, profile=profile.read_text())
             proc = subprocess.run(
-                ["/usr/bin/sandbox-exec", "-f", str(profile), str(stand_in)],
+                ["/usr/bin/sandbox-exec", "-f", str(profile), str(temp_script)],
                 cwd=task[0],
                 env=env,
                 capture_output=True,

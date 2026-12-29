@@ -1401,6 +1401,8 @@ def _registrations(git_root: Path, location: Path) -> tuple[list[dict], str]:
                     "paused": not bool(row["enabled"]),
                     "auto_merge": bool(row["auto_merge"]),
                     "main_branch": repo["branch"],
+                    "guide_dir": repo.get("guide_dir") or ".",
+                    "guides": repo.get("guides") or [],
                     "repo_count": len(repos),
                 }
             )
@@ -1793,11 +1795,17 @@ def inspect_project(path: Path | None = None, *, branch: str | None = None) -> d
     rel_guide_dir = "."
     if is_repo and resolved_target.is_relative_to(git_root):
         rel_guide_dir = resolved_target.relative_to(git_root).as_posix()
+    # Like a repeat init at the root, keep the registered subdirectory and legacy files.
+    registered_paths = ()
+    if registration and rel_guide_dir == ".":
+        rel_guide_dir = registration["guide_dir"]
+        registered_paths = tuple(registration["guides"])
     guides_info = (
         guides.inspect_repo_guides(
             git_root,
             effective_branch,
             guide_dir=rel_guide_dir,
+            registered_paths=registered_paths,
             managed_content=str(stored_guide.get("content") or ""),
             managed_updated_at=str(stored_guide.get("updated_at") or ""),
             toolchains=stored_toolchains,
