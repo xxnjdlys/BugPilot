@@ -16,6 +16,8 @@ where the BugPilot server itself is NOT installed:
 from __future__ import annotations
 
 import argparse
+from decimal import Decimal, InvalidOperation
+import errno
 import getpass
 import hashlib
 import ipaddress
@@ -25,9 +27,10 @@ from pathlib import Path
 import select
 import shutil
 import ssl
+import stat
 import sys
 import tempfile
-from typing import Any
+from typing import Any, NamedTuple
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlparse
 from urllib.request import HTTPSHandler, ProxyHandler, Request, build_opener
@@ -102,6 +105,30 @@ def normalize_mcp_url(raw: str) -> str:
     cleaned = raw.strip().rstrip("/")
     if not cleaned:
         return ""
+    try:
+        parsed = urlparse(cleaned)
+        valid = (
+            parsed.hostname
+            and parsed.username is None
+            and parsed.port != 0
+            and not (parsed.query or parsed.fragment or parsed.params)
+            and not any(
+                c.isspace() or not c.isprintable() or c in "?#\\" for c in cleaned
+            )
+            and (
+                cleaned.startswith("https://")
+                or (
+                    cleaned.startswith("http://")
+                    and parsed.hostname in {"localhost", "127.0.0.1", "::1"}
+                )
+            )
+        )
+    except ValueError:
+        valid = False
+    if not valid:
+        raise ValueError(
+            "服务地址须使用 HTTPS（本机回环可用 HTTP），不可带凭据、查询参数或片段"
+        )
     if cleaned.endswith("/api/mcp"):
         return cleaned
     if cleaned.endswith("/api"):
@@ -142,9 +169,9 @@ def verify_connection(
         headers={
             "Content-Type": "application/json",
             "Accept": "application/json",
-            "Authorization": f"Bearer {code}",
         },
     )
+    req.add_unredirected_header("Authorization", f"Bearer {code}")
     try:
         with opener.open(req, timeout=10) as resp:
             data = json.loads(resp.read().decode("utf-8"))
@@ -152,131 +179,293 @@ def verify_connection(
                 return True, "连接与邀请码验证通过"
             return False, "服务返回了非预期的响应格式"
     except HTTPError as exc:
-        detail = ""
-        try:
-            body = json.loads(exc.read().decode("utf-8"))
-            if isinstance(body, dict):
-                detail = str(body.get("detail") or "")
-        except Exception:
-            detail = ""
-        return False, f"鉴权或请求被拒绝（{detail or f'HTTP {exc.code}'}）"
-    except (URLError, TimeoutError, OSError) as exc:
-        return False, f"无法连接 {mcp_url}（{getattr(exc, 'reason', exc)}）"
+        return False, f"鉴权或请求被拒绝（HTTP {exc.code}），请核对服务地址和个人邀请码"
+    except (URLError, TimeoutError, OSError, ValueError):
+        return False, "无法验证服务，请检查网络、服务地址与证书信任状态"
 
 
-def _write_atomic(target: Path, content: bytes, *, mode: int = 0o644) -> None:
-    target.parent.mkdir(parents=True, exist_ok=True)
-    fd, tmp_str = tempfile.mkstemp(prefix=".bugpilot-", dir=target.parent)
-    tmp = Path(tmp_str)
+def _json_bytes(value: Any) -> bytes:
+    return (
+        json.dumps(value, ensure_ascii=False, indent=2, allow_nan=False) + "\n"
+    ).encode()
+
+
+def _object(raw: bytes, path: Path) -> dict[str, Any]:
+    def lossless_float(number: str) -> float:
+        # The shared JSON will be serialized again, including other clients' values.
+        value = float(number)
+        if Decimal(number) != Decimal(str(value)):
+            raise ValueError("数值超出可无损写回的精度")
+        return value
+
+    def unique(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+        obj = dict(pairs)
+        if len(obj) != len(pairs):
+            raise ValueError("重复的 JSON 键")
+        return obj
+
     try:
-        with os.fdopen(fd, "wb") as handle:
-            handle.write(content)
-        if os.name != "nt":
-            os.chmod(tmp, mode)
-        os.replace(tmp, target)
-    finally:
-        tmp.unlink(missing_ok=True)
+        obj = json.loads(
+            raw.decode("utf-8"), object_pairs_hook=unique, parse_float=lossless_float
+        )
+        if isinstance(obj, dict):
+            return obj
+    except (ValueError, InvalidOperation):
+        pass
+    raise ValueError(f"配置需为可无损读取且键名唯一的 JSON 对象，已停止修改：{path}")
 
 
 def _sha256(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
 
-def _merge_mcp_json(config_file: Path, server_entry: dict[str, Any]) -> None:
-    existing: dict[str, Any] = {}
-    if config_file.is_file():
+def _check_path(path: Path) -> None:
+    """Reject linked parents as well as linked, dangling or non-regular targets."""
+    path = path.absolute()
+    for part in (*reversed(path.parents), path):
         try:
-            loaded = json.loads(config_file.read_text(encoding="utf-8"))
-            if isinstance(loaded, dict):
-                existing = loaded
-        except ValueError as exc:
-            raise RuntimeError(
-                f"配置文件不是合法的 JSON，已跳过修改：{config_file}"
-            ) from exc
-    servers = existing.get("mcpServers")
-    if not isinstance(servers, dict):
-        servers = {}
-    servers["bugpilot"] = server_entry
-    existing["mcpServers"] = servers
-    _write_atomic(
-        config_file,
-        (json.dumps(existing, ensure_ascii=False, indent=2) + "\n").encode("utf-8"),
-        mode=0o600,
-    )
+            info = part.lstat()
+        except FileNotFoundError:
+            continue
+        if (
+            stat.S_ISLNK(info.st_mode)
+            or getattr(info, "st_file_attributes", 0)
+            & stat.FILE_ATTRIBUTE_REPARSE_POINT
+        ):
+            # macOS exposes temporary directories under two system aliases.
+            if (
+                sys.platform == "darwin"
+                and part in (Path("/tmp"), Path("/var"))
+                and os.readlink(part) == f"private{part}"
+            ):
+                continue
+            raise ValueError(f"路径包含符号链接，已停止修改：{part}")
+        if part != path and not stat.S_ISDIR(info.st_mode):
+            raise ValueError(f"路径中的目录无效：{part}")
 
 
-def _remove_mcp_json(config_file: Path) -> bool:
-    if not config_file.is_file():
-        return False
+def _read_file(path: Path) -> bytes | None:
+    _check_path(path)
     try:
-        existing = json.loads(config_file.read_text(encoding="utf-8"))
-    except ValueError:
-        return False
-    if not isinstance(existing, dict):
-        return False
-    servers = existing.get("mcpServers")
-    if not isinstance(servers, dict) or "bugpilot" not in servers:
-        return False
-    servers.pop("bugpilot", None)
-    _write_atomic(
-        config_file,
-        (json.dumps(existing, ensure_ascii=False, indent=2) + "\n").encode("utf-8"),
-        mode=0o600,
-    )
+        if not stat.S_ISREG(path.lstat().st_mode):
+            raise ValueError(f"目标不是普通文件：{path}")
+        return path.read_bytes()
+    except FileNotFoundError:
+        return None
+
+
+class Changes:
+    """Validate the whole selection before writing, then recheck before each mutation."""
+
+    def __init__(self) -> None:
+        self.before: dict[Path, bytes | None] = {}
+        self.pending: dict[Path, tuple[bytes | None, int, Path | None]] = {}
+        self.empty_dirs: set[Path] = set()
+
+    def read(self, path: Path) -> bytes | None:
+        if path not in self.before:
+            self.before[path] = _read_file(path)
+        return self.before[path]
+
+    def set(
+        self,
+        path: Path,
+        data: bytes | None,
+        *,
+        mode: int = 0o644,
+        marker: Path | None = None,
+    ) -> None:
+        if self.read(path) != data:
+            self.pending[path] = data, mode, marker
+
+    def _check(self, path: Path) -> None:
+        if _read_file(path) != self.before[path]:
+            raise ValueError(f"文件在操作期间发生变化，已停止修改：{path}")
+
+    def apply(self) -> None:
+        for path in self.before:
+            self._check(path)
+        try:
+            self._apply()
+        except OSError as exc:
+            raise OSError(
+                f"写入中断，部分文件可能已更新（{exc}）。请核对并备份冲突项，"
+                "只移开确认属于本次操作的残留文件或配置项，再重试。"
+            ) from exc
+
+    def _apply(self) -> None:
+        for path, (data, mode, marker) in self.pending.items():
+            if data is None:
+                if marker is not None:
+                    self._check(marker)
+                self._check(path)
+                path.unlink()
+                continue
+            _check_path(path)
+            path.parent.mkdir(parents=True, exist_ok=True)
+            _check_path(path)
+            fd, tmp_name = tempfile.mkstemp(prefix=".bugpilot-", dir=path.parent)
+            tmp = Path(tmp_name)
+            try:
+                with os.fdopen(fd, "wb") as handle:
+                    handle.write(data)
+                if os.name != "nt":
+                    os.chmod(tmp, mode)
+                if marker is not None:
+                    self._check(marker)
+                self._check(path)
+                if self.before[path] is None:
+                    os.link(tmp, path)  # A concurrent creator must win.
+                else:
+                    os.replace(tmp, path)
+            finally:
+                tmp.unlink(missing_ok=True)
+        for folder in sorted(self.empty_dirs, key=lambda p: len(p.parts), reverse=True):
+            _check_path(folder)
+            try:
+                folder.rmdir()
+            except OSError as exc:
+                if exc.errno not in (errno.ENOTEMPTY, errno.EEXIST, errno.ENOENT):
+                    raise
+
+
+def _managed_files(
+    changes: Changes,
+    root: Path,
+    files: dict[str, bytes] | None,
+    expected: set[str],
+    *,
+    marker_name: str = MANAGED_FILE,
+    version: str = "",
+) -> bool:
+    """Only operate on the exact, built-in file set, never paths supplied by a marker."""
+    marker = root / marker_name
+    raw = changes.read(marker)
+    if raw is None:
+        if files is None:
+            return False
+        if root.exists():
+            raise ValueError(f"同名目录无 BugPilot 受管记录，已保留：{root}")
+    else:
+        manifest = _object(raw, marker)
+        hashes = manifest.get("files")
+        # Host manifests have always included a version. Portable ones omit it.
+        if (
+            manifest.get("owner") != "bugpilot"
+            or manifest.keys()
+            != ({"owner", "files", "version"} if version else {"owner", "files"})
+            or (version and not isinstance(manifest.get("version"), str))
+            or not isinstance(hashes, dict)
+            or hashes.keys() != expected
+        ):
+            raise ValueError(f"无法确认受管目录归属，已保留：{root}")
+        for name in expected:
+            data = changes.read(root / name)
+            if data is None or _sha256(data) != hashes[name]:
+                raise ValueError(f"受管文件已更改或缺失，已保留：{root / name}")
+
+    if files is None:
+        for name in expected:
+            path = root / name
+            changes.set(path, None, marker=marker)
+            for folder in path.parents:
+                changes.empty_dirs.add(folder)
+                if folder == root:
+                    break
+        changes.set(marker, None)
+    else:
+        if files.keys() != expected:
+            raise ValueError(f"插件包文件不完整：{root}")
+        for name, data in files.items():
+            if raw is None and changes.read(root / name) is not None:
+                raise ValueError(f"同名文件已存在，已保留：{root / name}")
+            changes.set(
+                root / name,
+                data,
+                mode=0o755 if name == "bin/launch_mcp.py" else 0o644,
+                marker=marker,
+            )
+        manifest = {
+            "owner": "bugpilot",
+            "files": {name: _sha256(data) for name, data in files.items()},
+        }
+        if version:
+            manifest["version"] = version
+        changes.set(marker, _json_bytes(manifest))
     return True
 
 
-def _merge_zcode_mcp_json(config_file: Path, server_entry: dict[str, Any]) -> None:
-    existing: dict[str, Any] = {}
-    if config_file.is_file():
-        try:
-            loaded = json.loads(config_file.read_text(encoding="utf-8"))
-            if isinstance(loaded, dict):
-                existing = loaded
-        except ValueError as exc:
-            raise RuntimeError(
-                f"Z Code 配置文件不是合法的 JSON：{config_file}"
-            ) from exc
-    mcp_obj = existing.get("mcp")
-    if not isinstance(mcp_obj, dict):
-        mcp_obj = {}
-    servers = mcp_obj.get("servers")
-    if not isinstance(servers, dict):
-        servers = {}
-    servers["bugpilot"] = {
-        "type": "stdio",
-        "command": server_entry["command"],
-        "args": server_entry.get("args", []),
-        "enabled": True,
-    }
-    mcp_obj["servers"] = servers
-    existing["mcp"] = mcp_obj
-    _write_atomic(
-        config_file,
-        (json.dumps(existing, ensure_ascii=False, indent=2) + "\n").encode("utf-8"),
-        mode=0o600,
-    )
+def change_skills(
+    changes: Changes, root: Path, *, version: str = "", uninstall: bool = False
+) -> list[str]:
+    names = ("bugpilot", "bugpilot-onboard") if version else ("bugpilot",)
+    updated = []
+    for name in names:
+        files = (
+            None
+            if uninstall
+            else {"SKILL.md": (BUNDLE_ROOT / "skills" / name / "SKILL.md").read_bytes()}
+        )
+        if _managed_files(changes, root / name, files, {"SKILL.md"}, version=version):
+            updated.append(name)
+    return updated
 
 
-def _remove_zcode_mcp_json(config_file: Path) -> bool:
-    if not config_file.is_file():
+def _change_mcp(
+    changes: Changes,
+    config: Path,
+    entry: dict[str, Any] | None,
+    *,
+    zcode: bool,
+    host: bool,
+    tracked: bool,
+) -> bool:
+    # Store ownership outside client JSON. Strict MCP schemas reject custom keys.
+    marker = config.with_name(f".{config.name.lstrip('.')}.bugpilot-managed.json")
+    previous = changes.read(marker)
+    if previous is None and entry is None and not tracked:
         return False
-    try:
-        existing = json.loads(config_file.read_text(encoding="utf-8"))
-    except ValueError:
-        return False
-    if not isinstance(existing, dict):
-        return False
-    mcp_obj = existing.get("mcp")
-    servers = mcp_obj.get("servers") if isinstance(mcp_obj, dict) else None
-    if not isinstance(servers, dict) or "bugpilot" not in servers:
-        return False
-    servers.pop("bugpilot", None)
-    _write_atomic(
-        config_file,
-        (json.dumps(existing, ensure_ascii=False, indent=2) + "\n").encode("utf-8"),
-        mode=0o600,
-    )
+    raw = changes.read(config)
+    obj = {} if raw is None else _object(raw, config)
+    keys = ("mcp", "servers") if zcode else ("mcpServers",)
+    servers = obj
+    for key in keys:
+        servers = servers.setdefault(key, {})
+        if not isinstance(servers, dict):
+            raise ValueError(f"配置中的 {'.'.join(keys)} 必须为 JSON 对象：{config}")
+
+    def receipt() -> dict[str, str]:
+        canonical = json.dumps(
+            servers["bugpilot"], sort_keys=True, allow_nan=False
+        ).encode()
+        return {
+            "owner": "bugpilot",
+            "mode": "host" if host else "portable",
+            "config": config.name,
+            "key": ".".join((*keys, "bugpilot")),
+            "sha256": _sha256(canonical),
+        }
+
+    if previous is not None:
+        if "bugpilot" not in servers or _object(previous, marker) != receipt():
+            raise ValueError(f"BugPilot MCP 条目已更改或归属不明，已保留：{config}")
+    elif "bugpilot" in servers:
+        raise ValueError(f"已有同名 bugpilot MCP 条目且无受管记录，已保留：{config}")
+    elif entry is None:
+        # A shared client can be recorded before publishing its first MCP.
+        # With neither entry nor receipt, there is no reference left to remove.
+        return True
+
+    if entry is None:
+        del servers["bugpilot"]
+    else:
+        servers["bugpilot"] = (
+            {"type": "stdio", **entry, "enabled": True} if zcode else entry
+        )
+        if previous is not None and _object(previous, marker) == receipt():
+            return True
+    changes.set(config, _json_bytes(obj), mode=0o600, marker=marker)
+    changes.set(marker, None if entry is None else _json_bytes(receipt()), mode=0o600)
     return True
 
 
@@ -306,74 +495,216 @@ def _opencode_dir(home: Path, *, is_windows: bool) -> Path:
     return home / ".config" / "opencode"
 
 
-def detect_agents(home: Path | None = None) -> dict[str, bool]:
-    h = home or Path.home()
-    is_win = os.name == "nt"
-    is_mac = sys.platform == "darwin"
-    cd_cfg = _claude_desktop_config(h, is_windows=is_win, is_macos=is_mac)
-    oc_dir = _opencode_dir(h, is_windows=is_win)
+class AgentPaths(NamedTuple):
+    detected: bool
+    skills: tuple[Path, ...] = ()
+    config: Path | None = None
+    plugin: Path | None = None
+
+    @property
+    def target(self) -> Path:
+        if self.plugin is not None:
+            return self.plugin
+        if self.skills:
+            return self.skills[0]
+        assert self.config is not None
+        return self.config
+
+
+def agent_paths(
+    home: Path,
+    *,
+    desktop: Path | None = None,
+    opencode: Path | None = None,
+) -> dict[str, AgentPaths]:
+    win = os.name == "nt"
+    desktop = desktop or _claude_desktop_config(
+        home, is_windows=win, is_macos=sys.platform == "darwin"
+    )
+    opencode = opencode or _opencode_dir(home, is_windows=win)
+    kimi = home / ".kimi-code"
+    legacy = home / ".kimi"
+    if not kimi.is_dir() and legacy.is_dir():
+        kimi = legacy
+    trae = tuple(
+        root / "skills" for root in (home / ".trae", home / ".trae-cn") if root.is_dir()
+    )
+    windsurf = home / ".codeium/windsurf"
     return {
-        "antigravity": (h / ".gemini").is_dir(),
-        "claude-code": (h / ".claude").is_dir() or (h / ".claude.json").is_file(),
-        "claude-desktop": cd_cfg.parent.is_dir(),
-        "codex": (h / ".codex").is_dir(),
-        "cursor": (h / ".cursor").is_dir(),
-        "zcode": (h / ".zcode").is_dir(),
-        "kimi-code": (h / ".kimi-code").is_dir() or (h / ".kimi").is_dir(),
-        "minimax-code": (h / ".minimax").is_dir() or (h / ".minimax-code").is_dir(),
-        "qwen-code": (h / ".qwen").is_dir(),
-        "trae": (h / ".trae").is_dir() or (h / ".trae-cn").is_dir(),
-        "opencode": oc_dir.is_dir(),
-        "windsurf": (h / ".codeium" / "windsurf").is_dir(),
-        "github-copilot": (h / ".copilot").is_dir(),
+        "antigravity": AgentPaths(
+            (home / ".gemini").is_dir(), plugin=home / ".gemini/config/plugins/bugpilot"
+        ),
+        "claude-code": AgentPaths(
+            (home / ".claude").is_dir() or (home / ".claude.json").is_file(),
+            (home / ".claude/skills",),
+            home / ".claude.json",
+        ),
+        "claude-desktop": AgentPaths(desktop.parent.is_dir(), config=desktop),
+        "codex": AgentPaths((home / ".codex").is_dir(), (home / ".codex/skills",)),
+        "cursor": AgentPaths(
+            (home / ".cursor").is_dir(),
+            (home / ".cursor/skills",),
+            home / ".cursor/mcp.json",
+        ),
+        "zcode": AgentPaths(
+            (home / ".zcode").is_dir(),
+            (home / ".zcode/skills",),
+            home / ".zcode/cli/config.json",
+        ),
+        "kimi-code": AgentPaths(
+            kimi.is_dir(),
+            (kimi / "skills",),
+            None if kimi == legacy else kimi / "mcp.json",
+        ),
+        "minimax-code": AgentPaths(
+            (home / ".minimax").is_dir() or (home / ".minimax-code").is_dir(),
+            plugin=home / ".minimax/plugins/bugpilot",
+        ),
+        "qwen-code": AgentPaths(
+            (home / ".qwen").is_dir(),
+            (home / ".qwen/skills",),
+            home / ".qwen/settings.json",
+        ),
+        "trae": AgentPaths(bool(trae), trae or (home / ".trae/skills",)),
+        "opencode": AgentPaths(opencode.is_dir(), (opencode / "skills",)),
+        "windsurf": AgentPaths(
+            windsurf.is_dir(), (windsurf / "skills",), windsurf / "mcp_config.json"
+        ),
+        "github-copilot": AgentPaths(
+            (home / ".copilot").is_dir(), (home / ".copilot/skills",)
+        ),
     }
 
 
-def stage_runtime(cfg_dir: Path, url: str, code: str) -> Path:
-    runtime = cfg_dir / "runtime"
-    (runtime / "bin").mkdir(parents=True, exist_ok=True)
-    shutil.copy2(
-        BUNDLE_ROOT / "bin" / "bugpilot_mcp_bridge.py",
-        runtime / "bin" / "bugpilot_mcp_bridge.py",
+def detect_agents(home: Path | None = None) -> dict[str, bool]:
+    return {
+        name: paths.detected for name, paths in agent_paths(home or Path.home()).items()
+    }
+
+
+def _change_plugin(
+    changes: Changes,
+    root: Path,
+    agent: str,
+    entry: dict[str, Any] | None,
+    *,
+    version: str,
+    launcher: bytes | None,
+    windows: bool,
+) -> bool:
+    minimax = agent == "minimax-code"
+    expected = {"plugin.json", "skills/bugpilot/SKILL.md"}
+    if version:
+        expected.add("skills/bugpilot-onboard/SKILL.md")
+    if minimax:
+        expected.add("mcp.json")
+        if version:
+            expected.add("bin/launch_mcp.py")
+    else:
+        expected.update(("assets/logo.svg", "mcp_config.json"))
+    files = None
+    if entry is not None:
+        files = {
+            rel: (BUNDLE_ROOT / rel).read_bytes()
+            for rel in sorted(expected)
+            if rel.startswith(("skills/", "assets/"))
+        }
+        if minimax:
+            manifest = json.loads(
+                (BUNDLE_ROOT / ".claude-plugin/plugin.json").read_text(encoding="utf-8")
+            )
+            files["plugin.json"] = _json_bytes(
+                {
+                    "$schema": AGENT_PLUGINS_PLUGIN_SCHEMA,
+                    "name": "bugpilot",
+                    "version": version or manifest["version"],
+                    "description": manifest["description"],
+                    "author": {"name": "BugPilot"},
+                }
+            )
+            if version:
+                assert launcher is not None
+                files["bin/launch_mcp.py"] = launcher
+            bare_py = (
+                ("py" if shutil.which("py") else "python") if windows else "python3"
+            )
+            files["mcp.json"] = _json_bytes(
+                {
+                    "$schema": AGENT_PLUGINS_MCP_SCHEMA,
+                    "mcpServers": {
+                        "bugpilot": {
+                            "type": "stdio",
+                            "command": bare_py,
+                            "args": ["${PLUGIN_ROOT}/bin/launch_mcp.py"]
+                            if version
+                            else entry["args"],
+                        }
+                    },
+                }
+            )
+        else:
+            manifest = json.loads(
+                (BUNDLE_ROOT / "plugin.json").read_text(encoding="utf-8")
+            )
+            if version:
+                manifest["version"] = version
+            files["plugin.json"] = _json_bytes(manifest)
+            files["mcp_config.json"] = _json_bytes({"mcpServers": {"bugpilot": entry}})
+    return _managed_files(
+        changes,
+        root,
+        files,
+        expected,
+        version=version,
+        marker_name=MINIMAX_MANAGED_FILE if minimax else MANAGED_FILE,
     )
-    for extra in ("plugin_server.json", "tools_catalog.json"):
-        src = BUNDLE_ROOT / extra
-        if src.is_file():
-            shutil.copy2(src, runtime / extra)
-    ca_src = BUNDLE_ROOT / "cert" / "bugpilot-root-ca.crt"
-    if ca_src.is_file():
-        (runtime / "cert").mkdir(parents=True, exist_ok=True)
-        shutil.copy2(ca_src, runtime / "cert" / "bugpilot-root-ca.crt")
-    creds = {"url": url, "code": code}
-    _write_atomic(
-        cfg_dir / "credentials.json",
-        (json.dumps(creds, ensure_ascii=False, indent=2) + "\n").encode("utf-8"),
-        mode=0o600,
-    )
-    return runtime / "bin" / "bugpilot_mcp_bridge.py"
 
 
-def _copy_skill_dir(skill_name: str, dest_skills_root: Path) -> None:
-    src = BUNDLE_ROOT / "skills" / skill_name / "SKILL.md"
-    if not src.is_file():
-        return
-    data = src.read_bytes()
-    skill_dir = dest_skills_root / skill_name
-    _write_atomic(skill_dir / "SKILL.md", data)
-    manifest = {"owner": "bugpilot", "files": {"SKILL.md": _sha256(data)}}
-    _write_atomic(
-        skill_dir / MANAGED_FILE,
-        (json.dumps(manifest, indent=2) + "\n").encode("utf-8"),
-    )
+def change_agent(
+    changes: Changes,
+    agent: str,
+    paths: AgentPaths,
+    entry: dict[str, Any] | None,
+    *,
+    version: str = "",
+    launcher: bytes | None = None,
+    windows: bool = os.name == "nt",
+    tracked: bool = False,
+) -> bool:
+    if paths.plugin is not None:
+        return _change_plugin(
+            changes,
+            paths.plugin,
+            agent,
+            entry,
+            version=version,
+            launcher=launcher,
+            windows=windows,
+        )
+    updated = False
+    if paths.config is not None:
+        updated = _change_mcp(
+            changes,
+            paths.config,
+            entry,
+            zcode=agent == "zcode",
+            host=bool(version),
+            tracked=tracked,
+        )
+    roots = paths.skills
+    if agent == "kimi-code" and entry is None and paths.config is not None:
+        roots += (paths.config.parent.parent / ".kimi/skills",)
+    for root in roots:
+        if change_skills(changes, root, version=version, uninstall=entry is None):
+            updated = True
+    return updated
 
 
-def _remove_managed_dir(target: Path) -> bool:
-    for marker_name in (MANAGED_FILE, MINIMAX_MANAGED_FILE):
-        marker = target / marker_name
-        if marker.is_file() and not target.is_symlink():
-            shutil.rmtree(target)
-            return True
-    return False
+def installed(agent: str, paths: AgentPaths, *, version: str = "") -> bool:
+    try:
+        return change_agent(Changes(), agent, paths, None, version=version)
+    except (OSError, ValueError):
+        return False
 
 
 def install_to_agents(
@@ -381,237 +712,168 @@ def install_to_agents(
     selected: list[str],
     *,
     home: Path | None = None,
+    changes: Changes | None = None,
 ) -> list[str]:
-    h = home or Path.home()
-    is_win = os.name == "nt"
-    is_mac = sys.platform == "darwin"
-    python_cmd = sys.executable or ("python" if is_win else "python3")
-    mcp_entry = {"command": python_cmd, "args": [str(bridge_script)]}
-    installed: list[str] = []
-
-    if "antigravity" in selected:
-        plug_dir = h / ".gemini" / "config" / "plugins" / "bugpilot"
-        files_written: dict[str, str] = {}
-        for rel in (
-            "plugin.json",
-            "assets/logo.svg",
-            "skills/bugpilot/SKILL.md",
-        ):
-            src = BUNDLE_ROOT / rel
-            if src.is_file():
-                raw = src.read_bytes()
-                _write_atomic(plug_dir / rel, raw)
-                files_written[rel] = _sha256(raw)
-        mcp_bytes = (
-            json.dumps(
-                {"mcpServers": {"bugpilot": mcp_entry}}, ensure_ascii=False, indent=2
-            )
-            + "\n"
-        ).encode("utf-8")
-        _write_atomic(plug_dir / "mcp_config.json", mcp_bytes)
-        files_written["mcp_config.json"] = _sha256(mcp_bytes)
-        _write_atomic(
-            plug_dir / MANAGED_FILE,
-            (
-                json.dumps({"owner": "bugpilot", "files": files_written}, indent=2)
-                + "\n"
-            ).encode("utf-8"),
-        )
-        installed.append(f"antigravity ({plug_dir})")
-
-    if "claude-code" in selected:
-        _copy_skill_dir("bugpilot", h / ".claude" / "skills")
-        _merge_mcp_json(h / ".claude.json", mcp_entry)
-        installed.append(f"claude-code ({h / '.claude'})")
-
-    if "claude-desktop" in selected:
-        cd_cfg = _claude_desktop_config(h, is_windows=is_win, is_macos=is_mac)
-        _merge_mcp_json(cd_cfg, mcp_entry)
-        installed.append(f"claude-desktop ({cd_cfg})")
-
-    if "codex" in selected:
-        _copy_skill_dir("bugpilot", h / ".codex" / "skills")
-        installed.append(f"codex ({h / '.codex' / 'skills' / 'bugpilot'})")
-
-    if "cursor" in selected:
-        _copy_skill_dir("bugpilot", h / ".cursor" / "skills")
-        cursor_cfg = h / ".cursor" / "mcp.json"
-        _merge_mcp_json(cursor_cfg, mcp_entry)
-        installed.append(f"cursor ({cursor_cfg})")
-
-    if "zcode" in selected:
-        _copy_skill_dir("bugpilot", h / ".zcode" / "skills")
-        zcode_cfg = h / ".zcode" / "cli" / "config.json"
-        _merge_zcode_mcp_json(zcode_cfg, mcp_entry)
-        installed.append(f"zcode ({h / '.zcode'})")
-
-    if "kimi-code" in selected:
-        kimi_code_root = h / ".kimi-code"
-        kimi_legacy_root = h / ".kimi"
-        if kimi_code_root.is_dir() or not kimi_legacy_root.is_dir():
-            _copy_skill_dir("bugpilot", kimi_code_root / "skills")
-            _merge_mcp_json(kimi_code_root / "mcp.json", mcp_entry)
-            installed.append(f"kimi-code ({kimi_code_root})")
-        else:
-            _copy_skill_dir("bugpilot", kimi_legacy_root / "skills")
-            installed.append(f"kimi-code ({kimi_legacy_root})")
-
-    if "minimax-code" in selected:
-        plug_dir = h / ".minimax" / "plugins" / "bugpilot"
-        claude_manifest = json.loads(
-            (BUNDLE_ROOT / ".claude-plugin" / "plugin.json").read_text(encoding="utf-8")
-        )
-        mm_manifest = (
-            json.dumps(
-                {
-                    "$schema": AGENT_PLUGINS_PLUGIN_SCHEMA,
-                    "name": "bugpilot",
-                    "version": claude_manifest.get("version", "0.1.1"),
-                    "description": claude_manifest.get("description", "BugPilot"),
-                    "author": {"name": "BugPilot"},
-                },
-                ensure_ascii=False,
-                indent=2,
-            )
-            + "\n"
-        ).encode("utf-8")
-        bare_py = ("py" if shutil.which("py") else "python") if is_win else "python3"
-        mm_mcp = (
-            json.dumps(
-                {
-                    "$schema": AGENT_PLUGINS_MCP_SCHEMA,
-                    "mcpServers": {
-                        "bugpilot": {
-                            "type": "stdio",
-                            "command": bare_py,
-                            "args": [str(bridge_script)],
-                        }
-                    },
-                },
-                ensure_ascii=False,
-                indent=2,
-            )
-            + "\n"
-        ).encode("utf-8")
-        skill_bytes = (BUNDLE_ROOT / "skills" / "bugpilot" / "SKILL.md").read_bytes()
-        _write_atomic(plug_dir / "plugin.json", mm_manifest)
-        _write_atomic(plug_dir / "mcp.json", mm_mcp)
-        _write_atomic(plug_dir / "skills" / "bugpilot" / "SKILL.md", skill_bytes)
-        _write_atomic(
-            plug_dir / MINIMAX_MANAGED_FILE,
-            (
-                json.dumps(
-                    {
-                        "owner": "bugpilot",
-                        "files": {
-                            "plugin.json": _sha256(mm_manifest),
-                            "mcp.json": _sha256(mm_mcp),
-                            "skills/bugpilot/SKILL.md": _sha256(skill_bytes),
-                        },
-                    },
-                    indent=2,
-                )
-                + "\n"
-            ).encode("utf-8"),
-        )
-        installed.append(f"minimax-code ({plug_dir})")
-
-    if "qwen-code" in selected:
-        _copy_skill_dir("bugpilot", h / ".qwen" / "skills")
-        _merge_mcp_json(h / ".qwen" / "settings.json", mcp_entry)
-        installed.append(f"qwen-code ({h / '.qwen'})")
-
-    if "trae" in selected:
-        trae_roots = [r for r in (h / ".trae", h / ".trae-cn") if r.is_dir()]
-        if not trae_roots:
-            trae_roots = [h / ".trae"]
-        for tr in trae_roots:
-            _copy_skill_dir("bugpilot", tr / "skills")
-        installed.append(f"trae ({trae_roots[0] / 'skills'})")
-
-    if "opencode" in selected:
-        oc_skills = _opencode_dir(h, is_windows=is_win) / "skills"
-        _copy_skill_dir("bugpilot", oc_skills)
-        installed.append(f"opencode ({oc_skills})")
-
-    if "windsurf" in selected:
-        ws_root = h / ".codeium" / "windsurf"
-        _copy_skill_dir("bugpilot", ws_root / "skills")
-        _merge_mcp_json(ws_root / "mcp_config.json", mcp_entry)
-        installed.append(f"windsurf ({ws_root})")
-
-    if "github-copilot" in selected:
-        _copy_skill_dir("bugpilot", h / ".copilot" / "skills")
-        installed.append(f"github-copilot ({h / '.copilot' / 'skills'})")
-
-    return installed
+    plan = changes or Changes()
+    paths = agent_paths(home or Path.home())
+    python_cmd = sys.executable or ("python" if os.name == "nt" else "python3")
+    entry = {"command": python_cmd, "args": [str(bridge_script)]}
+    result = []
+    if changes is None and bridge_script.parts[-3:] == Path(_BRIDGE).parts:
+        runtime = Runtime(plan, bridge_script.parents[2])
+        if runtime.files:
+            runtime._save(runtime.files, runtime.clients.union(selected))
+    for name in selected:
+        change_agent(plan, name, paths[name], entry)
+        result.append(f"{name} ({paths[name].target})")
+    if changes is None:
+        plan.apply()
+    return result
 
 
 def uninstall_from_agents(
-    selected: list[str], *, home: Path | None = None
+    selected: list[str],
+    *,
+    home: Path | None = None,
+    changes: Changes | None = None,
+    remove_credentials: bool = False,
 ) -> list[str]:
-    h = home or Path.home()
-    is_win = os.name == "nt"
-    is_mac = sys.platform == "darwin"
-    removed: list[str] = []
-    if "antigravity" in selected:
-        if _remove_managed_dir(h / ".gemini" / "config" / "plugins" / "bugpilot"):
-            removed.append("antigravity")
-    if "claude-code" in selected:
-        s_ok = _remove_managed_dir(h / ".claude" / "skills" / "bugpilot")
-        m_ok = _remove_mcp_json(h / ".claude.json")
-        if s_ok or m_ok:
-            removed.append("claude-code")
-    if "claude-desktop" in selected:
-        cd_cfg = _claude_desktop_config(h, is_windows=is_win, is_macos=is_mac)
-        if _remove_mcp_json(cd_cfg):
-            removed.append("claude-desktop")
-    if "codex" in selected:
-        if _remove_managed_dir(h / ".codex" / "skills" / "bugpilot"):
-            removed.append("codex")
-    if "cursor" in selected:
-        s_ok = _remove_managed_dir(h / ".cursor" / "skills" / "bugpilot")
-        m_ok = _remove_mcp_json(h / ".cursor" / "mcp.json")
-        if s_ok or m_ok:
-            removed.append("cursor")
-    if "zcode" in selected:
-        s_ok = _remove_managed_dir(h / ".zcode" / "skills" / "bugpilot")
-        m_ok = _remove_zcode_mcp_json(h / ".zcode" / "cli" / "config.json")
-        if s_ok or m_ok:
-            removed.append("zcode")
-    if "kimi-code" in selected:
-        s1 = _remove_managed_dir(h / ".kimi-code" / "skills" / "bugpilot")
-        s2 = _remove_managed_dir(h / ".kimi" / "skills" / "bugpilot")
-        m_ok = _remove_mcp_json(h / ".kimi-code" / "mcp.json")
-        if s1 or s2 or m_ok:
-            removed.append("kimi-code")
-    if "minimax-code" in selected:
-        if _remove_managed_dir(h / ".minimax" / "plugins" / "bugpilot"):
-            removed.append("minimax-code")
-    if "qwen-code" in selected:
-        s_ok = _remove_managed_dir(h / ".qwen" / "skills" / "bugpilot")
-        m_ok = _remove_mcp_json(h / ".qwen" / "settings.json")
-        if s_ok or m_ok:
-            removed.append("qwen-code")
-    if "trae" in selected:
-        s1 = _remove_managed_dir(h / ".trae" / "skills" / "bugpilot")
-        s2 = _remove_managed_dir(h / ".trae-cn" / "skills" / "bugpilot")
-        if s1 or s2:
-            removed.append("trae")
-    if "opencode" in selected:
-        oc_skills = _opencode_dir(h, is_windows=is_win) / "skills"
-        if _remove_managed_dir(oc_skills / "bugpilot"):
-            removed.append("opencode")
-    if "windsurf" in selected:
-        ws_root = h / ".codeium" / "windsurf"
-        s_ok = _remove_managed_dir(ws_root / "skills" / "bugpilot")
-        m_ok = _remove_mcp_json(ws_root / "mcp_config.json")
-        if s_ok or m_ok:
-            removed.append("windsurf")
-    if "github-copilot" in selected:
-        if _remove_managed_dir(h / ".copilot" / "skills" / "bugpilot"):
-            removed.append("github-copilot")
+    plan = changes or Changes()
+    paths = agent_paths(home or Path.home())
+    cfg = user_config_dir(home)
+    runtime = (
+        Runtime(plan, cfg)
+        if remove_credentials or (cfg / MANAGED_FILE).exists()
+        else None
+    )
+    removed = []
+    for name in selected:
+        tracked = runtime is not None and name in runtime.clients
+        if change_agent(plan, name, paths[name], None, tracked=tracked):
+            removed.append(name)
+    if runtime is not None:
+        runtime.detach(removed, remove_credentials=remove_credentials)
+    if changes is None:
+        plan.apply()
     return removed
+
+
+_BRIDGE = "runtime/bin/bugpilot_mcp_bridge.py"
+_RUNTIME_FILES = {
+    _BRIDGE,
+    "runtime/plugin_server.json",
+    "runtime/tools_catalog.json",
+    "runtime/cert/bugpilot-root-ca.crt",
+    "credentials.json",
+}
+
+
+class Runtime:
+    """One bridge and credential file are shared by all portable clients."""
+
+    def __init__(self, changes: Changes, root: Path) -> None:
+        self.root = root
+        self.plan = changes
+        self.marker = root / MANAGED_FILE
+        self.clients: set[str] = set()
+        self.files: dict[str, bytes] = {}
+        raw = changes.read(self.marker)
+        if raw is not None:
+            data = _object(raw, self.marker)
+            clients = data.get("clients")
+            hashes = data.get("files")
+            if (
+                data.get("owner") != "bugpilot"
+                or data.keys() != {"owner", "clients", "files"}
+                or not isinstance(clients, list)
+                or not all(name in ALL_AGENTS for name in clients)
+                or not isinstance(hashes, dict)
+                or not {"credentials.json", _BRIDGE} <= hashes.keys() <= _RUNTIME_FILES
+            ):
+                raise ValueError(f"无法确认共享配置归属，已保留：{root}")
+            self.clients = set(clients)
+        else:
+            hashes = {}
+        for name in _RUNTIME_FILES:
+            content = changes.read(root / name)
+            if name == "credentials.json" and content is not None:
+                permissions = (root / name).lstat()
+                if permissions.st_nlink != 1:
+                    raise ValueError("共享凭据存在硬链接，请先核对文件")
+                if os.name != "nt" and (
+                    permissions.st_uid != os.getuid() or permissions.st_mode & 0o077
+                ):
+                    raise ValueError(
+                        "共享凭据应归当前用户所有且权限为 0600，请先核对文件权限"
+                    )
+            if content is None and name not in hashes:
+                continue
+            if content is None or _sha256(content) != hashes.get(name):
+                raise ValueError(
+                    f"共享文件无受管记录、已更改或缺失，已保留：{root / name}"
+                )
+            self.files[name] = content
+
+    def credentials(self) -> dict[str, Any]:
+        raw = self.files.get("credentials.json")
+        return _object(raw, self.root / "credentials.json") if raw is not None else {}
+
+    def _save(self, files: dict[str, bytes], clients: set[str]) -> None:
+        for name in sorted(self.files.keys() | files.keys()):
+            self.plan.set(
+                self.root / name, files.get(name), mode=0o600, marker=self.marker
+            )
+        manifest = {
+            "owner": "bugpilot",
+            "clients": sorted(clients),
+            "files": {name: _sha256(data) for name, data in sorted(files.items())},
+        }
+        self.plan.set(self.marker, _json_bytes(manifest) if files else None, mode=0o600)
+
+    def stage(
+        self, url: str, code: str, selected: list[str], *, update_credentials: bool
+    ) -> Path:
+        creds = _json_bytes({"url": url, "code": code})
+        if (
+            self.files
+            and self.files["credentials.json"] != creds
+            and not update_credentials
+        ):
+            raise ValueError(
+                "共享凭据已存在。如需更换，请选中所有已接入的助手并显式使用 --update-credentials。"
+            )
+        files = {"credentials.json": creds}
+        for name in sorted(_RUNTIME_FILES - {"credentials.json"}):
+            src = BUNDLE_ROOT / name.removeprefix("runtime/")
+            if name == _BRIDGE or src.is_file():
+                files[name] = src.read_bytes()
+        if self.clients.difference(selected) and files != self.files:
+            raise ValueError(
+                "其他助手仍使用此桥接器和凭据，请选中所有已接入的助手后再更新。"
+            )
+        self._save(files, self.clients.union(selected))
+        return self.root / _BRIDGE
+
+    def detach(self, removed: list[str], *, remove_credentials: bool) -> None:
+        remaining = self.clients.difference(removed)
+        if remove_credentials:
+            if remaining:
+                raise ValueError("其他助手仍使用共享凭据，请先移除其插件。")
+            self._save({}, set())
+            for name in self.files:
+                for path in (self.root / name).parents:
+                    self.plan.empty_dirs.add(path)
+                    if path == self.root:
+                        break
+        elif removed and self.files:
+            self._save(self.files, remaining)
+
+
+def stage_runtime(cfg_dir: Path, url: str, code: str) -> Path:
+    plan = Changes()
+    bridge = Runtime(plan, cfg_dir).stage(url, code, [], update_credentials=False)
+    plan.apply()
+    return bridge
 
 
 def _read_raw_key_posix(fd: int) -> str:
@@ -696,6 +958,11 @@ def interactive_multiselect(
         and sys.stdout.isatty()
     )
 
+    if can_posix_raw:
+        try:
+            can_posix_raw = os.isatty(sys.stdin.fileno())
+        except OSError:
+            can_posix_raw = False
     if not (can_posix_raw or can_win_raw):
         print(title)
         avail = [a for a in ordered if a in enabled_set]
@@ -703,7 +970,7 @@ def interactive_multiselect(
             tag = "已检测到" if detected.get(agent_id) else "未检测到"
             print(f"  [ ] {idx}. {AGENT_LABELS[agent_id]:16s} ({tag})")
         raw = (
-            input("请输入要安装的序号（逗号分隔，如 1,2；输入 a 全选；q 取消）: ")
+            input("请输入目标序号（逗号分隔，如 1,2；输入 a 全选；q 取消）: ")
             .strip()
             .lower()
         )
@@ -815,11 +1082,17 @@ def interactive_multiselect(
 
 
 def main(argv: list[str] | None = None) -> int:
-    ap = argparse.ArgumentParser(description="安装或移除 BugPilot 跨平台 AI 助手插件")
+    ap = argparse.ArgumentParser(
+        description="安装或移除 BugPilot 跨平台 AI 助手插件", allow_abbrev=False
+    )
     ap.add_argument(
         "--url", default="", help="BugPilot 服务地址（如 https://192.168.1.20:8443）"
     )
-    ap.add_argument("--code", default="", help="个人邀请码（省略则在交互终端隐藏输入）")
+    ap.add_argument(
+        "--code",
+        default="",
+        help="个人邀请码（建议省略，在交互终端隐藏输入或使用 BUGPILOT_CODE）",
+    )
     ap.add_argument(
         "--agent",
         action="append",
@@ -842,99 +1115,119 @@ def main(argv: list[str] | None = None) -> int:
     )
     ap.add_argument("--list", action="store_true", help="仅列出本机检测到的 AI 助手")
     ap.add_argument(
-        "--uninstall", action="store_true", help="移除已安装的 BugPilot 插件与凭据"
+        "--uninstall",
+        action="store_true",
+        help="移除选定的受管插件（默认保留共享凭据）",
     )
     ap.add_argument("--skip-verify", action="store_true", help="跳过在线连通性验证")
     ap.add_argument("--no-input", action="store_true", help="非交互模式")
-    ns = ap.parse_args(argv)
 
-    detected = detect_agents()
+    ap.add_argument(
+        "--remove-credentials",
+        action="store_true",
+        help="在最后一个助手卸载后同时清理受管凭据和桥接器",
+    )
+    ap.add_argument(
+        "--update-credentials",
+        action="store_true",
+        help="明确更换所有已接入助手的共享凭据",
+    )
+    ns = ap.parse_args(argv)
+    try:
+        return _run(ns)
+    except (OSError, ValueError) as exc:
+        print(f"操作失败：{exc}", file=sys.stderr)
+        return 1
+    except (KeyboardInterrupt, EOFError):
+        print("\n已取消操作。", file=sys.stderr)
+        return 130
+
+
+def _run(ns: argparse.Namespace) -> int:
     if ns.list:
-        for name, present in detected.items():
+        for name, present in detect_agents().items():
             mark = "已检测到" if present else "未检测到"
             print(f"  {AGENT_LABELS[name]:16s} ({name:14s}) {mark}")
         return 0
 
+    interactive = not ns.no_input and sys.stdin.isatty() and sys.stdout.isatty()
+    if ns.remove_credentials and (not ns.uninstall or ns.path is not None):
+        raise ValueError("--remove-credentials 只能用于卸载 AI 助手插件。")
+    if ns.update_credentials and (ns.uninstall or ns.path is not None):
+        raise ValueError("--update-credentials 只能用于安装或更新 AI 助手插件。")
+    if not ns.agent and not ns.all_detected and ns.path is None and not interactive:
+        raise ValueError("非交互模式必须指定 --agent、--all 或 --path。")
+    plan = Changes()
     if ns.path is not None:
-        custom_skills = ns.path.expanduser().resolve()
+        custom = ns.path.expanduser().absolute()
+        names = change_skills(plan, custom, uninstall=ns.uninstall)
+        if not ns.agent and not ns.all_detected:
+            plan.apply()
+            if ns.uninstall:
+                msg = str(custom / "bugpilot") if names else "无受管条目"
+                print(f"已从自定义目录清理 BugPilot Skill：{msg}")
+            else:
+                print(f"✓ 已安装 BugPilot Skill 至：{custom / 'bugpilot'}")
+            return 0
+
+    if ns.agent:
+        targets = list(dict.fromkeys(ns.agent))
+    else:
         if ns.uninstall:
-            removed_custom = _remove_managed_dir(custom_skills / "bugpilot")
-            msg = f"{custom_skills / 'bugpilot'}" if removed_custom else "无受管条目"
-            print(f"已从自定义目录清理 BugPilot Skill：{msg}")
-            if not ns.agent and not ns.all_detected:
-                return 0
+            detected = {
+                name: installed(name, paths)
+                for name, paths in agent_paths(Path.home()).items()
+            }
         else:
-            _copy_skill_dir("bugpilot", custom_skills)
-            print(f"✓ 已安装 BugPilot Skill 至：{custom_skills / 'bugpilot'}")
-            if not ns.agent and not ns.all_detected:
+            detected = detect_agents()
+        if ns.all_detected:
+            targets = [name for name, present in detected.items() if present]
+        else:
+            if ns.uninstall and not any(detected.values()):
+                print("当前未检测到已安装的受管 BugPilot 插件条目。")
                 return 0
+            verb = "移除" if ns.uninstall else "接入"
+            picked = interactive_multiselect(
+                f"选择要{verb} BugPilot 插件的 AI 助手", detected
+            )
+            if not picked:
+                print("未勾选任何 AI 助手，未做更改。")
+                return 0
+            targets = picked
 
     cfg_dir = user_config_dir()
-
     if ns.uninstall:
-        targets = list(dict.fromkeys(ns.agent)) if ns.agent else list(ALL_AGENTS)
-        removed = uninstall_from_agents(targets)
-        if not ns.agent and cfg_dir.is_dir():
-            shutil.rmtree(cfg_dir)
+        removed = uninstall_from_agents(
+            targets, changes=plan, remove_credentials=ns.remove_credentials
+        )
+        plan.apply()
         print(
             "已清理 BugPilot 插件配置："
             + ("、".join(removed) if removed else "无已安装项")
         )
         return 0
 
-    if ns.agent:
-        targets = list(dict.fromkeys(ns.agent))
-    elif ns.all_detected or ns.no_input or not sys.stdin.isatty():
-        targets = [k for k, ok in detected.items() if ok]
-    else:
-        try:
-            picked = interactive_multiselect(
-                "选择要接入 BugPilot 插件的 AI 助手", detected
-            )
-        except (KeyboardInterrupt, EOFError):
-            print("\n已取消操作。", file=sys.stderr)
-            return 130
-        if picked is None:
-            return 0
-        if not picked:
-            print(
-                "未勾选任何 AI 助手，未执行安装（请按空格键勾选目标后再按回车确认，或加 --all 一键安装全部）。"
-            )
-            return 0
-        targets = picked
-
-    bundled_meta = {}
-    meta_file = BUNDLE_ROOT / "plugin_server.json"
-    if meta_file.is_file():
-        try:
-            bundled_meta = json.loads(meta_file.read_text(encoding="utf-8"))
-        except ValueError:
-            bundled_meta = {}
-    saved_creds = {}
-    cred_file = cfg_dir / "credentials.json"
-    if cred_file.is_file():
-        try:
-            saved_creds = json.loads(cred_file.read_text(encoding="utf-8"))
-        except ValueError:
-            saved_creds = {}
-
+    if not targets:
+        print("未检测到已安装的 AI 助手，请用 --agent 指定目标。", file=sys.stderr)
+        return 1
+    runtime = Runtime(plan, cfg_dir)
+    meta = BUNDLE_ROOT / "plugin_server.json"
+    bundled = _object(meta.read_bytes(), meta) if meta.is_file() else {}
+    saved = runtime.credentials()
     default_url = (
         ns.url
         or os.environ.get("BUGPILOT_URL", "").strip()
-        or str(saved_creds.get("url") or "").strip()
-        or str(bundled_meta.get("base_url") or "").strip()
+        or str(saved.get("url") or "").strip()
+        or str(bundled.get("base_url") or "").strip()
     )
-    if not ns.url and not ns.no_input and sys.stdin.isatty():
+    if not ns.url and interactive:
         prompt = (
             f"BugPilot 服务地址 [{default_url}]: "
             if default_url
             else "BugPilot 服务地址: "
         )
-        entered = input(prompt).strip()
-        raw_url = entered or default_url
-    else:
-        raw_url = default_url
-    mcp_url = normalize_mcp_url(raw_url)
+        default_url = input(prompt).strip() or default_url
+    mcp_url = normalize_mcp_url(default_url)
     if not mcp_url:
         print(
             "错误：缺少 BugPilot 服务地址（请传 --url 或在交互终端输入）。",
@@ -943,22 +1236,25 @@ def main(argv: list[str] | None = None) -> int:
         return 2
 
     code = ns.code or os.environ.get("BUGPILOT_CODE", "").strip()
-    saved_code = str(saved_creds.get("code") or "").strip()
-    if not code and not ns.no_input and sys.stdin.isatty():
+    # Never send a previously saved invite code to a different endpoint.
+    saved_code = str(saved.get("code") or "") if mcp_url == saved.get("url") else ""
+    if not code and interactive:
         hint = "（直接回车沿用已保存的邀请码）" if saved_code else ""
-        entered_code = getpass.getpass(
-            f"请输入你的 BugPilot 个人邀请码{hint}: "
-        ).strip()
-        code = entered_code or saved_code
-    elif not code:
-        code = saved_code
+        code = getpass.getpass(f"请输入你的 BugPilot 个人邀请码{hint}: ").strip()
+    code = code or saved_code
+    if code and (not code.isascii() or not code.isprintable()):
+        raise ValueError("个人邀请码格式无效，请重新核对")
     if not code:
         print(
             "错误：缺少个人邀请码（请在交互终端输入或通过 BUGPILOT_CODE 传入）。",
             file=sys.stderr,
         )
         return 2
-
+    # Publish the shared client list before any client can reference the bridge.
+    bridge = runtime.stage(
+        mcp_url, code, targets, update_credentials=ns.update_credentials
+    )
+    result = install_to_agents(bridge, targets, changes=plan)
     ca_file = BUNDLE_ROOT / "cert" / "bugpilot-root-ca.crt"
     if not ns.skip_verify:
         ok, msg = verify_connection(
@@ -969,18 +1265,8 @@ def main(argv: list[str] | None = None) -> int:
             return 1
         print(f"✓ {msg}")
 
-    if not targets:
-        print(
-            "未在本机默认目录检测到已安装的 AI 助手，可使用 --agent 指定目标（支持："
-            + "、".join(ALL_AGENTS)
-            + "）。",
-            file=sys.stderr,
-        )
-        return 1
-
-    bridge_path = stage_runtime(cfg_dir, mcp_url, code)
-    installed = install_to_agents(bridge_path, targets)
-    print("✓ 已安装 BugPilot 插件至：" + "、".join(installed))
+    plan.apply()
+    print("✓ 已安装 BugPilot 插件至：" + "、".join(result))
     return 0
 
 

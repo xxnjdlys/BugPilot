@@ -100,7 +100,7 @@
 - [自有局域网域名真证书](docs/INSTALL.md#可选自有局域网域名真证书)：如用户拥有托管在阿里云 DNS 或 Cloudflare DNS 的自有域名，并希望手机与微信扫码免装自签根证书，可指引用户在本人终端运行 `bugpilot domain set`（DNS 凭据由本人隐藏输入，不经助手）。
 - [微信小程序](docs/INSTALL.md#可选微信小程序预览)、[Android](docs/INSTALL.md#可选android-安装包预览) 和 [iOS](docs/INSTALL.md#可选ios-安装包预览)：当 `recommendations.preview_candidates` 命中时（例如 Flutter 同时命中 `android` 与 `ios`），主动告知用户可在项目终端直接运行一次 `bugpilot init`（一站式向导会自动串联未登记的双端绑定、本机密钥库/`debug.keystore`/Apple 描述文件签名识别并一键开启自动构建开关），或单独运行 `bugpilot wechat set` / `bugpilot android set` / `bugpilot ios set`。提醒微信出码会上传，首次向导可能同时开启自动出码和合入。Android 构建命令可联网并读取签名口令；iOS 构建阶段只读访问本机登录钥匙串与描述文件，无线 OTA 安装限局域网 HTTPS 与已注册设备的 Development / Ad Hoc / Enterprise 包。
 - [企业微信与邮箱](docs/INSTALL.md#可选企业微信与企业邮箱通知) 先 `bugpilot notify status`。分别确认两个全局开关，不代发测试消息。
-- [AI 助手插件](docs/INSTALL.md#可选接入外部-ai-助手plugin--skill--mcp) 先 `bugpilot connect list --json` 展示本机已安装的编程/对话助手，获准后运行 `bugpilot connect` 同步插件（其他电脑成员可在网页「设置 → 个人账号」下载跨平台插件包）。
+- [AI 助手插件](docs/INSTALL.md#可选接入外部-ai-助手plugin--skill--mcp) 先 `bugpilot connect list --json` 展示本机已安装的编程/对话助手，获准后在交互终端运行 `bugpilot connect` 勾选目标，脚本须指定已授权的 `--agent` 或 `--path`（其他电脑成员可在网页「设置 → 个人账号」下载跨平台插件包）。
 - [外网](docs/INSTALL.md#可选cloudflare-tunnel--access) 优先复用已有站点。先确认资源、费用和访问策略，再由用户开通并连接。项目开放需单独确认，同时核对 Access 白名单和项目邀请。
 
 ## 7. 交付与恢复
@@ -191,7 +191,9 @@ for relative in ("scripts/install.py", "get-started.md", "docs/INSTALL.md", "src
                  "web/dist/index.html"):
     if not (pkgdir / relative).is_file():
         raise SystemExit("缺少必要文件或版本过旧")
-if "--expect-registration" not in (pkgdir / "src/bugpilot/__main__.py").read_text(encoding="utf-8"):
+cli = pkgdir / "src/bugpilot"
+if not any("--expect-registration" in module.read_text(encoding="utf-8")
+           for module in (cli / "cli/parser.py", cli / "__main__.py") if module.is_file()):
     raise SystemExit("发行包缺少接入能力")
 print(pkgdir)
 ```

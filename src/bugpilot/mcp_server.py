@@ -21,17 +21,19 @@ import binascii
 import ipaddress
 import json
 import os
-from pathlib import Path
 import ssl
 import sys
+from pathlib import Path
 from typing import Annotated, Any, Literal
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlparse
 from urllib.request import (
     HTTPSHandler,
     ProxyHandler,
-    Request as UrlRequest,
     build_opener,
+)
+from urllib.request import (
+    Request as UrlRequest,
 )
 
 from fastapi import BackgroundTasks, HTTPException, Request
@@ -886,14 +888,9 @@ def _inject_local_attachment(params: dict[str, Any]) -> dict[str, Any] | str:
 
 
 def _normalize_mcp_url(raw_url: str) -> str:
-    cleaned = raw_url.strip().rstrip("/")
-    if not cleaned:
-        return f"http://127.0.0.1:{db.api_port()}/api/mcp"
-    if cleaned.endswith("/api/mcp"):
-        return cleaned
-    if cleaned.endswith("/api"):
-        return f"{cleaned}/mcp"
-    return f"{cleaned}/api/mcp"
+    from .plugin_assets.bin.install_plugin import normalize_mcp_url
+
+    return normalize_mcp_url(raw_url) or f"http://127.0.0.1:{db.api_port()}/api/mcp"
 
 
 def run_stdio(
@@ -910,6 +907,12 @@ def run_stdio(
 
     resolved_url = _normalize_mcp_url(url or os.getenv("BUGPILOT_URL", ""))
     explicit_code = (code or os.getenv("BUGPILOT_CODE", "")).strip()
+    if explicit_code and (
+        not explicit_code.isascii() or not explicit_code.isprintable()
+    ):
+        raise ValueError("个人邀请码格式无效，请重新核对")
+    # 仅向受管服务的精确地址提供管理员码，其他回环服务必须自行指定凭据。
+    managed_endpoint = resolved_url == _normalize_mcp_url("")
     ca_path_raw = (ca_cert or os.getenv("BUGPILOT_CA_CERT", "")).strip()
     ssl_ctx: ssl.SSLContext | None = None
     if resolved_url.startswith("https://"):
@@ -925,7 +928,7 @@ def run_stdio(
         nonlocal cached_code
         if explicit_code:
             return explicit_code
-        if (not cached_code or refresh) and _is_loopback_url(resolved_url):
+        if (not cached_code or refresh) and managed_endpoint:
             cached_code = _local_admin_code()
         return cached_code
 
@@ -941,7 +944,7 @@ def run_stdio(
         if not token:
             hint = (
                 '本机尚未初始化管理员邀请码，请先在本机终端运行 `"$HOME/.local/bin/bugpilot" admin-code`。'
-                if _is_loopback_url(resolved_url)
+                if managed_endpoint
                 else "未配置个人邀请码（BUGPILOT_CODE），请先配置后再调用 BugPilot 工具。"
             )
             return _rpc_result(req_id, _tool_output(hint, is_error=True))
@@ -964,9 +967,9 @@ def run_stdio(
                 headers={
                     "Content-Type": "application/json",
                     "Accept": "application/json",
-                    "Authorization": f"Bearer {token}",
                 },
             )
+            req.add_unredirected_header("Authorization", f"Bearer {token}")
             try:
                 with opener.open(req, timeout=30) as resp:
                     return json.loads(resp.read().decode("utf-8"))
@@ -975,41 +978,26 @@ def run_stdio(
                     exc.code == 401
                     and attempt == 0
                     and not explicit_code
-                    and _is_loopback_url(resolved_url)
+                    and managed_endpoint
                 ):
                     refreshed = current_code(refresh=True)
                     if refreshed and refreshed != token:
                         token = refreshed
                         continue
-                detail = ""
-                try:
-                    err_json = json.loads(exc.read().decode("utf-8"))
-                    if isinstance(err_json, dict):
-                        detail = str(err_json.get("detail") or "")
-                except Exception:
-                    detail = ""
-                msg = detail or f"HTTP {exc.code}"
-                return _rpc_result(
-                    req_id,
-                    _tool_output(f"BugPilot 服务拒绝请求（{msg}）", is_error=True),
-                )
-            except (URLError, TimeoutError, OSError) as exc:
-                reason = getattr(exc, "reason", exc)
-                if _is_loopback_url(resolved_url):
-                    return _rpc_result(
-                        req_id,
-                        _tool_output(
-                            f"无法连接本机 BugPilot 服务（{resolved_url}：{reason}），请确认服务已启动（可运行 bugpilot start 或 bugpilot doctor）。",
-                            is_error=True,
-                        ),
-                    )
                 return _rpc_result(
                     req_id,
                     _tool_output(
-                        f"无法连接远程 BugPilot 服务（{resolved_url}：{reason}），请检查网络与局域网根证书信任状态。",
+                        f"BugPilot 服务拒绝请求（HTTP {exc.code}），请核对地址、权限和邀请码。",
                         is_error=True,
                     ),
                 )
+            except (URLError, TimeoutError, OSError, ValueError):
+                message = (
+                    "无法连接本机 BugPilot 服务，请运行 bugpilot doctor 检查服务状态。"
+                    if _is_loopback_url(resolved_url)
+                    else "无法连接远程 BugPilot 服务，请检查网络和证书信任状态。"
+                )
+                return _rpc_result(req_id, _tool_output(message, is_error=True))
         return _rpc_result(req_id, _tool_output("调用失败", is_error=True))
 
     def process_one(msg: Any) -> dict[str, Any] | None:

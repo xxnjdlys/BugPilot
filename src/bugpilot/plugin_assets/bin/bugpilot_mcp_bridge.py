@@ -20,6 +20,7 @@ import json
 import os
 from pathlib import Path
 import ssl
+import stat
 import sys
 from typing import Any
 from urllib.error import HTTPError, URLError
@@ -57,11 +58,55 @@ def normalize_mcp_url(raw: str) -> str:
     cleaned = raw.strip().rstrip("/")
     if not cleaned:
         return ""
+    try:
+        parsed = urlparse(cleaned)
+        valid = (
+            parsed.hostname
+            and parsed.username is None
+            and parsed.port != 0
+            and not (parsed.query or parsed.fragment or parsed.params)
+            and not any(
+                c.isspace() or not c.isprintable() or c in "?#\\" for c in cleaned
+            )
+            and (
+                cleaned.startswith("https://")
+                or (
+                    cleaned.startswith("http://")
+                    and parsed.hostname in {"localhost", "127.0.0.1", "::1"}
+                )
+            )
+        )
+    except ValueError:
+        valid = False
+    if not valid:
+        raise ValueError(
+            "服务地址须使用 HTTPS（本机回环可用 HTTP），不可带凭据、查询参数或片段"
+        )
     if cleaned.endswith("/api/mcp"):
         return cleaned
     if cleaned.endswith("/api"):
         return f"{cleaned}/mcp"
     return f"{cleaned}/api/mcp"
+
+
+def _credentials(path: Path) -> dict[str, Any]:
+    try:
+        info = path.lstat()
+        if (
+            not stat.S_ISREG(info.st_mode)
+            or info.st_nlink != 1
+            or (
+                os.name != "nt" and (info.st_uid != os.getuid() or info.st_mode & 0o077)
+            )
+        ):
+            return {}
+        with path.open("r", encoding="utf-8") as stream:
+            if not os.path.samestat(info, os.fstat(stream.fileno())):
+                return {}
+            data = json.load(stream)
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return {}
 
 
 def resolve_settings(
@@ -72,7 +117,7 @@ def resolve_settings(
         if cli_config
         else (user_config_dir() / "credentials.json")
     )
-    saved = _read_json_dict(cfg_path)
+    saved = _credentials(cfg_path)
     bundled = _read_json_dict(BUNDLE_ROOT / "plugin_server.json")
 
     raw_url = (
@@ -81,11 +126,16 @@ def resolve_settings(
         or str(saved.get("url") or "").strip()
         or str(bundled.get("base_url") or bundled.get("url") or "").strip()
     )
-    code = (
-        cli_code
-        or os.environ.get("BUGPILOT_CODE", "").strip()
-        or str(saved.get("code") or "").strip()
-    )
+    endpoint = normalize_mcp_url(raw_url)
+    code = cli_code or os.environ.get("BUGPILOT_CODE", "").strip()
+    if (
+        not code
+        and endpoint
+        and endpoint == normalize_mcp_url(str(saved.get("url") or ""))
+    ):
+        code = str(saved.get("code") or "").strip()
+    if code and (not code.isascii() or not code.isprintable()):
+        raise ValueError("个人邀请码格式无效，请重新核对")
 
     ca_candidates: list[Path] = []
     for raw_ca in (
@@ -100,7 +150,7 @@ def resolve_settings(
         user_config_dir() / "runtime" / "cert" / "bugpilot-root-ca.crt"
     )
     ca_file = next((p for p in ca_candidates if p.is_file()), None)
-    return normalize_mcp_url(raw_url), code, ca_file
+    return endpoint, code, ca_file
 
 
 def _bypass_proxy(url: str) -> bool:
@@ -207,9 +257,9 @@ def run_bridge(
             headers={
                 "Content-Type": "application/json",
                 "Accept": "application/json",
-                "Authorization": f"Bearer {code}",
             },
         )
+        req.add_unredirected_header("Authorization", f"Bearer {code}")
         with opener.open(req, timeout=30) as resp:
             return json.loads(resp.read().decode("utf-8"))
 
@@ -256,14 +306,21 @@ def run_bridge(
                     "serverInfo": {"name": "bugpilot", "version": server_version},
                     "instructions": (
                         "BugPilot 跨平台协同插件。提报或上传截图前请确认已脱敏；"
-                        "执行 close 或 reopen 前请先调用 bugpilot_get_bug 读取 acceptance_run_id。"
+                        "发布、关闭或打回前先用 bugpilot_get_bug 核对修复与目标，原样回传 preview.revision 到 expected_revision。关闭或打回还需传 preview.acceptance_run_id 到 expected_run_id（包括 null）。冲突后请用户重新确认。"
                     ),
                 },
             )
         if method == "ping":
             return _rpc_result(req_id, {})
 
-        mcp_url, code, ca_file = resolve_settings(cli_url, cli_code, cli_ca, cli_config)
+        try:
+            mcp_url, code, ca_file = resolve_settings(
+                cli_url, cli_code, cli_ca, cli_config
+            )
+        except ValueError as exc:
+            if method == "tools/list":
+                return _rpc_result(req_id, {"tools": _load_bundled_tools()})
+            return _rpc_result(req_id, _tool_error(str(exc)))
         if method == "tools/list":
             if mcp_url and code:
                 try:
@@ -314,25 +371,17 @@ def run_bridge(
                     },
                 )
             except HTTPError as exc:
-                detail = ""
-                try:
-                    err_obj = json.loads(exc.read().decode("utf-8"))
-                    if isinstance(err_obj, dict):
-                        detail = str(err_obj.get("detail") or "")
-                except Exception:
-                    detail = ""
                 return _rpc_result(
                     req_id,
                     _tool_error(
-                        f"BugPilot 服务拒绝请求（{detail or f'HTTP {exc.code}'}）"
+                        f"BugPilot 服务拒绝请求（HTTP {exc.code}），请核对地址、权限和邀请码。"
                     ),
                 )
-            except (URLError, TimeoutError, OSError) as exc:
-                reason = getattr(exc, "reason", exc)
+            except (URLError, TimeoutError, OSError, ValueError):
                 return _rpc_result(
                     req_id,
                     _tool_error(
-                        f"无法连接 BugPilot 服务（{mcp_url}：{reason}），请检查网络连接、服务状态及证书配置。"
+                        "无法连接 BugPilot 服务，请检查网络连接、服务状态及证书配置。"
                     ),
                 )
         return _rpc_error(req_id, -32601, f"不支持的方法：{method}")

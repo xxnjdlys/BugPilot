@@ -6,7 +6,7 @@
   "logo": "assets/logo.svg",
   "suggestedPrompts": [
     "列出 BugPilot 当前所有项目及待处理、待复测的问题",
-    "把刚才发现的报错提报到 BugPilot，并立即唤醒后台自动修复",
+    "把刚才发现的报错提报到 BugPilot，并在有权限时请求后台修复",
     "查看最新已修改问题的根因分析、提交记录和手机直装链接"
   ]
 }
