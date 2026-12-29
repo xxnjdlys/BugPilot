@@ -1371,6 +1371,149 @@ def sync_domain_dns(root, wrapper, new_ip):
         print(f"{exc} Run `bugpilot domain sync-dns` later.", file=sys.stderr)
 
 
+# Mirrors `src/bugpilot/preview.py::_BIND_LAN_IP_RE` (kept stdlib-only here).
+_PREVIEW_BIND_IP_RE = re.compile(
+    r"^\s*bind\s+127\.0\.0\.1\s+([0-9]+\.[0-9]+\.[0-9]+\.[0-9]+)\b",
+    re.MULTILINE,
+)
+
+
+def _preview_base(user):
+    raw = os.environ.get("BUGPILOT_PREVIEWS") or str(user / ".bugpilot" / "previews")
+    return Path(raw).expanduser()
+
+
+def _preview_root(user):
+    return _preview_base(user) / "active"
+
+
+def _read_preview_control_bytes(user, filename):
+    base = _preview_base(user)
+    active = base / "active"
+    control = active / "control"
+    target = control / filename
+    for directory in (base, active, control):
+        try:
+            info = directory.lstat()
+        except OSError:
+            return None
+        if stat.S_ISLNK(info.st_mode) or not stat.S_ISDIR(info.st_mode):
+            return None
+    try:
+        info = target.lstat()
+    except OSError:
+        return None
+    if stat.S_ISLNK(info.st_mode) or not stat.S_ISREG(info.st_mode):
+        return None
+    try:
+        fd = os.open(target, os.O_RDONLY | os.O_NOFOLLOW)
+    except OSError:
+        return None
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            return None
+        with os.fdopen(fd, "rb") as handle:
+            fd = -1
+            return handle.read()
+    except OSError:
+        return None
+    finally:
+        if fd >= 0:
+            os.close(fd)
+
+
+def _active_preview_state(user):
+    raw = _read_preview_control_bytes(user, "state.json")
+    if raw is None:
+        return None
+    try:
+        value = json.loads(raw)
+    except ValueError:
+        return None
+    if not isinstance(value, dict):
+        return None
+    if value.get("status") not in {"starting", "ready"}:
+        return None
+    return value
+
+
+def _active_preview_lan_ip(user, active):
+    raw = str(active.get("lan_ip") or "").strip()
+    if raw:
+        return raw
+    raw_caddy = _read_preview_control_bytes(user, "Caddyfile")
+    if raw_caddy is None:
+        return ""
+    text = raw_caddy.decode("utf-8", errors="replace")
+    match = _PREVIEW_BIND_IP_RE.search(text)
+    return match.group(1) if match else ""
+
+
+def _preview_needs_rebind(user, expected_ip):
+    if not expected_ip:
+        return False
+    active = _active_preview_state(user)
+    if not active or str(active.get("access") or "") == "loopback":
+        return False
+    bound = _active_preview_lan_ip(user, active)
+    return bool(bound and bound != expected_ip)
+
+
+def stop_preview(root, release, user):
+    """Best-effort: stop an active isolated/static web preview using the managed release."""
+    if _active_preview_state(user) is None or release is None:
+        return
+    venv = release / ".venv"
+    bindir = venv / "bin"
+    cfg = venv / "pyvenv.cfg"
+    python = bindir / "python"
+    if (
+        venv.is_symlink()
+        or not venv.is_dir()
+        or bindir.is_symlink()
+        or not bindir.is_dir()
+        or cfg.is_symlink()
+        or not cfg.is_file()
+        or not python.is_file()
+        or not os.access(python, os.X_OK)
+    ):
+        return
+    env = {
+        **os.environ,
+        "BUGPILOT_HOME": str(root),
+        "BUGPILOT_WEB": str(release / "web/dist"),
+        "PYTHONPATH": str(release / "src"),
+        "PYTHONNOUSERSITE": "1",
+    }
+    try:
+        checked(
+            [python, "-P", "-m", "bugpilot", "preview-stop"],
+            "Could not stop active web preview",
+            env=env,
+            timeout=30,
+        )
+    except InstallError as exc:
+        print(f"{exc}", file=sys.stderr)
+
+
+def rebind_preview(user, wrapper, new_ip=""):
+    """Best-effort: rebind an active LAN web/static preview whose binding went stale."""
+    active = _active_preview_state(user)
+    if active is None or str(active.get("access") or "") == "loopback":
+        return
+    cmd = [wrapper, "preview-rebind"]
+    if new_ip:
+        cmd.extend(["--ip", new_ip])
+    try:
+        checked(
+            cmd,
+            "Could not rebind active web preview",
+            timeout=30,
+        )
+    except InstallError as exc:
+        print(f"{exc}", file=sys.stderr)
+
+
 def refresh_qr(wrapper):
     """Project QR codes embed the LAN link; the installed CLI redraws them."""
     try:
@@ -1583,12 +1726,12 @@ def main(argv=None):
         if not (root / ".installed-by-bugpilot").is_file():
             raise InstallError(f"No managed installation at {root}.")
         with installation_lock(root):
+            release = current_release(root)
+            snapshots = owned_files(release, targets if starting else service_targets)
             if not starting:
                 stop_wechat(root)
                 stop_android(root)
                 stop_ios(root)
-            release = current_release(root)
-            snapshots = owned_files(release, targets if starting else service_targets)
             if starting and (
                 targets.keys() - snapshots.keys()
                 or not all(
@@ -1625,10 +1768,16 @@ def main(argv=None):
                         lan_port=lan_port,
                         api_port=api_port,
                     )
+            bound = exported(release, "BUGPILOT_LAN_IP") if starting else None
             if args.action == "rebind" and not moved:
+                if (
+                    bound
+                    and address_assigned(bound)
+                    and _preview_needs_rebind(user, bound)
+                ):
+                    rebind_preview(user, wrapper, bound)
                 # The scheduled job calls this every minute: stay quiet while offline.
                 return
-            bound = exported(release, "BUGPILOT_LAN_IP") if starting else None
             if starting and not moved:
                 if bound and not address_assigned(bound):
                     print(
@@ -1638,19 +1787,32 @@ def main(argv=None):
             agents = LaunchAgents(plists)
             loaded = agents.loaded(snapshots)
             if starting:
+                raw_ip = (
+                    bound
+                    if bound is not None
+                    else os.environ.get("BUGPILOT_LAN_IP") or ""
+                )
+                active_ip = moved or lan_ipv4(raw_ip)
                 start_services(
                     agents,
                     loaded,
                     root / CADDY_CERT,
-                    moved or lan_ipv4(os.environ.get("BUGPILOT_LAN_IP") or bound or ""),
+                    active_ip,
                     restart=args.action != "start" or bool(moved),
                     lan_port=lan_port,
                     api_port=api_port,
                     external_port=external_port,
                 )
+                if active_ip and (
+                    moved
+                    or args.action == "restart"
+                    or _preview_needs_rebind(user, active_ip)
+                ):
+                    rebind_preview(user, wrapper, active_ip)
             else:
                 for label in reversed(loaded):
                     agents.stop(label)
+                stop_preview(root, release, user)
                 if args.action == "uninstall-services":
                     for key in snapshots:
                         service_targets[key].unlink()

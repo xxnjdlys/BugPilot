@@ -541,8 +541,11 @@ def parser(*, json_errors=False) -> argparse.ArgumentParser:
     cmds.add_parser("wechat-worker", help=argparse.SUPPRESS)
     cmds.add_parser("android-worker", help=argparse.SUPPRESS)
     cmds.add_parser("ios-worker", help=argparse.SUPPRESS)
-    # 安装器重绑局域网地址后调用：局域网二维码内嵌该地址。
+    # 安装器重绑局域网地址或停止服务后调用：刷新二维码、同步/停止活跃网页预览。
     cmds.add_parser("refresh-qr", help=argparse.SUPPRESS)
+    cmds.add_parser("preview-stop", help=argparse.SUPPRESS)
+    preview_rebind = cmds.add_parser("preview-rebind", help=argparse.SUPPRESS)
+    preview_rebind.add_argument("--ip", default="", help=argparse.SUPPRESS)
 
     from .previews import android as android_preview
     from .previews import ios as ios_preview
@@ -9013,6 +9016,22 @@ def main(argv: list[str] | None = None) -> int:
             return 1
         elif args.cmd == "refresh-qr":
             refresh_qr_codes()
+        elif args.cmd == "preview-stop":
+            from .preview import stop as stop_active_preview
+            from .previews.shared import PreviewError
+
+            try:
+                stop_active_preview()
+            except PreviewError as exc:
+                raise RuntimeError(str(exc)) from None
+        elif args.cmd == "preview-rebind":
+            from .preview import rebind_lan
+            from .previews.shared import PreviewError
+
+            try:
+                rebind_lan(args.ip)
+            except PreviewError as exc:
+                raise RuntimeError(str(exc)) from None
         elif args.cmd == "admin-code":
             return _rotate_admin_code(ui)
         elif args.cmd == "admin":
@@ -9233,9 +9252,22 @@ def main(argv: list[str] | None = None) -> int:
                 pid = info.id
             elif args.project:
                 raise ValueError("--project 不能与全局调度选项一起使用")
-            if args.scheduled and binding_stale():
-                # 换网后由每分钟的定时任务重绑；失败不影响本轮扫描。
-                service_command("rebind")
+            if args.scheduled:
+                if binding_stale():
+                    # 换网后由每分钟的定时任务重绑；失败不影响本轮扫描。
+                    service_command("rebind")
+                else:
+                    # 主服务在线时也自愈 IP/域名/证书/进程漂移的活跃局域网网页预览；失败不影响本轮扫描。
+                    try:
+                        from . import preview
+
+                        if preview.lan_binding_stale():
+                            preview.rebind_lan()
+                    except Exception as exc:
+                        print(
+                            f"BugPilot: 无法重绑活跃网页预览：{exc}",
+                            file=sys.stderr,
+                        )
             if args.scheduled or not ui.raw_tty:
                 results = run(pid, args.scheduled)
             else:

@@ -519,8 +519,8 @@ class TestRepair(unittest.TestCase):
             result = self.run_repair(round=2)
         self.assertEqual((result["result"], result["error"]), ("more", ""))
 
-    def test_failed_agent_run_is_reported_only_when_it_left_nothing_behind(self):
-        self.add_repo()
+    def test_failed_agent_run_never_commits_partial_worktree_edits(self):
+        root = self.add_repo()
         outcomes = {
             "crashed": AgentResult(error="crashed", detail="退出码 1"),
             "timeout": AgentResult(error="timeout", detail="超过 1800 秒"),
@@ -534,19 +534,115 @@ class TestRepair(unittest.TestCase):
                     self.stages.clear()
                     with self.agent(edits, outcome=outcome):
                         result = self.run_repair(round=rounds)
+                    self.assertEqual(result["result"], "manual", result)
+                    self.assertEqual(result["commits"], [])
+                    self.assertEqual(
+                        git(root, "rev-parse", f"bugpilot/bug-1-{rounds}"),
+                        self.original["alpha"],
+                    )
+                    expected = {
+                        "crashed": "Agent 未能完成：退出码 1",
+                        "timeout": "Agent 未能完成：运行超过 1800 秒后被终止",
+                        "no_report": "Agent 没有调用 bugpilot_report 提交报告",
+                    }[kind]
                     if edits:
-                        self.assertEqual(result["result"], "modified", result)
-                        self.assertEqual(len(result["commits"]), 1)
+                        self.assertEqual(
+                            result["error"],
+                            f"{expected}；工作树中的未完成改动未提交，请人工查看修复分支或重试",
+                        )
+                        worktree = self.trees / f"T-{rounds}" / "alpha"
+                        self.assertEqual(
+                            (worktree / "value.py").read_text(), "value = 2\n"
+                        )
                     else:
-                        self.assertEqual(result["result"], "manual")
-                        expected = {
-                            "crashed": "Agent 未能完成：退出码 1",
-                            "timeout": "Agent 未能完成：运行超过 1800 秒后被终止",
-                            "no_report": "Agent 没有调用 bugpilot_report 提交报告",
-                        }[kind]
                         self.assertEqual(result["error"], expected)
-                        self.assertEqual(result["analysis"], "Agent 未返回有效报告")
-                        self.assertNotIn("commit", self.stages)
+                    self.assertEqual(result["analysis"], "Agent 未返回有效报告")
+                    self.assertNotIn("commit", self.stages)
+
+    def test_invalid_report_never_commits_worktree_edits(self):
+        root = self.add_repo()
+        self.stages.clear()
+        with self.agent(
+            {"alpha": {"value.py": "value = 2\n"}},
+            report={"status": "modified", "summary": "API_KEY=sk-abcdefghijklmnop"},
+        ):
+            result = self.run_repair(round=1)
+        self.assertEqual(result["result"], "manual", result)
+        self.assertEqual(result["commits"], [])
+        self.assertEqual(result["analysis"], "Agent 未返回有效报告")
+        self.assertEqual(
+            result["error"],
+            "Agent 未返回有效报告；工作树中的改动未提交，请人工查看修复分支",
+        )
+        self.assertNotIn("sk-abcdefghijklmnop", str(result))
+        self.assertEqual(
+            git(root, "rev-parse", "bugpilot/bug-1-1"), self.original["alpha"]
+        )
+        self.assertEqual(
+            (self.trees / "T-1" / "alpha" / "value.py").read_text(), "value = 2\n"
+        )
+        self.assertNotIn("commit", self.stages)
+
+    def test_failed_agent_run_rolls_back_self_commit_and_keeps_real_failure_over_dirty_files(
+        self,
+    ):
+        alpha = self.add_repo("alpha")
+        beta = self.add_repo("beta")
+
+        def invoke(runtime, session, images, prompt, *, task, log=None):
+            # alpha has sensitive file + symlink (would raise in _changes);
+            # beta has an Agent self-commit that must be soft-reset back to baseline.
+            alpha_wt = task[0] / "alpha"
+            (alpha_wt / "package.json").write_text('{"name":"x"}\n', encoding="utf-8")
+            (alpha_wt / "dangling").symlink_to("nonexistent")
+            beta_wt = task[0] / "beta"
+            (beta_wt / "value.py").write_text("value = 2\n", encoding="utf-8")
+            git(beta_wt, "add", "value.py")
+            git(beta_wt, "commit", "-qm", "Agent partial commit")
+            return AgentResult(error="timeout", detail="超过 1800 秒", stats=STATS)
+
+        self.stages.clear()
+        with patch.object(repair_module.pi_agent, "invoke", invoke):
+            result = self.run_repair(round=1)
+        self.assertEqual(result["result"], "manual", result)
+        self.assertEqual(result["commits"], [])
+        self.assertEqual(
+            result["error"],
+            "Agent 未能完成：运行超过 1800 秒后被终止；工作树中的未完成改动未提交，请人工查看修复分支或重试",
+        )
+        self.assertEqual(
+            git(alpha, "rev-parse", "bugpilot/bug-1-1"), self.original["alpha"]
+        )
+        self.assertEqual(
+            git(beta, "rev-parse", "bugpilot/bug-1-1"), self.original["beta"]
+        )
+        self.assertEqual(
+            (self.trees / "T-1" / "beta" / "value.py").read_text(), "value = 2\n"
+        )
+        self.assertNotIn("commit", self.stages)
+
+    def test_failed_agent_detail_redacts_secrets_and_handles_unknown_error(self):
+        self.add_repo()
+        secret_outcome = AgentResult(
+            error="crashed",
+            detail="401 Unauthorized: Bearer sk-abcdefghijklmnop",
+        )
+        with self.agent(None, outcome=secret_outcome):
+            res_secret = self.run_repair(round=1)
+        self.assertEqual(res_secret["result"], "manual")
+        self.assertNotIn("sk-abcdefghijklmnop", str(res_secret))
+        self.assertIn("已脱敏", res_secret["error"])
+
+        unknown_outcome = AgentResult(error="unexpected_code")
+        with self.agent(
+            {"alpha": {"value.py": "value = 2\n"}}, outcome=unknown_outcome
+        ):
+            res_unknown = self.run_repair(round=2)
+        self.assertEqual(res_unknown["result"], "manual")
+        self.assertEqual(
+            res_unknown["error"],
+            "Agent 未能完成：unexpected_code；工作树中的未完成改动未提交，请人工查看修复分支或重试",
+        )
 
     def test_report_arguments_are_validated_before_they_count(self):
         self.add_repo()

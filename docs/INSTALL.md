@@ -113,7 +113,7 @@ python3.13 scripts/install.py
 
 初装时仅限本机的服务会保留此设置。需要开放时，先确认所选私有 IPv4 属于本机及网络可信，经授权按[升级流程](#升级恢复和停用)在预演与正式命令中都加 `--lan-ip <本机私有 IPv4>`。复查绑定和证书，再用同网设备验证实际链接。
 
-绑定的地址离开本机后（切换 Wi-Fi 或 DHCP 换址），安装器自动重绑：`bugpilot start`、`bugpilot restart` 和每分钟的定时任务都会检查原地址是否仍在网卡上，失效时重新探测私有 IPv4，经 `caddy validate` 后改写包装脚本和数据根的 `caddy/Caddyfile`，重启 Caddy 与两个后端，并重画局域网二维码。仍有效的地址不会被改写（多网卡下用 `--lan-ip` 选定的地址保留），仅回环的安装也不会因此开放局域网。本机暂时没有私有 IPv4 时保持现状，`bugpilot doctor` 会指出绑定失效，联网后自动重试。
+绑定的地址离开本机后（切换 Wi-Fi 或 DHCP 换址），安装器自动重绑：`bugpilot start`、`bugpilot restart` 和每分钟的定时任务都会检查原地址是否仍在网卡上，失效时重新探测私有 IPv4，经 `caddy validate` 后改写包装脚本和数据根的 `caddy/Caddyfile`，重启 Caddy 与两个后端，并重画局域网二维码，同时重绑陈旧的活跃局域网网页/静态预览（定时任务也会在主服务在线时自愈 IP、域名、证书或进程漂移的活跃局域网预览）。仍有效的地址不会被改写（多网卡下用 `--lan-ip` 选定的地址保留），仅回环的安装也不会因此开放局域网。本机暂时没有私有 IPv4 时保持现状，`bugpilot doctor` 会指出绑定失效，联网后自动重试。
 
 Caddy 首次成功启动后生成公开 CA 证书：
 
@@ -163,8 +163,21 @@ bugpilot domain remove
 - **最小权限凭据**（仅保存在本机 0600 权限的 `domain.toml`，绝不写入业务仓库）：
   - **阿里云 DNS**：使用仅授予该单域名 `alidns` 记录读写权限的 RAM 子账号 AccessKey（勿用主账号密钥）。
   - **Cloudflare DNS**：使用仅授予目标域名 `Zone → DNS → Edit` 单一权限的 API Token（自动设灰云 DNS-Only）。
-- **自动维护**：证书到期前 30 天内由后台定时任务静默续期并重载 Caddy；Mac 切换 Wi-Fi 或 DHCP 换址触发局域网自动重绑时，会自动执行 `bugpilot domain sync-dns` 同步新的私有 IPv4。
-- **路由器排查**：若签发成功但局域网内设备长时间解析不到私有 IP，通常是路由器开启了「DNS 重绑定保护（DNS Rebind Protection）」，请在路由器白名单中放行该域名或调整为局域网 DNS 解析。
+- **自动维护**：证书到期前 30 天内由后台定时任务静默续期并重载 Caddy；Mac 切换 Wi-Fi 或 DHCP 换址触发局域网自动重绑时，会自动执行 `bugpilot domain sync-dns` 同步新的私有 IPv4（解析生效受对应 DNS 服务商的记录 TTL 与客户端本地缓存影响）。
+- **路由器 DNS 重绑定保护**：若签发成功但局域网内设备长时间解析不到私有 IP，通常是路由器开启了「DNS 重绑定保护（DNS Rebind Protection）」，请在路由器白名单中放行该域名或调整为局域网 DNS 解析。
+
+### 局域网连通性排查
+
+同一局域网内个别设备可上外网但访问宿主机超时（`ERR_CONNECTION_TIMED_OUT`）时，可按以下顺序跨端排查（`<端口>` 默认为 `8443`）：
+
+1. **区分代理 / VPN 与底层网络**：在客户端终端分别执行绕过代理与走默认环境的健康检查（未配置自有域名时，须先按上文信任根证书，或为 `curl` 加上 `--cacert <root.crt>`）：
+   - macOS / Linux：`curl --noproxy '*' -i https://<域名或IP>:<端口>/healthz` 与 `curl -i https://<域名或IP>:<端口>/healthz`
+   - Windows：`curl.exe --noproxy "*" -i https://<域名或IP>:<端口>/healthz` 与 `curl.exe -i https://<域名或IP>:<端口>/healthz`
+   - 绕过代理返回 `200` 而默认超时，属于系统代理 / VPN 未绕过私网段或局域网域名；两者均返回 `200` 但浏览器打不开，通常为浏览器代理扩展或安全 DNS（DoH）所致。
+2. **核对同一二层网络与无线隔离**：在宿主机与客户端分别运行 `arp -a`（Linux 可用 `ip neigh`）核对默认网关 MAC 是否一致，排除多台独立路由器撞用相同私网段；确认客户端未连接**访客 Wi-Fi**，路由器未开启 **AP / 客户端隔离**，且客户端（含手机）未禁止访问本地网络。若老旧无线网卡在 WPA3 / 新协议频段下出现异常丢包，可改用 WPA2/WPA3 混合加密或切换至兼容频段测试。
+3. **核对端口可达性、防火墙与路由**：测试 ICMP 与 TCP 连通性（macOS / Linux：`nc -vz <宿主机IP> <端口>`、`netstat -rn` / `ip route`；Windows：`Test-NetConnection <宿主机IP> -Port <端口>`、`route print`）。ARP 可见宿主机 MAC 但端口超时，多为宿主机或客户端防火墙/安全软件拦截（Windows 需确认该 Wi-Fi 网络配置文件为「专用网络」）；ARP 无记录时排查虚拟网卡或 VPN 路由冲突。
+4. **刷新客户端 DNS 缓存**：使用自有局域网域名且宿主机刚换 IP 后，如仍指向旧地址可清理客户端 DNS 缓存（macOS：`sudo dscacheutil -flushcache; sudo killall -HUP mDNSResponder`；Linux：`resolvectl flush-caches`；Windows：`ipconfig /flushdns`；手机端可重连 Wi-Fi 或开关飞行模式），并确认访问地址完整包含 `https://` 与 `:<端口>`。
+5. **跨宽带 / 跨独立路由器协作**：若宿主机与成员处于未互通子网或不同宽带下，局域网直连在物理上不可达，请在「项目设置」开启外网访问并改走 [Cloudflare Tunnel + Access](#可选cloudflare-tunnel--access)。
 
 ## BugPilot 自身修复预览
 
@@ -363,10 +376,10 @@ ingress:
 | --- | --- |
 | `bugpilot start` | 加载尚未启动的本机服务 |
 | `bugpilot restart` | 重启两端后端和 Caddy，保留已加载的定时任务 |
-| `bugpilot stop` | 停止本次登录会话的四个核心服务，保留登录启动定义 |
-| `python3.13 scripts/install.py uninstall-services` | 停止并移除四个服务，保留 CLI 和数据。再次安装可恢复 |
+| `bugpilot stop` | 停止本次登录会话的四个核心服务及活跃网页/静态预览，保留登录启动定义 |
+| `python3.13 scripts/install.py uninstall-services` | 停止并移除四个服务（同步停止活跃网页/静态预览），保留 CLI 和数据。再次安装可恢复 |
 
-`start` 和 `restart` 都会检查局域网绑定、必要时重绑并重启后端和 Caddy，最后验证服务。两者都不打开浏览器或强制修复。外网隧道需[单独停用](#5-开放一个项目并验证)。
+`start` 和 `restart` 都会检查局域网绑定、必要时重绑并重启后端和 Caddy，最后验证服务；如有活跃局域网网页/静态预览，`restart`、换址重绑及陈旧绑定检测会同步触发其重绑。两者都不打开浏览器或强制修复。外网隧道需[单独停用](#5-开放一个项目并验证)。
 
 ## 从源码打包
 

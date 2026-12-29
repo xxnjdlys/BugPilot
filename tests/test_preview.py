@@ -594,6 +594,478 @@ class PreviewCliTest(unittest.TestCase):
             self.assertEqual(main(["preview-worker", "88"]), 0)
         run.assert_called_once_with(88)
 
+    def test_preview_stop_and_rebind_cli_dispatch(self):
+        from bugpilot.__main__ import main
+
+        with (
+            patch("bugpilot.db.setup"),
+            patch("bugpilot.preview.stop") as stop,
+            patch("bugpilot.preview.rebind_lan") as rebind_lan,
+        ):
+            self.assertEqual(main(["preview-stop"]), 0)
+            self.assertEqual(main(["preview-rebind", "--ip", "192.168.1.20"]), 0)
+        stop.assert_called_once_with()
+        rebind_lan.assert_called_once_with("192.168.1.20")
+
+
+class PreviewRebindTest(unittest.TestCase):
+    def setUp(self):
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        self.home = self.root / "home"
+        self.previews = self.root / "previews"
+        self.enterContext(
+            patch.dict(
+                os.environ,
+                {
+                    "BUGPILOT_HOME": str(self.home),
+                    "BUGPILOT_PREVIEWS": str(self.previews),
+                    "BUGPILOT_LAN_IP": "192.168.1.20",
+                },
+                clear=False,
+            )
+        )
+        db.setup()
+
+    def _write_active(self, payload: dict, caddyfile: str = ""):
+        control = self.previews / "active" / "control"
+        control.mkdir(parents=True, exist_ok=True)
+        (control / "state.json").write_text(json.dumps(payload))
+        if caddyfile:
+            (control / "Caddyfile").write_text(caddyfile)
+
+    def test_rebind_lan_stops_stale_project_static_preview_and_wakes_replacement(self):
+        with db.connect(write=True) as conn:
+            conn.execute(
+                "INSERT INTO projects(id,name,root,access,enabled,repos) "
+                "VALUES('P0001','demo',?,'lan',1,'[]')",
+                (str(self.root),),
+            )
+        # No lan_ip field in state.json: falls back to Caddyfile bind IP.
+        self._write_active(
+            {
+                "run_id": 12,
+                "project_id": "P0001",
+                "number": None,
+                "kind": "static",
+                "status": "ready",
+                "access": "lan",
+                "supervisor_pid": 11111,
+                "caddy_pid": 22222,
+            },
+            caddyfile="https://192.168.1.10:18443 {\n\tbind 127.0.0.1 192.168.1.10\n}\n",
+        )
+        fake_entry = type("Entry", (), {"platform": "static"})()
+        fake_view = type("View", (), {"platforms": [fake_entry]})()
+        with (
+            patch.object(preview, "stop", return_value=True) as stop,
+            patch.object(preview, "project_view", return_value=fake_view),
+            patch.object(preview, "enqueue_project_static", return_value=62) as enqueue,
+            patch.object(preview, "wake") as wake,
+        ):
+            self.assertTrue(preview.rebind_lan("192.168.1.20"))
+        stop.assert_called_once_with(expected_run_id=12)
+        enqueue.assert_called_once()
+        # Rebind passes conn=None so enqueue_project_static acquires flock before SQLite write lock.
+        self.assertIsNone(enqueue.call_args.args[0])
+        wake.assert_called_once_with(62, lan_ip="192.168.1.20")
+
+    def test_rebind_lan_skips_healthy_matching_ip_loopback_and_non_private_ip(self):
+        self._write_active(
+            {
+                "run_id": 30,
+                "project_id": "P0001",
+                "number": None,
+                "kind": "static",
+                "status": "ready",
+                "access": "lan",
+                "lan_ip": "192.168.1.20",
+                "url": "https://192.168.1.20:18443",
+                "supervisor_pid": 11111,
+                "caddy_pid": 22222,
+            }
+        )
+        with (
+            patch.object(preview, "_supervisor_alive", return_value=True),
+            patch.object(preview, "_pid_exists", return_value=True),
+            patch.object(preview, "_current_domain_cert", return_value=("", 0)),
+            patch.object(preview, "stop") as stop,
+        ):
+            self.assertFalse(preview.lan_binding_stale("192.168.1.20"))
+            self.assertFalse(preview.rebind_lan("192.168.1.20"))
+            # Non-private IP is rejected without disturbing the running preview.
+            self.assertFalse(preview.lan_binding_stale("8.8.8.8"))
+            self.assertFalse(preview.rebind_lan("8.8.8.8"))
+        stop.assert_not_called()
+
+        self._write_active(
+            {
+                "run_id": 31,
+                "project_id": "P0001",
+                "number": None,
+                "kind": "static",
+                "status": "ready",
+                "access": "loopback",
+                "lan_ip": "",
+            }
+        )
+        with (
+            patch.object(preview, "_current_domain_cert") as cert_check,
+            patch.object(preview, "stop") as stop,
+        ):
+            self.assertFalse(preview.lan_binding_stale("192.168.1.20"))
+            self.assertFalse(preview.rebind_lan("192.168.1.20"))
+        cert_check.assert_not_called()
+        stop.assert_not_called()
+
+    def test_lan_binding_stale_fast_path_and_process_or_starting_states(self):
+        # No active state.json: fast False with zero subprocess checks.
+        with (
+            patch.object(preview, "_current_domain_cert") as cert_check,
+            patch.object(preview, "_supervisor_alive") as alive_check,
+        ):
+            self.assertFalse(preview.lan_binding_stale("192.168.1.20"))
+        cert_check.assert_not_called()
+        alive_check.assert_not_called()
+
+        # Ready LAN preview on matching IP, but caddy process died -> stale & rebind.
+        self._write_active(
+            {
+                "run_id": 35,
+                "project_id": "P0002",
+                "number": 5,
+                "kind": "web",
+                "status": "ready",
+                "access": "lan",
+                "lan_ip": "192.168.1.20",
+                "url": "https://192.168.1.20:18443",
+                "supervisor_pid": 11111,
+                "caddy_pid": 22222,
+            }
+        )
+        with (
+            patch.object(preview, "_current_domain_cert", return_value=("", 0)),
+            patch.object(preview, "_supervisor_alive", return_value=True),
+            patch.object(preview, "_pid_exists", return_value=False),
+            patch.object(preview, "stop", return_value=True) as stop,
+            patch.object(preview, "enqueue", return_value=36) as enqueue,
+            patch.object(preview, "wake") as wake,
+        ):
+            self.assertTrue(preview.lan_binding_stale("192.168.1.20"))
+            self.assertTrue(preview.rebind_lan("192.168.1.20"))
+        stop.assert_called_once_with(expected_run_id=35)
+        enqueue.assert_called_once_with("P0002", 5, allow_retest=True)
+        wake.assert_called_once_with(36, lan_ip="192.168.1.20")
+
+        # Starting LAN preview: matching IP + alive supervisor stays undisturbed; moved IP rebinds.
+        self._write_active(
+            {
+                "run_id": 37,
+                "project_id": "P0002",
+                "number": 5,
+                "kind": "web",
+                "status": "starting",
+                "access": "lan",
+                "lan_ip": "192.168.1.20",
+                "supervisor_pid": 11111,
+                "caddy_pid": 0,
+            }
+        )
+        with patch.object(preview, "_supervisor_alive", return_value=True):
+            self.assertFalse(preview.lan_binding_stale("192.168.1.20"))
+            self.assertTrue(preview.lan_binding_stale("192.168.1.30"))
+
+    def test_rebind_lan_stops_stale_issue_preview_and_re_enqueues_with_allow_retest(
+        self,
+    ):
+        self._write_active(
+            {
+                "run_id": 40,
+                "project_id": "P0002",
+                "number": 5,
+                "kind": "web",
+                "status": "ready",
+                "access": "lan",
+                "lan_ip": "192.168.1.10",
+                "url": "https://192.168.1.10:18443",
+                "supervisor_pid": 11111,
+                "caddy_pid": 22222,
+            }
+        )
+        with (
+            patch.object(preview, "stop", return_value=True) as stop,
+            patch.object(preview, "enqueue", return_value=41) as enqueue,
+            patch.object(preview, "wake") as wake,
+        ):
+            self.assertTrue(preview.rebind_lan("192.168.1.20"))
+        stop.assert_called_once_with(expected_run_id=40)
+        enqueue.assert_called_once_with("P0002", 5, allow_retest=True)
+        wake.assert_called_once_with(41, lan_ip="192.168.1.20")
+
+    def test_rebind_lan_refreshes_when_custom_domain_cert_or_url_changes(self):
+        self._write_active(
+            {
+                "run_id": 50,
+                "project_id": "P0002",
+                "number": 5,
+                "kind": "web",
+                "status": "ready",
+                "access": "lan",
+                "lan_ip": "192.168.1.20",
+                "url": "https://lan.example.com:18443",
+                "domain_cert_mtime": 1000,
+                "supervisor_pid": 11111,
+                "caddy_pid": 22222,
+            }
+        )
+        # Custom domain removed: URL host no longer matches expected IP.
+        with (
+            patch.object(preview, "_supervisor_alive", return_value=True),
+            patch.object(preview, "_pid_exists", return_value=True),
+            patch.object(preview, "_current_domain_cert", return_value=("", 0)),
+            patch.object(preview, "stop", return_value=True) as stop,
+            patch.object(preview, "enqueue", return_value=51) as enqueue,
+            patch.object(preview, "wake") as wake,
+        ):
+            self.assertTrue(preview.rebind_lan("192.168.1.20"))
+        stop.assert_called_once_with(expected_run_id=50)
+        enqueue.assert_called_once_with("P0002", 5, allow_retest=True)
+        wake.assert_called_once_with(51, lan_ip="192.168.1.20")
+
+        # Custom domain renewed: cert mtime changed on same domain & IP.
+        with (
+            patch.object(preview, "_supervisor_alive", return_value=True),
+            patch.object(preview, "_pid_exists", return_value=True),
+            patch.object(
+                preview,
+                "_current_domain_cert",
+                return_value=("lan.example.com", 2000),
+            ),
+            patch.object(preview, "stop", return_value=True) as stop,
+            patch.object(preview, "enqueue", return_value=52) as enqueue,
+            patch.object(preview, "wake") as wake,
+        ):
+            self.assertTrue(preview.rebind_lan("192.168.1.20"))
+        stop.assert_called_once_with(expected_run_id=50)
+        enqueue.assert_called_once_with("P0002", 5, allow_retest=True)
+        wake.assert_called_once_with(52, lan_ip="192.168.1.20")
+
+        # Legacy state missing domain_cert_mtime must still refresh when cert exists.
+        self._write_active(
+            {
+                "run_id": 53,
+                "project_id": "P0002",
+                "number": 5,
+                "kind": "web",
+                "status": "ready",
+                "access": "lan",
+                "lan_ip": "192.168.1.20",
+                "url": "https://lan.example.com:18443",
+                "supervisor_pid": 11111,
+                "caddy_pid": 22222,
+            }
+        )
+        with (
+            patch.object(preview, "_supervisor_alive", return_value=True),
+            patch.object(preview, "_pid_exists", return_value=True),
+            patch.object(
+                preview,
+                "_current_domain_cert",
+                return_value=("lan.example.com", 2000),
+            ),
+        ):
+            self.assertTrue(preview.lan_binding_stale("192.168.1.20"))
+
+        # Ready state with empty URL is treated as mismatched, never silently healthy.
+        self._write_active(
+            {
+                "run_id": 54,
+                "project_id": "P0002",
+                "number": 5,
+                "kind": "web",
+                "status": "ready",
+                "access": "lan",
+                "lan_ip": "192.168.1.20",
+                "url": "",
+                "supervisor_pid": 11111,
+                "caddy_pid": 22222,
+            }
+        )
+        with (
+            patch.object(preview, "_supervisor_alive", return_value=True),
+            patch.object(preview, "_pid_exists", return_value=True),
+            patch.object(preview, "_current_domain_cert", return_value=("", 0)),
+        ):
+            self.assertTrue(preview.lan_binding_stale("192.168.1.20"))
+
+    def test_rebind_lan_aborts_when_stop_returns_false_and_rolls_back_wake_error(self):
+        self._write_active(
+            {
+                "run_id": 60,
+                "project_id": "P0002",
+                "number": 5,
+                "kind": "web",
+                "status": "ready",
+                "access": "lan",
+                "lan_ip": "192.168.1.10",
+                "url": "https://192.168.1.10:18443",
+                "supervisor_pid": 11111,
+                "caddy_pid": 22222,
+            }
+        )
+        # If stop() indicates the preview was already stopped/replaced by another actor,
+        # rebind_lan must not resurrect or re-enqueue it.
+        with (
+            patch.object(preview, "stop", return_value=False) as stop,
+            patch.object(preview, "enqueue") as enqueue,
+            patch.object(preview, "wake") as wake,
+        ):
+            self.assertFalse(preview.rebind_lan("192.168.1.20"))
+        stop.assert_called_once_with(expected_run_id=60)
+        enqueue.assert_not_called()
+        wake.assert_not_called()
+
+        # Real stop() returns True when stopping an active preview, and False when
+        # state.json is already stopped, swapped, or the DB run was already stopped.
+        self._write_active(
+            {
+                "run_id": 60,
+                "project_id": "P0002",
+                "number": 5,
+                "kind": "web",
+                "status": "ready",
+                "supervisor_pid": 0,
+            }
+        )
+        self.assertTrue(preview.stop(expected_run_id=60))
+        self.assertFalse(preview.stop(expected_run_id=60))
+        self.assertFalse(preview.stop(expected_run_id=61))
+
+        with db.connect(write=True) as conn:
+            conn.execute(
+                "INSERT INTO projects(id,name,root,access,enabled,repos) "
+                "VALUES('P0002','demo',?,'lan',1,'[]')",
+                (str(self.root),),
+            )
+            cursor = conn.execute(
+                "INSERT INTO runs(project_id,number,stage,result,started_at,heartbeat,branch,commits) "
+                "VALUES('P0002',NULL,'preview','stopped','2026-01-01T00:00:00Z',1,'main','[]')"
+            )
+            stopped_run_id = int(cursor.lastrowid)
+        self._write_active(
+            {
+                "run_id": stopped_run_id,
+                "project_id": "P0002",
+                "number": None,
+                "kind": "static",
+                "status": "ready",
+                "access": "lan",
+                "lan_ip": "192.168.1.10",
+                "supervisor_pid": 0,
+            }
+        )
+        with patch.object(preview, "wake") as wake:
+            self.assertFalse(preview.rebind_lan("192.168.1.20"))
+        wake.assert_not_called()
+        self.assertEqual(preview.state()["status"], "stopped")
+
+        # Re-enqueue failure (e.g. closed bug) logs error and returns True without waking.
+        self._write_active(
+            {
+                "run_id": 61,
+                "project_id": "P0002",
+                "number": 9,
+                "kind": "web",
+                "status": "ready",
+                "access": "lan",
+                "lan_ip": "192.168.1.10",
+                "url": "https://192.168.1.10:18443",
+                "supervisor_pid": 0,
+            }
+        )
+        with patch.object(preview, "wake") as wake:
+            self.assertTrue(preview.rebind_lan("192.168.1.20"))
+        wake.assert_not_called()
+        log_text = (self.home / "logs" / "preview-supervisor.log").read_text()
+        self.assertIn("重绑后重新入队失败", log_text)
+
+        # If wake() raises OSError after enqueue, mark_failed & state reset release the slot.
+        self._write_active(
+            {
+                "run_id": 62,
+                "project_id": "P0002",
+                "number": 5,
+                "kind": "web",
+                "status": "ready",
+                "access": "lan",
+                "lan_ip": "192.168.1.10",
+                "url": "https://192.168.1.10:18443",
+                "supervisor_pid": 11111,
+                "caddy_pid": 22222,
+            }
+        )
+        with (
+            patch.object(preview, "stop", return_value=True),
+            patch.object(
+                preview,
+                "enqueue",
+                side_effect=lambda *a, **kw: (
+                    self._write_active({"run_id": 63, "status": "starting"}) or 63
+                ),
+            ),
+            patch.object(preview, "wake", side_effect=OSError("spawn failed")),
+            patch.object(preview, "mark_failed") as mark_failed,
+        ):
+            self.assertTrue(preview.rebind_lan("192.168.1.20"))
+        mark_failed.assert_called_once()
+        self.assertEqual(mark_failed.call_args.args[0], 63)
+        self.assertEqual(preview.state()["status"], "failed")
+        log_text = (self.home / "logs" / "preview-supervisor.log").read_text()
+        self.assertIn("spawn failed", log_text)
+
+    def test_wake_injects_validated_lan_ip_and_rejects_invalid_ip(self):
+        with patch("subprocess.Popen") as popen:
+            preview.wake(77, lan_ip=" 192.168.1.25 ")
+            self.assertEqual(
+                popen.call_args.kwargs["env"]["BUGPILOT_LAN_IP"], "192.168.1.25"
+            )
+            preview.wake(78)
+            self.assertIsNone(popen.call_args.kwargs["env"])
+        with self.assertRaises(preview.PreviewError):
+            preview.wake(79, lan_ip="8.8.8.8")
+
+    def test_enqueue_allow_retest_supports_multi_platform_rebind(self):
+        repo_dir = self.root / "demo-repo"
+        (repo_dir / "web").mkdir(parents=True)
+        (repo_dir / "src/bugpilot").mkdir(parents=True)
+        (repo_dir / "web/package.json").write_text('{"name":"bugpilot-web"}')
+        (repo_dir / "web/package-lock.json").write_text("{}")
+        (repo_dir / "src/bugpilot/__main__.py").write_text("")
+        repos = [{"name": "demo-repo", "path": str(repo_dir), "branch": "main"}]
+        with db.connect(write=True) as conn:
+            conn.execute(
+                "INSERT INTO users(name,code_hash,admin,email) VALUES('admin','h',1,'a@example.com')"
+            )
+            conn.execute(
+                "INSERT INTO projects(id,name,root,access,enabled,repos) "
+                "VALUES('P0001','demo',?,'lan',1,?)",
+                (str(repo_dir), json.dumps(repos)),
+            )
+            conn.execute(
+                "INSERT INTO bugs(project_id,number,reporter_id,reporter,description,"
+                "priority,module,device,version,steps,expected,status,created_at,updated_at) "
+                "VALUES('P0001',1,1,'admin','desc',1,'','','','','','retest',"
+                "'2026-01-01T00:00:00Z','2026-01-01T00:00:00Z')"
+            )
+            conn.execute(
+                "INSERT INTO runs(project_id,number,stage,result,started_at,heartbeat,branch,commits) "
+                "VALUES('P0001',1,'commit','modified','2026-01-01T00:00:00Z',1,'bugpilot/bug-1-1',?)",
+                (json.dumps(["demo-repo: " + "a" * 40]),),
+            )
+        with self.assertRaises(preview.PreviewError):
+            preview.enqueue("P0001", 1)
+        run_id = preview.enqueue("P0001", 1, allow_retest=True)
+        self.assertGreater(run_id, 0)
+
 
 if __name__ == "__main__":
     unittest.main()

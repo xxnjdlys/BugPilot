@@ -3,6 +3,7 @@ import { ImagePlus, X } from 'lucide-vue-next'
 import { computed, onMounted, onUnmounted, shallowRef, useTemplateRef, watch } from 'vue'
 import {
   CLIENT_NORMALIZE_BYTES,
+  effectiveImageType,
   fileError,
   IMAGE_TYPES,
   normalizeImageForUpload,
@@ -16,11 +17,23 @@ const root = useTemplateRef<HTMLDivElement>('root')
 const input = useTemplateRef<HTMLInputElement>('input')
 const message = shallowRef('')
 const checking = shallowRef(false)
+const dragging = shallowRef(false)
 const urls = new Map<File, string>()
 let mounted = true
 let pasteSeq = 0
+let dragDepth = 0
 const items = computed(() => files.value.map((file) => ({ file, url: urls.get(file) })))
 const locked = computed(() => props.disabled || checking.value || files.value.length >= props.limit)
+const acceptsDrop = computed(() => !props.disabled && !checking.value && props.limit > 0)
+
+function resetDrag() {
+  dragDepth = 0
+  dragging.value = false
+}
+
+watch(locked, (isLocked) => {
+  if (isLocked) resetDrag()
+})
 
 watch(
   files,
@@ -65,7 +78,7 @@ async function add(incoming: File[], fromClipboard = false) {
       }
       const named = fromClipboard ? distinctClipboardFile(rawFile, next) : rawFile
       const candidate =
-        named.size > CLIENT_NORMALIZE_BYTES && IMAGE_TYPES.includes(named.type)
+        named.size > CLIENT_NORMALIZE_BYTES && IMAGE_TYPES.includes(effectiveImageType(named))
           ? await normalizeImageForUpload(named)
           : named
       if (!mounted) return
@@ -98,13 +111,41 @@ async function add(incoming: File[], fromClipboard = false) {
 
 function extractClipboardImages(data: DataTransfer | null | undefined): File[] {
   if (!data) return []
-  const direct = Array.from(data.files ?? []).filter((file) => file.type.startsWith('image/'))
+  const direct = Array.from(data.files ?? []).filter((file) =>
+    effectiveImageType(file).startsWith('image/'),
+  )
   if (direct.length) return direct
   const fromItems: File[] = []
   for (const item of Array.from(data.items ?? [])) {
-    if (item.kind === 'file' && item.type.startsWith('image/')) {
-      const blob = item.getAsFile()
-      if (blob) fromItems.push(blob)
+    if (item.kind !== 'file') continue
+    const blob = item.getAsFile()
+    if (
+      blob &&
+      (item.type.trim().toLowerCase().startsWith('image/') ||
+        effectiveImageType(blob).startsWith('image/'))
+    ) {
+      fromItems.push(blob)
+    }
+  }
+  return fromItems
+}
+
+function hasDraggedFiles(data: DataTransfer | null | undefined): boolean {
+  if (!data) return true
+  const types = Array.from(data.types ?? [])
+  if (!types.length) return true
+  return types.includes('Files')
+}
+
+function extractDroppedFiles(data: DataTransfer | null | undefined): File[] {
+  if (!data) return []
+  const direct = Array.from(data.files ?? [])
+  if (direct.length) return direct
+  const fromItems: File[] = []
+  for (const item of Array.from(data.items ?? [])) {
+    if (item.kind === 'file') {
+      const file = item.getAsFile()
+      if (file) fromItems.push(file)
     }
   }
   return fromItems
@@ -116,6 +157,59 @@ function pick(event: Event) {
   void add(Array.from(field.files ?? []))
   field.value = ''
 }
+function onDragEnter(event: DragEvent) {
+  if (!hasDraggedFiles(event.dataTransfer)) return
+  event.preventDefault()
+  dragDepth += 1
+  dragging.value = !locked.value
+}
+function onDragOver(event: DragEvent) {
+  if (!hasDraggedFiles(event.dataTransfer)) return
+  event.preventDefault()
+  if (event.dataTransfer) {
+    // 仅因已达上限锁定时保持 copy，避免真实浏览器在 dropEffect='none' 下抑制 drop 导致无法弹出上限提示。
+    event.dataTransfer.dropEffect = acceptsDrop.value ? 'copy' : 'none'
+  }
+  if (dragDepth === 0) dragDepth = 1
+  dragging.value = !locked.value
+}
+function onDragLeave(event: DragEvent) {
+  if (!hasDraggedFiles(event.dataTransfer)) return
+  const target = event.currentTarget
+  if (target instanceof HTMLElement && event.relatedTarget instanceof Node) {
+    if (target.contains(event.relatedTarget)) {
+      dragDepth = Math.max(1, dragDepth - 1)
+    } else {
+      resetDrag()
+    }
+    return
+  }
+  dragDepth = Math.max(0, dragDepth - 1)
+  if (dragDepth === 0) dragging.value = false
+}
+function onDrop(event: DragEvent) {
+  resetDrag()
+  if (!hasDraggedFiles(event.dataTransfer)) return
+  event.preventDefault()
+  const dropped = extractDroppedFiles(event.dataTransfer)
+  if (!dropped.length) return
+  if (locked.value) {
+    if (
+      !props.disabled &&
+      !checking.value &&
+      props.limit > 0 &&
+      files.value.length >= props.limit
+    ) {
+      message.value = `最多可选择 ${props.limit} 张图片。`
+    }
+    return
+  }
+  void add(dropped, false)
+}
+defineExpose({
+  handleDrop: onDrop,
+  hasDraggedFiles,
+})
 function paste(event: ClipboardEvent) {
   // 顶层确认弹窗打开时，只由弹窗内的 ImagePicker 响应粘贴，避免同时贴进底层详情面板。
   const openDialog = document.querySelector('dialog[open]')
@@ -129,22 +223,42 @@ function remove(file: File) {
   files.value = files.value.filter((item) => item !== file)
   message.value = ''
 }
-onMounted(() => window.addEventListener('paste', paste))
+onMounted(() => {
+  window.addEventListener('paste', paste)
+  window.addEventListener('dragend', resetDrag)
+  window.addEventListener('blur', resetDrag)
+})
 onUnmounted(() => {
   mounted = false
   window.removeEventListener('paste', paste)
+  window.removeEventListener('dragend', resetDrag)
+  window.removeEventListener('blur', resetDrag)
   for (const url of urls.values()) URL.revokeObjectURL(url)
 })
 </script>
 
 <template>
-  <div ref="root" class="picker stack">
+  <div
+    ref="root"
+    class="picker stack"
+    :class="{ drag: dragging && !locked }"
+    @dragenter="onDragEnter"
+    @dragover="onDragOver"
+    @dragleave="onDragLeave"
+    @drop="onDrop"
+  >
     <input ref="input" type="file" :accept="IMAGE_TYPES.join(',')" multiple hidden @change="pick" />
     <div class="picker-top">
       <div>
-        <strong>截图</strong>
+        <div class="picker-title">
+          <strong>截图</strong>
+          <span class="drag-cue-slot" aria-live="polite">
+            <span v-if="dragging && !locked" class="drag-cue">松开即可添加</span>
+          </span>
+        </div>
         <p class="quiet small">
-          支持粘贴、从相册或文件选取。PNG、JPEG、WebP，最多 {{ limit }} 张，每张 10 MiB 以内。
+          支持拖入、粘贴，或从相册/文件选取。PNG、JPEG、WebP，最多 {{ limit }} 张，每张 10 MiB
+          以内。
         </p>
       </div>
       <button
@@ -161,7 +275,7 @@ onUnmounted(() => {
     <p v-if="limit === 0" class="quiet small">这个问题的截图已达上限。</p>
     <ul v-if="items.length" class="image-list" aria-label="待上传图片">
       <li v-for="(item, index) in items" :key="item.url ?? index">
-        <img v-if="item.url" :src="item.url" alt="" />
+        <img v-if="item.url" :src="item.url" alt="" draggable="false" />
         <div class="image-meta">
           <span :title="item.file.name">{{ item.file.name }}</span><button
             class="button button-icon"
@@ -183,6 +297,14 @@ onUnmounted(() => {
   padding: 13px;
   border: 2px dashed var(--ink);
   border-radius: var(--r-c);
+  transition:
+    background-color var(--motion),
+    box-shadow var(--motion);
+}
+.picker.drag {
+  background: var(--yellow-soft);
+  border-style: solid;
+  box-shadow: var(--sh-s);
 }
 .picker-top {
   display: flex;
@@ -190,6 +312,23 @@ onUnmounted(() => {
   flex-wrap: wrap;
   gap: 8px;
   justify-content: space-between;
+}
+.picker-title {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.drag-cue {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 6px;
+  border: 1.5px solid var(--ink);
+  border-radius: 3px;
+  background: var(--yellow);
+  color: var(--ink);
+  font-size: 12px;
+  font-weight: 700;
+  line-height: 1.3;
 }
 .picker-top p {
   margin-top: 3px;

@@ -65,6 +65,7 @@ def _parse(stream, started):
     pending = {}
     report = None
     failure = ""
+    last_stop = None
     turns = 0
     calls = {}
     bash_ms = 0
@@ -100,10 +101,23 @@ def _parse(stream, started):
                 usage = message.get("usage") or {}
                 tokens += usage.get("totalTokens") or 0
                 cost += usage.get("cost", {}).get("total") or 0.0
-                if message.get("stopReason") in ("error", "aborted"):
-                    failure = _brief(
-                        str(message.get("errorMessage") or message.get("stopReason"))
+                stop_reason = message.get("stopReason")
+                last_stop = stop_reason
+                if stop_reason in ("error", "aborted"):
+                    failure = _brief(str(message.get("errorMessage") or "")) or _brief(
+                        str(stop_reason)
                     )
+                else:
+                    failure = ""
+        elif kind == "auto_retry_end":
+            if event.get("success") is False:
+                failure = (
+                    _brief(str(event.get("finalError") or ""))
+                    or failure
+                    or "自动重试失败"
+                )
+            elif event.get("success") is True and last_stop != "aborted":
+                failure = ""
     return (
         report,
         failure,
@@ -302,10 +316,15 @@ def invoke(
             stats=stats,
         )
     if process.returncode:
+        detail = (
+            f"{failure}（退出码 {process.returncode}）"
+            if failure
+            else f"退出码 {process.returncode}"
+        )
         return AgentResult(
             exit_code=process.returncode,
             error="crashed",
-            detail=f"退出码 {process.returncode}",
+            detail=detail,
             stats=stats,
         )
     if failure:

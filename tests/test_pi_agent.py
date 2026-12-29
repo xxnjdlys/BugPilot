@@ -677,5 +677,151 @@ class PiAgentTest(unittest.TestCase):
         self.assertIn("时间与轮次预算提醒", results[2][1])
 
 
+class PiAgentParseTest(unittest.TestCase):
+    def test_parse_clears_transient_error_on_assistant_recovery_and_retry_success(self):
+        # 1. Real Pi order: error -> successful assistant message_end -> auto_retry_end(success=True).
+        real_order = [
+            json.dumps(
+                {
+                    "type": "message_end",
+                    "message": {
+                        "role": "assistant",
+                        "stopReason": "error",
+                        "errorMessage": "transient ECONNRESET",
+                    },
+                }
+            ),
+            json.dumps(
+                {
+                    "type": "message_end",
+                    "message": {"role": "assistant", "stopReason": "stop"},
+                }
+            ),
+            json.dumps({"type": "auto_retry_end", "success": True, "attempt": 1}),
+        ]
+        _, failure, _ = pi_agent._parse(real_order, 0.0)
+        self.assertEqual(failure, "")
+
+        # 2. Successful assistant message_end alone clears prior error.
+        _, failure, _ = pi_agent._parse(real_order[:2], 0.0)
+        self.assertEqual(failure, "")
+
+        # 3. auto_retry_end(success=True) alone clears prior retryable error.
+        _, failure, _ = pi_agent._parse([real_order[0], real_order[2]], 0.0)
+        self.assertEqual(failure, "")
+
+        # 4. Real Pi quirk: aborted during retry emits auto_retry_end(success=True);
+        #    must NOT erase the aborted failure.
+        aborted_during_retry = [
+            real_order[0],
+            json.dumps(
+                {
+                    "type": "message_end",
+                    "message": {
+                        "role": "assistant",
+                        "stopReason": "aborted",
+                        "errorMessage": "Request was aborted",
+                    },
+                }
+            ),
+            json.dumps({"type": "auto_retry_end", "success": True, "attempt": 1}),
+        ]
+        _, failure, _ = pi_agent._parse(aborted_during_retry, 0.0)
+        self.assertEqual(failure, "Request was aborted")
+
+        # 5. Whitespace-only errorMessage falls back to stopReason.
+        blank_error = [
+            json.dumps(
+                {
+                    "type": "message_end",
+                    "message": {
+                        "role": "assistant",
+                        "stopReason": "error",
+                        "errorMessage": "   ",
+                    },
+                }
+            )
+        ]
+        _, failure, _ = pi_agent._parse(blank_error, 0.0)
+        self.assertEqual(failure, "error")
+
+    def test_parse_captures_auto_retry_failure_and_fallbacks(self):
+        exhausted = [
+            json.dumps(
+                {
+                    "type": "auto_retry_end",
+                    "success": False,
+                    "attempt": 3,
+                    "finalError": "OAuth refresh failed for google-ai-ultra: fetch failed",
+                }
+            )
+        ]
+        _, failure, _ = pi_agent._parse(exhausted, 0.0)
+        self.assertEqual(
+            failure, "OAuth refresh failed for google-ai-ultra: fetch failed"
+        )
+
+        # Missing or whitespace-only finalError preserves prior message_end failure.
+        prior_error = json.dumps(
+            {
+                "type": "message_end",
+                "message": {
+                    "role": "assistant",
+                    "stopReason": "error",
+                    "errorMessage": "429 Too Many Requests",
+                },
+            }
+        )
+        for retry_event in (
+            {"type": "auto_retry_end", "success": False, "attempt": 3},
+            {
+                "type": "auto_retry_end",
+                "success": False,
+                "attempt": 3,
+                "finalError": "   ",
+            },
+        ):
+            _, failure, _ = pi_agent._parse([prior_error, json.dumps(retry_event)], 0.0)
+            self.assertEqual(failure, "429 Too Many Requests")
+
+        # Missing both finalError and prior failure falls back to non-empty sentinel.
+        _, failure, _ = pi_agent._parse(
+            [json.dumps({"type": "auto_retry_end", "success": False, "attempt": 3})],
+            0.0,
+        )
+        self.assertEqual(failure, "自动重试失败")
+
+    def test_invoke_preserves_parsed_failure_on_nonzero_exit_code(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            task = root / "task"
+            session = root / "session"
+            agent_dir = root / "agent"
+            for directory in (task, session, agent_dir):
+                directory.mkdir(mode=0o700)
+            script = root / "fake_pi.py"
+            script.write_text(
+                "import json, sys\n"
+                "sys.stdin.read()\n"
+                "print(json.dumps({'type': 'auto_retry_end', 'success': False, "
+                "'attempt': 3, 'finalError': 'OAuth refresh failed'}))\n"
+                "sys.exit(1)\n",
+                encoding="utf-8",
+            )
+            runtime = agents.Runtime(
+                agents.Profile("mock", "mock-1"),
+                Path(sys.executable),
+                script,
+                agent_dir=agent_dir,
+            )
+            with patch.object(isolation, "bash_profile", return_value="(version 1)\n"):
+                result = pi_agent.invoke(
+                    runtime, session, [], "Fix it.", task=(task, [])
+                )
+            self.assertEqual(result.error, "crashed")
+            self.assertEqual(result.exit_code, 1)
+            self.assertEqual(result.detail, "OAuth refresh failed（退出码 1）")
+
+
 if __name__ == "__main__":
     unittest.main()

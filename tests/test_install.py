@@ -1,4 +1,4 @@
-from contextlib import redirect_stdout
+from contextlib import redirect_stderr, redirect_stdout
 from io import BytesIO, StringIO
 import fcntl
 import hashlib
@@ -1327,6 +1327,418 @@ class InstallerTests(unittest.TestCase):
         self.assertIn(" agents refresh", out)
         self.assertIn(" doctor", out)
         self.assertIn(" init", out)
+
+    def _make_managed_venv_python(self, root):
+        """Create a realistic macOS venv layout where .venv/bin/python is a symlink."""
+        venv = root / "versions/v1/.venv"
+        bindir = venv / "bin"
+        bindir.mkdir(parents=True, exist_ok=True)
+        (venv / "pyvenv.cfg").write_text("home = /usr/bin\n")
+        host_python = self.base / "host-python3.13"
+        host_python.write_text("#!/bin/sh\n")
+        host_python.chmod(0o700)
+        python = bindir / "python"
+        if python.exists() or python.is_symlink():
+            python.unlink()
+        python.symlink_to(host_python)
+        return python
+
+    def test_stop_invokes_preview_stop_via_managed_release_python(self):
+        env, _wrapper = self.managed_services()
+        user = Path(env["HOME"])
+        root = Path(env["BUGPILOT_HOME"])
+        python = self._make_managed_venv_python(root)
+        self.assertTrue(python.is_symlink())
+        state_path = user / ".bugpilot/previews/active/control/state.json"
+        state_path.parent.mkdir(parents=True, exist_ok=True)
+        state_path.write_text(
+            json.dumps(
+                {
+                    "run_id": 12,
+                    "status": "ready",
+                    "access": "lan",
+                    "lan_ip": "192.168.1.10",
+                }
+            )
+        )
+        events = []
+        with (
+            patch.dict(os.environ, env, clear=True),
+            patch.object(install, "LaunchAgents") as agents,
+            patch.object(
+                install,
+                "checked",
+                side_effect=lambda *a, **kw: events.append(("preview-stop", a, kw)),
+            ) as checked,
+            redirect_stdout(StringIO()),
+        ):
+            agents.return_value.loaded.return_value = list(install.LABELS)
+            agents.return_value.stop.side_effect = lambda label: events.append(
+                ("agent-stop", label)
+            )
+            install.main(["stop"])
+        checked.assert_called_once()
+        # LaunchAgents must all stop before preview-stop runs (prevents new previews racing in).
+        self.assertEqual(
+            [e[0] for e in events],
+            ["agent-stop"] * len(install.LABELS) + ["preview-stop"],
+        )
+        args, kwargs = checked.call_args
+        # Must keep the un-resolved venv symlink path so Python reads pyvenv.cfg.
+        self.assertEqual(args[0], [python, "-P", "-m", "bugpilot", "preview-stop"])
+        self.assertEqual(args[1], "Could not stop active web preview")
+        self.assertEqual(kwargs["timeout"], 30)
+        self.assertEqual(kwargs["env"]["BUGPILOT_HOME"], str(root))
+        self.assertEqual(kwargs["env"]["PYTHONPATH"], str(root / "versions/v1/src"))
+
+        # If LaunchAgents ownership check fails, stop_preview must NOT be invoked.
+        with (
+            patch.dict(os.environ, env, clear=True),
+            patch.object(install, "LaunchAgents") as agents,
+            patch.object(install, "checked") as checked,
+        ):
+            agents.return_value.loaded.side_effect = install.InstallError("foreign")
+            with self.assertRaisesRegex(install.InstallError, "foreign"):
+                install.main(["stop"])
+        checked.assert_not_called()
+
+        # Best-effort: preview-stop failure logs to stderr without failing `stop`.
+        err = StringIO()
+        with (
+            patch.dict(os.environ, env, clear=True),
+            patch.object(install, "LaunchAgents") as agents,
+            patch.object(
+                install,
+                "checked",
+                side_effect=install.InstallError(
+                    "Could not stop active web preview (exit 1)."
+                ),
+            ),
+            redirect_stdout(StringIO()),
+            redirect_stderr(err),
+        ):
+            agents.return_value.loaded.return_value = list(install.LABELS)
+            install.main(["stop"])
+        self.assertIn("Could not stop active web preview", err.getvalue())
+
+        # `uninstall-services` also stops active preview after stopping LaunchAgents.
+        with (
+            patch.dict(os.environ, env, clear=True),
+            patch.object(install, "LaunchAgents") as agents,
+            patch.object(install, "checked") as checked,
+            redirect_stdout(StringIO()),
+        ):
+            agents.return_value.loaded.return_value = list(install.LABELS)
+            install.main(["uninstall-services"])
+        checked.assert_called_once()
+        self.assertEqual(
+            checked.call_args.args[0], [python, "-P", "-m", "bugpilot", "preview-stop"]
+        )
+        for label in install.LABELS:
+            self.assertFalse((user / f"Library/LaunchAgents/{label}.plist").exists())
+
+        # Symlinked pyvenv.cfg or .venv directory is refused.
+        cfg = root / "versions/v1/.venv/pyvenv.cfg"
+        foreign_cfg = self.base / "foreign-pyvenv.cfg"
+        foreign_cfg.write_text("home = /usr/bin\n")
+        cfg.unlink()
+        cfg.symlink_to(foreign_cfg)
+        with (
+            patch.dict(os.environ, env, clear=True),
+            patch.object(install, "checked") as checked,
+        ):
+            install.stop_preview(root, root / "versions/v1", user)
+        checked.assert_not_called()
+
+    def test_preview_state_empty_env_and_symlink_hardening(self):
+        env, _wrapper = self.managed_services()
+        user = Path(env["HOME"])
+        control = user / ".bugpilot/previews/active/control"
+        control.mkdir(parents=True, exist_ok=True)
+        state_path = control / "state.json"
+        payload = json.dumps(
+            {"run_id": 12, "status": "ready", "access": "lan", "lan_ip": "192.168.1.10"}
+        )
+        state_path.write_text(payload)
+        caddy_path = control / "Caddyfile"
+        caddy_path.write_text(
+            "https://192.168.1.10:18443 {\n\tbind 127.0.0.1 192.168.1.10\n}\n"
+        )
+
+        # Empty BUGPILOT_PREVIEWS="" falls back to user/.bugpilot/previews (not CWD/active).
+        with patch.dict(os.environ, {**env, "BUGPILOT_PREVIEWS": ""}, clear=True):
+            self.assertEqual(
+                install._preview_root(user), user / ".bugpilot/previews/active"
+            )
+            state = install._active_preview_state(user)
+            self.assertIsNotNone(state)
+            self.assertEqual(state["run_id"], 12)
+
+        # Symlinked state.json is ignored rather than followed.
+        foreign_state = self.base / "foreign-state.json"
+        foreign_state.write_text(payload)
+        state_path.unlink()
+        state_path.symlink_to(foreign_state)
+        with patch.dict(os.environ, env, clear=True):
+            self.assertIsNone(install._active_preview_state(user))
+        state_path.unlink()
+        state_path.write_text(payload)
+
+        # Symlinked Caddyfile is ignored rather than followed.
+        foreign_caddy = self.base / "foreign-Caddyfile"
+        foreign_caddy.write_text(caddy_path.read_text())
+        caddy_path.unlink()
+        caddy_path.symlink_to(foreign_caddy)
+        with patch.dict(os.environ, env, clear=True):
+            self.assertEqual(
+                install._active_preview_lan_ip(
+                    user, {"status": "ready", "access": "lan"}
+                ),
+                "",
+            )
+        caddy_path.unlink()
+        caddy_path.write_text(foreign_caddy.read_text())
+
+        # Symlinked parent directory (`control` or `active`) is ignored.
+        foreign_control = self.base / "foreign-control"
+        foreign_control.mkdir()
+        (foreign_control / "state.json").write_text(payload)
+        shutil.rmtree(control)
+        control.symlink_to(foreign_control)
+        with patch.dict(os.environ, env, clear=True):
+            self.assertIsNone(install._active_preview_state(user))
+        control.unlink()
+        active_dir = user / ".bugpilot/previews/active"
+        foreign_active = self.base / "foreign-active"
+        (foreign_active / "control").mkdir(parents=True)
+        (foreign_active / "control/state.json").write_text(payload)
+        shutil.rmtree(active_dir)
+        active_dir.symlink_to(foreign_active)
+        with patch.dict(os.environ, env, clear=True):
+            self.assertIsNone(install._active_preview_state(user))
+
+    def test_rebind_and_restart_rebind_stale_lan_preview(self):
+        env, wrapper = self.managed_services()
+        user = Path(env["HOME"])
+        control = user / ".bugpilot/previews/active/control"
+        control.mkdir(parents=True, exist_ok=True)
+        # Legacy state.json without lan_ip: installer falls back to Caddyfile bind line.
+        (control / "state.json").write_text(
+            json.dumps({"run_id": 12, "status": "ready", "access": "lan"})
+        )
+        (control / "Caddyfile").write_text(
+            "https://192.168.1.10:18443 {\n\tbind 127.0.0.1 192.168.1.10\n}\n"
+        )
+
+        # Offline scheduled `rebind` (bound address no longer on NIC) stays quiet.
+        with (
+            patch.dict(os.environ, env, clear=True),
+            patch.object(install, "rebind", return_value=None),
+            patch.object(install, "address_assigned", return_value=False),
+            patch.object(install, "LaunchAgents") as agents,
+            patch.object(install, "checked") as checked,
+            redirect_stdout(StringIO()),
+        ):
+            install.main(["rebind"])
+        agents.assert_not_called()
+        checked.assert_not_called()
+
+        # Scheduled `rebind` when main service is online on 192.168.9.6 heals stale preview.
+        with (
+            patch.dict(os.environ, env, clear=True),
+            patch.object(install, "rebind", return_value=None),
+            patch.object(install, "address_assigned", return_value=True),
+            patch.object(install, "LaunchAgents") as agents,
+            patch.object(install, "checked") as checked,
+            redirect_stdout(StringIO()),
+        ):
+            install.main(["rebind"])
+        agents.assert_not_called()
+        checked.assert_called_once_with(
+            [wrapper, "preview-rebind", "--ip", "192.168.9.6"],
+            "Could not rebind active web preview",
+            timeout=30,
+        )
+
+        # `start` (not moved) heals a stale LAN preview whose IP differs from managed bound IP.
+        with (
+            patch.dict(os.environ, env, clear=True),
+            patch.object(install, "rebind", return_value=None),
+            patch.object(install, "address_assigned", return_value=True),
+            patch.object(install, "LaunchAgents") as agents,
+            patch.object(install, "start_services"),
+            patch.object(install, "checked") as checked,
+            redirect_stdout(StringIO()),
+        ):
+            agents.return_value.loaded.return_value = list(install.LABELS)
+            install.main(["start"])
+        checked.assert_called_once_with(
+            [wrapper, "preview-rebind", "--ip", "192.168.9.6"],
+            "Could not rebind active web preview",
+            timeout=30,
+        )
+
+        # `restart` prefers managed bound IP over stray terminal BUGPILOT_LAN_IP.
+        with (
+            patch.dict(os.environ, {**env, "BUGPILOT_LAN_IP": "10.0.0.99"}, clear=True),
+            patch.object(install, "rebind", return_value=None),
+            patch.object(install, "address_assigned", return_value=True),
+            patch.object(install, "sync_caddy_config"),
+            patch.object(install, "LaunchAgents") as agents,
+            patch.object(install, "start_services") as start_services,
+            patch.object(install, "checked") as checked,
+            redirect_stdout(StringIO()),
+        ):
+            agents.return_value.loaded.return_value = list(install.LABELS)
+            install.main(["restart"])
+        self.assertEqual(start_services.call_args.args[3], "192.168.9.6")
+        checked.assert_called_once_with(
+            [wrapper, "preview-rebind", "--ip", "192.168.9.6"],
+            "Could not rebind active web preview",
+            timeout=30,
+        )
+
+        # Best-effort: rebind_preview failure logs to stderr without failing `restart`.
+        err = StringIO()
+        with (
+            patch.dict(os.environ, env, clear=True),
+            patch.object(install, "rebind", return_value=None),
+            patch.object(install, "address_assigned", return_value=True),
+            patch.object(install, "sync_caddy_config"),
+            patch.object(install, "LaunchAgents") as agents,
+            patch.object(install, "start_services"),
+            patch.object(
+                install,
+                "checked",
+                side_effect=install.InstallError(
+                    "Could not rebind active web preview (exit 1)."
+                ),
+            ),
+            redirect_stdout(StringIO()),
+            redirect_stderr(err),
+        ):
+            agents.return_value.loaded.return_value = list(install.LABELS)
+            install.main(["restart"])
+        self.assertIn("Could not rebind active web preview", err.getvalue())
+
+        # `rebind` after an IP move invokes preview-rebind with the moved IP.
+        with (
+            patch.dict(os.environ, env, clear=True),
+            patch.object(install, "rebind", return_value="192.168.10.7"),
+            patch.object(install, "sync_domain_dns"),
+            patch.object(install, "refresh_qr"),
+            patch.object(install, "LaunchAgents") as agents,
+            patch.object(install, "start_services"),
+            patch.object(install, "checked") as checked,
+            redirect_stdout(StringIO()),
+        ):
+            agents.return_value.loaded.return_value = list(install.LABELS)
+            install.main(["rebind"])
+        checked.assert_called_once_with(
+            [wrapper, "preview-rebind", "--ip", "192.168.10.7"],
+            "Could not rebind active web preview",
+            timeout=30,
+        )
+
+        # `restart` skips spawning preview-rebind when the active preview is loopback-only.
+        (control / "state.json").write_text(
+            json.dumps({"run_id": 13, "status": "ready", "access": "loopback"})
+        )
+        with (
+            patch.dict(os.environ, env, clear=True),
+            patch.object(install, "rebind", return_value=None),
+            patch.object(install, "address_assigned", return_value=True),
+            patch.object(install, "sync_caddy_config"),
+            patch.object(install, "LaunchAgents") as agents,
+            patch.object(install, "start_services"),
+            patch.object(install, "checked") as checked,
+            redirect_stdout(StringIO()),
+        ):
+            agents.return_value.loaded.return_value = list(install.LABELS)
+            install.main(["restart"])
+        checked.assert_not_called()
+
+    def test_cli_preview_errors_and_scheduled_stale_preview_rebind(self):
+        from bugpilot import __main__ as cli_main
+        from bugpilot import preview as preview_mod
+        from bugpilot.previews.shared import PreviewError
+
+        home = self.base / "cli-home"
+        home.mkdir(mode=0o700)
+        cli_env = {
+            "HOME": str(self.base / "user"),
+            "BUGPILOT_HOME": str(home),
+            "BUGPILOT_LAN_IP": "127.0.0.1",
+            "PATH": "/usr/bin:/bin",
+        }
+
+        # preview-stop and preview-rebind convert PreviewError to clean CLI error exit 1.
+        for argv, target in (
+            (["preview-stop"], "stop"),
+            (["preview-rebind", "--ip", "192.168.9.6"], "rebind_lan"),
+        ):
+            err = StringIO()
+            with (
+                patch.dict(os.environ, cli_env, clear=True),
+                patch.object(
+                    preview_mod, target, side_effect=PreviewError("预览进程身份异常")
+                ),
+                redirect_stderr(err),
+            ):
+                code = cli_main.main(argv)
+            self.assertEqual(code, 1)
+            self.assertIn("预览进程身份异常", err.getvalue())
+
+        # Scheduled run heals stale LAN preview via real preview.lan_binding_stale()
+        # even when the main service binding is healthy.
+        previews_dir = self.base / "cli-previews"
+        control = previews_dir / "active/control"
+        control.mkdir(parents=True)
+        (control / "state.json").write_text(
+            json.dumps(
+                {
+                    "run_id": 15,
+                    "status": "ready",
+                    "access": "lan",
+                    "lan_ip": "192.168.1.10",
+                    "url": "https://192.168.1.10:18443",
+                }
+            )
+        )
+        live_env = {
+            **cli_env,
+            "BUGPILOT_LAN_IP": "192.168.9.6",
+            "BUGPILOT_PREVIEWS": str(previews_dir),
+        }
+        with (
+            patch.dict(os.environ, live_env, clear=True),
+            patch.object(cli_main, "binding_stale", return_value=False),
+            patch.object(preview_mod, "rebind_lan", return_value=True) as rebind_lan,
+            patch("bugpilot.worker.run", return_value=[]) as scan,
+            redirect_stdout(StringIO()),
+        ):
+            code = cli_main.main(["run", "--scheduled"])
+        self.assertEqual(code, 0)
+        rebind_lan.assert_called_once_with()
+        scan.assert_called_once_with(None, True)
+
+        # Best-effort: failure in preview rebind never aborts the scheduled worker scan.
+        err = StringIO()
+        with (
+            patch.dict(os.environ, cli_env, clear=True),
+            patch.object(cli_main, "binding_stale", return_value=False),
+            patch.object(preview_mod, "lan_binding_stale", return_value=True),
+            patch.object(
+                preview_mod, "rebind_lan", side_effect=PreviewError("重绑临时失败")
+            ),
+            patch("bugpilot.worker.run", return_value=[]) as scan,
+            redirect_stdout(StringIO()),
+            redirect_stderr(err),
+        ):
+            code = cli_main.main(["run", "--scheduled"])
+        self.assertEqual(code, 0)
+        self.assertIn("重绑临时失败", err.getvalue())
+        scan.assert_called_once_with(None, True)
 
 
 if __name__ == "__main__":

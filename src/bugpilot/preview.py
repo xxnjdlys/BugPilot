@@ -25,7 +25,7 @@ import subprocess
 import sys
 import tarfile
 import time
-from urllib.parse import quote
+from urllib.parse import quote, urlparse
 
 from . import db, isolation, notify, repair, runlog
 from .models import (
@@ -43,6 +43,11 @@ NODE_MIN = (24, 20, 0)
 NODE_MAX = (25, 0, 0)
 _NODE_SEMVER = re.compile(r"v?(\d+)\.(\d+)\.(\d+)\Z")
 _PREVIEW = shared.MARKER
+# Mirrors `scripts/install.py::_PREVIEW_BIND_IP_RE`.
+_BIND_LAN_IP_RE = re.compile(
+    r"^\s*bind\s+127\.0\.0\.1\s+([0-9]+\.[0-9]+\.[0-9]+\.[0-9]+)\b",
+    re.MULTILINE,
+)
 _STATIC_QUEUE_LABEL = "本机静态预览"
 _STATIC_LAN_QUEUE_LABEL = "静态预览"
 ADMIN_MERGE_NOTE = "管理员关闭时确认合入"
@@ -143,6 +148,115 @@ def _supervisor_alive(value: dict) -> bool:
     return "preview-worker" in command and str(value.get("run_id")) in command
 
 
+def _valid_private_ipv4(raw: str) -> str:
+    candidate = raw.strip()
+    if not candidate:
+        return ""
+    try:
+        address = ipaddress.ip_address(candidate)
+    except ValueError:
+        return ""
+    if address.version != 4 or not any(
+        address in network for network in db.PRIVATE_LAN
+    ):
+        return ""
+    return candidate
+
+
+def _parse_int(value: object) -> int:
+    if isinstance(value, bool):
+        return 0
+    try:
+        return int(value) if value is not None else 0
+    except (TypeError, ValueError):
+        return 0
+
+
+def _current_domain_cert() -> tuple[str, int]:
+    from . import domain
+
+    ready = domain.ready_cert()
+    if ready is None:
+        return "", 0
+    try:
+        mtime = int(ready[1].stat().st_mtime_ns)
+    except OSError:
+        mtime = 0
+    return ready[0], mtime
+
+
+def _state_lan_ip(value: dict, root: Path | None = None) -> str:
+    raw = str(value.get("lan_ip") or "").strip()
+    if raw:
+        return raw
+    caddyfile = (root or _root()) / "control/Caddyfile"
+    if not caddyfile.is_file() or caddyfile.is_symlink():
+        return ""
+    try:
+        text = caddyfile.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return ""
+    match = _BIND_LAN_IP_RE.search(text)
+    return match.group(1) if match else ""
+
+
+def _lan_binding_matches(current: dict, target_ip: str) -> bool:
+    bound_ip = _state_lan_ip(current)
+    if not bound_ip or bound_ip != target_ip:
+        return False
+    if current.get("status") != "ready":
+        return True
+    custom_domain, current_mtime = _current_domain_cert()
+    expected_host = (custom_domain or target_ip).lower()
+    actual_host = (urlparse(str(current.get("url") or "")).hostname or "").lower()
+    if actual_host != expected_host:
+        return False
+    if custom_domain:
+        recorded_mtime = _parse_int(current.get("domain_cert_mtime"))
+        if current_mtime and recorded_mtime != current_mtime:
+            return False
+    return True
+
+
+def _active_lan_context(lan_ip: str | None = None) -> tuple[dict, str] | None:
+    """Return `(state, target_ip)` when an active LAN preview exists and target_ip is valid."""
+    current = state()
+    run_id = current.get("run_id")
+    status = current.get("status")
+    if not run_id or status not in {"starting", "ready"}:
+        return None
+    access = str(current.get("access") or "")
+    if access not in ("", "lan"):
+        return None
+    bound_ip = _state_lan_ip(current)
+    if not bound_ip:
+        return None
+    raw_target = lan_ip.strip() if lan_ip and lan_ip.strip() else db.lan_ip()
+    target_ip = _valid_private_ipv4(raw_target)
+    if not target_ip:
+        return None
+    return current, target_ip
+
+
+def _active_lan_is_stale(current: dict, target_ip: str) -> bool:
+    if not _lan_binding_matches(current, target_ip):
+        return True
+    if not _supervisor_alive(current):
+        return True
+    if current.get("status") == "ready" and not _pid_exists(current.get("caddy_pid")):
+        return True
+    return False
+
+
+def lan_binding_stale(lan_ip: str | None = None) -> bool:
+    """Fast read-only check whether an active LAN preview needs rebinding."""
+    ctx = _active_lan_context(lan_ip)
+    if ctx is None:
+        return False
+    current, target_ip = ctx
+    return _active_lan_is_stale(current, target_ip)
+
+
 def _reset(root: Path) -> None:
     if root.exists():
         if root.is_symlink() or not (root / _PREVIEW).is_file():
@@ -210,7 +324,7 @@ def _write(conn=None):
             yield owned
 
 
-def enqueue(pid: str, number: int, conn=None) -> int:
+def enqueue(pid: str, number: int, conn=None, *, allow_retest: bool = False) -> int:
     """Persist a preview run; authorization stays in the web integration."""
     external = conn
     parent = _parent()
@@ -251,7 +365,8 @@ def enqueue(pid: str, number: int, conn=None) -> int:
             bug = conn.execute(
                 "SELECT * FROM bugs WHERE project_id=? AND number=?", (pid, number)
             ).fetchone()
-            if not bug or bug["status"] != "modified":
+            allowed_statuses = ("modified", "retest") if allow_retest else ("modified",)
+            if not bug or bug["status"] not in allowed_statuses:
                 raise PreviewError("只有已修改的 Bug 可以启动预览")
             project = conn.execute(
                 "SELECT * FROM projects WHERE id=?", (pid,)
@@ -1211,17 +1326,9 @@ def enqueue_project_static(
         raise PreviewError(source.error or "无法读取主分支")
     if not entry.configured or not entry.enabled or not entry.build_ready:
         raise PreviewError("请先登记网页静态预览配方并在项目设置中启用")
+    external = conn
     pid = project["id"]
     repos = json.loads(project["repos"])
-    if not static.eligible(conn, pid, repos):
-        raise PreviewError("当前项目未启用可用的网页静态预览配方")
-    repo = repos[0]
-    static_cfg = static.config(conn, pid)
-    queue_label = (
-        f"{_STATIC_LAN_QUEUE_LABEL} · 主分支预览"
-        if static_cfg and static_cfg.get("access") == "lan"
-        else f"{_STATIC_QUEUE_LABEL} · 主分支预览"
-    )
     parent = _parent()
     _private(parent)
     with (parent / "lock").open("a") as lock:
@@ -1246,29 +1353,39 @@ def enqueue_project_static(
                 mark_failed(
                     int(active["run_id"]),
                     "上次预览已中断，请重新启动",
-                    conn=conn,
+                    conn=external,
                 )
-        existing = conn.execute(
-            "SELECT * FROM runs WHERE stage='preview' AND result IN ('starting','ready') "
-            "ORDER BY id DESC LIMIT 1"
-        ).fetchone()
-        if existing and (
-            replacing_run_id is None or int(existing["id"]) != replacing_run_id
-        ):
-            raise PreviewError("已有预览正在运行，请先停止后再启动")
-        cursor = conn.execute(
-            "INSERT INTO runs(project_id,number,stage,result,started_at,heartbeat,branch,commits,summary) "
-            "VALUES(?,NULL,'preview','starting',?,?,?,?,?)",
-            (
-                pid,
-                db.now(),
-                int(time.time()),
-                source.branch,
-                json.dumps([f"{repo['name']}: {source.commit}"]),
-                queue_label,
-            ),
-        )
-        run_id = int(cursor.lastrowid)
+        with _write(external) as write_conn:
+            if not static.eligible(write_conn, pid, repos):
+                raise PreviewError("当前项目未启用可用的网页静态预览配方")
+            repo = repos[0]
+            static_cfg = static.config(write_conn, pid)
+            queue_label = (
+                f"{_STATIC_LAN_QUEUE_LABEL} · 主分支预览"
+                if static_cfg and static_cfg.get("access") == "lan"
+                else f"{_STATIC_QUEUE_LABEL} · 主分支预览"
+            )
+            existing = write_conn.execute(
+                "SELECT * FROM runs WHERE stage='preview' AND result IN ('starting','ready') "
+                "ORDER BY id DESC LIMIT 1"
+            ).fetchone()
+            if existing and (
+                replacing_run_id is None or int(existing["id"]) != replacing_run_id
+            ):
+                raise PreviewError("已有预览正在运行，请先停止后再启动")
+            cursor = write_conn.execute(
+                "INSERT INTO runs(project_id,number,stage,result,started_at,heartbeat,branch,commits,summary) "
+                "VALUES(?,NULL,'preview','starting',?,?,?,?,?)",
+                (
+                    pid,
+                    db.now(),
+                    int(time.time()),
+                    source.branch,
+                    json.dumps([f"{repo['name']}: {source.commit}"]),
+                    queue_label,
+                ),
+            )
+            run_id = int(cursor.lastrowid)
         if not active_is_self_replace:
             try:
                 _reset(_root())
@@ -1289,7 +1406,7 @@ def enqueue_project_static(
                 mark_failed(
                     run_id,
                     f"无法建立预览控制目录：{exc}",
-                    conn=conn,
+                    conn=external,
                     notify_failure=False,
                 )
                 raise
@@ -1599,6 +1716,11 @@ class Supervisor:
             cfg = static.config(conn, self.req.project_id)
         if cfg is None:
             raise PreviewError("静态预览配置不存在")
+        _save(
+            self.root,
+            access=cfg["access"],
+            lan_ip=db.lan_ip() if cfg["access"] == "lan" else "",
+        )
         source = self.root / "source"
         dist = self.root / "dist"
         snapshot(self.req, source, git_home)
@@ -1662,8 +1784,13 @@ class Supervisor:
                 csp_mode=csp_mode,
             )
             ready_domain = domain.ready_cert()
+            domain_cert_mtime = 0
             if ready_domain is not None:
                 d_host, d_cert, d_key = ready_domain
+                try:
+                    domain_cert_mtime = int(d_cert.stat().st_mtime_ns)
+                except OSError:
+                    domain_cert_mtime = 0
                 cfg_text = domain.add_caddy_domain_block(
                     cfg_text,
                     domain_host=d_host,
@@ -1686,6 +1813,7 @@ class Supervisor:
             cert = db.home() / "caddy/data/caddy/pki/authorities/local/root.crt"
         else:
             ip = ""
+            domain_cert_mtime = 0
             port = _free_port()
             url = f"http://127.0.0.1:{port}"
             config_path.write_text(
@@ -1716,7 +1844,14 @@ class Supervisor:
                 stderr=subprocess.STDOUT,
                 start_new_session=True,
             )
-        _save(self.root, caddy_pid=self.caddy.pid, public_port=port, access=access)
+        _save(
+            self.root,
+            caddy_pid=self.caddy.pid,
+            public_port=port,
+            access=access,
+            lan_ip=ip,
+            domain_cert_mtime=domain_cert_mtime,
+        )
         for _ in range(120):
             if self.stopping:
                 return
@@ -1737,7 +1872,15 @@ class Supervisor:
                 return
             self._static_repositories(conn)
             _mark(self.req.run_id, "ready", url=url, conn=conn)
-        _save(self.root, status="ready", url=url, access=access, error="")
+        _save(
+            self.root,
+            status="ready",
+            url=url,
+            access=access,
+            lan_ip=ip,
+            domain_cert_mtime=domain_cert_mtime,
+            error="",
+        )
         while not self.stopping and self.caddy.poll() is None:
             time.sleep(1)
         if not self.stopping:
@@ -1762,6 +1905,8 @@ class Supervisor:
                 token=self.token,
                 commit=self.req.fix,
                 branch=self.req.repo.work_branch,
+                access="lan" if self.req.kind != static.KIND else "",
+                lan_ip=db.lan_ip() if self.req.kind != static.KIND else "",
                 app_pid=0,
                 caddy_pid=0,
                 child_pid=0,
@@ -1864,8 +2009,13 @@ class Supervisor:
             public = _free_port(ip)
             config = caddy_config(ip, public, backend)
             ready_domain = domain.ready_cert()
+            domain_cert_mtime = 0
             if ready_domain is not None:
                 d_host, d_cert, d_key = ready_domain
+                try:
+                    domain_cert_mtime = int(d_cert.stat().st_mtime_ns)
+                except OSError:
+                    domain_cert_mtime = 0
                 config = domain.add_caddy_domain_block(
                     config,
                     domain_host=d_host,
@@ -1924,6 +2074,9 @@ class Supervisor:
                 backend_port=backend,
                 public_port=public,
                 url=url,
+                access="lan",
+                lan_ip=ip,
+                domain_cert_mtime=domain_cert_mtime,
             )
             caddy = shutil.which("caddy")
             if not caddy:
@@ -1981,7 +2134,15 @@ class Supervisor:
             else:
                 raise PreviewError("预览健康检查超时")
             _mark(self.req.run_id, "ready", url=url)
-            _save(self.root, status="ready", url=url, error="")
+            _save(
+                self.root,
+                status="ready",
+                url=url,
+                access="lan",
+                lan_ip=ip,
+                domain_cert_mtime=domain_cert_mtime,
+                error="",
+            )
             result = "ready"
             while (
                 not self.stopping
@@ -2045,12 +2206,19 @@ def run(run_id: int) -> None:
         Supervisor(request(run_id)).run()
 
 
-def wake(run_id: int) -> subprocess.Popen:
+def wake(run_id: int, *, lan_ip: str = "") -> subprocess.Popen:
     log = db.home() / "logs" / "preview-supervisor.log"
     _private(log.parent)
+    env = None
+    if lan_ip:
+        valid_ip = _valid_private_ipv4(lan_ip)
+        if not valid_ip:
+            raise PreviewError("预览需要有效的 RFC 1918 局域网 IPv4")
+        env = {**os.environ, "BUGPILOT_LAN_IP": valid_ip}
     with log.open("ab") as out:
         return subprocess.Popen(
             [sys.executable, "-P", "-m", "bugpilot", "preview-worker", str(run_id)],
+            env=env,
             stdin=subprocess.DEVNULL,
             stdout=out,
             stderr=subprocess.STDOUT,
@@ -2058,13 +2226,41 @@ def wake(run_id: int) -> subprocess.Popen:
         )
 
 
-def stop(*, expected_run_id: int | None = None) -> None:
+def _log_rebind_error(message: str) -> None:
+    line = f"[{db.now()}] preview-rebind: {message}\n"
+    try:
+        log = db.home() / "logs" / "preview-supervisor.log"
+        _private(log.parent)
+        with log.open("a", encoding="utf-8") as out:
+            out.write(line)
+    except OSError:
+        pass
+    try:
+        sys.stderr.write(line)
+    except OSError:
+        pass
+
+
+def stop(*, expected_run_id: int | None = None) -> bool:
     current = state()
     run_id = current.get("run_id")
     if not run_id:
-        return
-    if expected_run_id is not None and int(run_id) != expected_run_id:
-        return
+        return False
+    target_run_id = int(run_id)
+    if expected_run_id is not None and target_run_id != expected_run_id:
+        return False
+    was_active = current.get("status") in {"starting", "ready"}
+    if was_active:
+        try:
+            with db.connect() as conn:
+                row = conn.execute(
+                    "SELECT result FROM runs WHERE id=? AND stage='preview'",
+                    (target_run_id,),
+                ).fetchone()
+            if row is not None and row["result"] not in {"starting", "ready"}:
+                was_active = False
+        except (sqlite3.Error, OSError):
+            pass
     pid = current.get("supervisor_pid")
     if _pid_exists(pid):
         alive = _supervisor_alive(current)
@@ -2078,7 +2274,14 @@ def stop(*, expected_run_id: int | None = None) -> None:
                 time.sleep(0.1)
             if _supervisor_alive(current):
                 os.killpg(pid, signal.SIGKILL)
-    current = state() or current
+    latest = state()
+    if (
+        expected_run_id is not None
+        and latest.get("run_id") is not None
+        and int(latest["run_id"]) != expected_run_id
+    ):
+        return False
+    current = latest or current
     for key in ("child_pid", "app_pid", "caddy_pid"):
         child = current.get(key)
         if not _pid_exists(child):
@@ -2100,7 +2303,103 @@ def stop(*, expected_run_id: int | None = None) -> None:
         child = current.get(key)
         if _pid_exists(child):
             os.kill(child, signal.SIGKILL)
-    if current.get("status") in {"starting", "ready"}:
-        _mark(int(run_id), "stopped")
-    _save(_root(), status="stopped", app_pid=0, caddy_pid=0, child_pid=0)
-    _cleanup(_root())
+    parent = _parent()
+    _private(parent)
+    with (parent / "lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        latest = state()
+        latest_run_id = latest.get("run_id")
+        if expected_run_id is not None and (
+            latest_run_id is None or int(latest_run_id) != expected_run_id
+        ):
+            return False
+        if (
+            expected_run_id is None
+            and latest_run_id is not None
+            and int(latest_run_id) != target_run_id
+        ):
+            return False
+        if (latest or current).get("status") in {"starting", "ready"}:
+            _mark(target_run_id, "stopped")
+        _save(_root(), status="stopped", app_pid=0, caddy_pid=0, child_pid=0)
+        _cleanup(_root())
+    return was_active
+
+
+def rebind_lan(new_ip: str = "") -> bool:
+    """Stop an active LAN preview bound to a stale IP/domain and restart it on the current binding.
+
+    Returns True when a stale LAN preview was stopped (and re-enqueued if still eligible),
+    or False when no active LAN preview needs rebinding.
+    """
+    ctx = _active_lan_context(new_ip)
+    if ctx is None:
+        return False
+    current, target_ip = ctx
+    if not _active_lan_is_stale(current, target_ip):
+        return False
+
+    old_run_id = int(current["run_id"])
+    pid = str(current.get("project_id") or "")
+    number = current.get("number")
+    kind = str(current.get("kind") or "")
+    if not stop(expected_run_id=old_run_id):
+        return False
+    if not pid:
+        return True
+
+    new_run_id = 0
+    try:
+        if number is None and kind == static.KIND:
+            project = None
+            view_data = None
+            with db.connect() as conn:
+                row = conn.execute(
+                    "SELECT * FROM projects WHERE id=?", (pid,)
+                ).fetchone()
+                if row is not None:
+                    project = dict(row)
+                    view_data = project_view(conn, row, admin=True)
+            if project is not None and view_data is not None:
+                entry = next(
+                    (
+                        item
+                        for item in view_data.platforms
+                        if item.platform == static.KIND
+                    ),
+                    None,
+                )
+                if entry is not None:
+                    new_run_id = enqueue_project_static(None, project, view_data, entry)
+        elif isinstance(number, int) and not isinstance(number, bool):
+            new_run_id = enqueue(pid, number, allow_retest=True)
+    except (PreviewError, sqlite3.Error, OSError) as exc:
+        _log_rebind_error(
+            f"重绑后重新入队失败（project={pid}, number={number}）：{exc}"
+        )
+        return True
+    if new_run_id:
+        try:
+            wake(new_run_id, lan_ip=target_ip)
+        except (PreviewError, OSError) as exc:
+            _log_rebind_error(f"重绑后拉起预览 #{new_run_id} 失败：{exc}")
+            mark_failed(
+                new_run_id,
+                f"重绑后无法启动预览：{exc}",
+                notify_failure=False,
+            )
+            parent = _parent()
+            _private(parent)
+            with (parent / "lock").open("a") as lock:
+                fcntl.flock(lock, fcntl.LOCK_EX)
+                if state().get("run_id") == new_run_id:
+                    _save(
+                        _root(),
+                        status="failed",
+                        error=str(exc)[:2000],
+                        app_pid=0,
+                        caddy_pid=0,
+                        child_pid=0,
+                    )
+                    _cleanup(_root())
+    return True

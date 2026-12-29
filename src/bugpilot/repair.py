@@ -1356,6 +1356,31 @@ def _timing(marks, stats):
     return "耗时：" + " · ".join(parts)
 
 
+def _unfinished_worktree_changes(repos, home) -> bool:
+    """Fold back Agent commits on repair branches and check for unfinished edits."""
+    dirty = False
+    for repo in repos:
+        try:
+            branch = (
+                _git(repo.worktree, home, "rev-parse", "--abbrev-ref", "HEAD")
+                .decode()
+                .strip()
+            )
+            if branch != repo.work_branch.removeprefix("refs/heads/"):
+                dirty = True
+                continue
+            if (
+                _git(repo.worktree, home, "rev-parse", "HEAD").decode().strip()
+                != repo.base
+            ):
+                _git(repo.worktree, home, "reset", "--soft", repo.base)
+            if any(not _skipped(entry) for entry in _worktree_status(repo, home)):
+                dirty = True
+        except RepairError:
+            dirty = True
+    return dirty
+
+
 def _agent_repair(
     repos,
     *,
@@ -1392,19 +1417,36 @@ def _agent_repair(
         result.update(analysis=report.analysis, summary=report.summary)
     else:
         result["analysis"] = "Agent 未返回有效报告"
+    raw_detail = outcome.detail or ""
+    safe_detail = (
+        "服务商返回错误（内容已脱敏，详见本机私密日志）"
+        if raw_detail and _SECRET.search(raw_detail)
+        else raw_detail
+    )
     failure = {
-        "timeout": f"Agent 未能完成：运行{outcome.detail}后被终止",
-        "crashed": f"Agent 未能完成：{outcome.detail}",
+        "timeout": f"Agent 未能完成：运行{safe_detail}后被终止",
+        "crashed": f"Agent 未能完成：{safe_detail}",
         "no_report": "Agent 没有调用 bugpilot_report 提交报告",
     }.get(outcome.error, "")
     home = temp / "git"
+    if outcome.error:
+        reason = failure or f"Agent 未能完成：{outcome.error}"
+        if _unfinished_worktree_changes(repos, home):
+            raise RepairError(
+                f"{reason}；工作树中的未完成改动未提交，请人工查看修复分支或重试"
+            )
+        raise RepairError(reason)
     changes = {repo.name: _changes(repo, home) for repo in repos}
     if not any(changes.values()):
         if report and report.status != "modified":
             result["result"] = report.status
             return result
-        raise RepairError(failure or "Agent 没有留下任何改动；未提交")
-    if report and report.status != "modified":
+        raise RepairError("Agent 没有留下任何改动；未提交")
+    if not report:
+        raise RepairError(
+            "Agent 未返回有效报告；工作树中的改动未提交，请人工查看修复分支"
+        )
+    if report.status != "modified":
         result["result"] = report.status
         raise RepairError(
             "Agent 未声明完成修复；工作树中的改动未提交，请人工查看修复分支"
@@ -1419,9 +1461,8 @@ def _agent_repair(
         # The Agent verified this repair; BugPilot did not.
         result["unverified"] = True
         result["tests"].append(f"{repo.name}：未经独立验证，由 Agent 自行修复和验证")
-        if report:
-            for line in report.verification[:20]:
-                result["tests"].append(f"{repo.name}：Agent 自述 {line[:300]}")
+        for line in report.verification[:20]:
+            result["tests"].append(f"{repo.name}：Agent 自述 {line[:300]}")
         if on_commit is not None:
             try:
                 on_commit(commit)

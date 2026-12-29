@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, shallowRef } from 'vue'
+import { computed, onMounted, onUnmounted, shallowRef, useTemplateRef, watch } from 'vue'
 import { api, checked } from '../api'
 import { useMutation } from '../composables/useMutation'
 import { IMAGE_LIMIT, uploadAttachment } from '../uploads'
@@ -11,7 +11,84 @@ const comment = shallowRef('')
 const commentInvalid = shallowRef(false)
 const files = shallowRef<File[]>([])
 const checking = shallowRef(false)
+const draggingFiles = shallowRef(false)
+const picker = useTemplateRef<InstanceType<typeof ImagePicker>>('picker')
 const reply = useMutation()
+let dragDepth = 0
+
+const remainingLimit = computed(() => Math.max(0, IMAGE_LIMIT - props.attachmentCount))
+const canDropFiles = computed(
+  () => !reply.pending.value && !checking.value && files.value.length < remainingLimit.value,
+)
+const acceptsDrop = computed(
+  () => !reply.pending.value && !checking.value && remainingLimit.value > 0,
+)
+
+function resetFormDrag() {
+  dragDepth = 0
+  draggingFiles.value = false
+}
+
+watch(canDropFiles, (allowed) => {
+  if (!allowed) resetFormDrag()
+})
+
+watch(files, (current) => {
+  if (current.length && commentInvalid.value && comment.value.trim().length <= 12_000) {
+    commentInvalid.value = false
+  }
+})
+
+function hasFormFiles(event: DragEvent): boolean {
+  return picker.value ? picker.value.hasDraggedFiles(event.dataTransfer) : false
+}
+
+function onFormDragEnter(event: DragEvent) {
+  if (!hasFormFiles(event)) return
+  event.preventDefault()
+  dragDepth += 1
+  draggingFiles.value = canDropFiles.value
+}
+
+function onFormDragOver(event: DragEvent) {
+  if (!hasFormFiles(event)) return
+  event.preventDefault()
+  if (event.dataTransfer) {
+    event.dataTransfer.dropEffect = acceptsDrop.value ? 'copy' : 'none'
+  }
+  if (dragDepth === 0) dragDepth = 1
+  draggingFiles.value = canDropFiles.value
+}
+
+function onFormDragLeave(event: DragEvent) {
+  if (!hasFormFiles(event)) return
+  const target = event.currentTarget
+  if (target instanceof HTMLElement && event.relatedTarget instanceof Node) {
+    if (target.contains(event.relatedTarget)) {
+      dragDepth = Math.max(1, dragDepth - 1)
+    } else {
+      resetFormDrag()
+    }
+    return
+  }
+  dragDepth = Math.max(0, dragDepth - 1)
+  if (dragDepth === 0) draggingFiles.value = false
+}
+
+function onFormDrop(event: DragEvent) {
+  resetFormDrag()
+  if (event.defaultPrevented || !hasFormFiles(event)) return
+  picker.value?.handleDrop(event)
+}
+
+onMounted(() => {
+  window.addEventListener('dragend', resetFormDrag)
+  window.addEventListener('blur', resetFormDrag)
+})
+onUnmounted(() => {
+  window.removeEventListener('dragend', resetFormDrag)
+  window.removeEventListener('blur', resetFormDrag)
+})
 
 const hasText = computed(() => comment.value.trim().length > 0)
 const submitText = computed(() => {
@@ -61,7 +138,15 @@ function submitReply() {
   <section class="panel" aria-labelledby="reply-title" data-od-id="issue-reply">
     <div class="panel-head"><h2 id="reply-title">补充信息</h2></div>
     <div class="inset stack">
-      <form class="form-stack" @submit.prevent="submitReply">
+      <form
+        class="form-stack reply-form"
+        :class="{ 'reply-drop': draggingFiles && canDropFiles }"
+        @submit.prevent="submitReply"
+        @dragenter="onFormDragEnter"
+        @dragover="onFormDragOver"
+        @dragleave="onFormDragLeave"
+        @drop="onFormDrop"
+      >
         <label class="field"
           ><span>评论</span
           ><textarea
@@ -70,13 +155,14 @@ function submitReply() {
             maxlength="12000"
             :aria-invalid="commentInvalid"
             :disabled="reply.pending.value"
-            placeholder="补充复现情况或记录复测结果（可直接粘贴多张截图，图文一并发送）…"
+            placeholder="补充复现情况或记录复测结果（可直接粘贴或拖入多张截图，图文一并发送）…"
             @input="commentInvalid = false"
           />
         </label>
         <ImagePicker
+          ref="picker"
           v-model="files"
-          :limit="Math.max(0, IMAGE_LIMIT - attachmentCount)"
+          :limit="remainingLimit"
           :disabled="reply.pending.value"
           @checking="checking = $event"
         />
@@ -85,7 +171,7 @@ function submitReply() {
             commentInvalid
               ? comment.trim().length > 12_000
                 ? '评论内容不得超过 12,000 字符。'
-                : '请填写评论内容或粘贴要上传的截图。'
+                : '请填写评论内容或添加要上传的截图。'
               : reply.error.value
           }}
         </p>
@@ -102,3 +188,9 @@ function submitReply() {
     </div>
   </section>
 </template>
+
+<style scoped>
+.reply-form.reply-drop textarea.input {
+  background: var(--yellow-soft);
+}
+</style>

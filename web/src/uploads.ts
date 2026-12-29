@@ -5,6 +5,12 @@ export const IMAGE_LIMIT = 8
 export const IMAGE_BYTES = 10 * 1024 * 1024
 export const IMAGE_PIXELS = 24_000_000
 export const IMAGE_TYPES = ['image/png', 'image/jpeg', 'image/webp']
+const IMAGE_EXTENSION_TYPES: Record<string, string> = {
+  '.png': 'image/png',
+  '.jpg': 'image/jpeg',
+  '.jpeg': 'image/jpeg',
+  '.webp': 'image/webp',
+}
 export const CLIENT_NORMALIZE_BYTES = 2 * 1024 * 1024
 export const CLIENT_NORMALIZE_MAX_SIDE = 2560
 
@@ -29,8 +35,17 @@ export function ipaFileError(file: File) {
   return ''
 }
 
+/** 某些桌面环境拖入图片（如 .webp）时 File.type 可能为空或通用二进制，按扩展名兜底推断 MIME。 */
+export function effectiveImageType(file: File): string {
+  const declared = file.type.trim().toLowerCase()
+  if (declared === 'image/jpg') return 'image/jpeg'
+  if (declared && declared !== 'application/octet-stream') return declared
+  const match = /\.[a-z0-9]+$/i.exec(file.name.trim())
+  return match ? (IMAGE_EXTENSION_TYPES[match[0].toLowerCase()] ?? '') : ''
+}
+
 export function fileError(file: File) {
-  if (!IMAGE_TYPES.includes(file.type)) return '只支持 PNG、JPEG 或 WebP 图片。'
+  if (!IMAGE_TYPES.includes(effectiveImageType(file))) return '只支持 PNG、JPEG 或 WebP 图片。'
   if (!file.size || file.size > IMAGE_BYTES) return '图片不可为空，且每张不得超过 10 MiB。'
   return ''
 }
@@ -52,8 +67,9 @@ export function validateDimensions(url: string): Promise<string> {
  * 保留人工查看的 2.5K 高清分辨率，同时避免超出 10 MiB 上限并加速多图连续粘贴上传。
  */
 export async function normalizeImageForUpload(file: File): Promise<File> {
+  const mediaType = effectiveImageType(file)
   if (
-    !IMAGE_TYPES.includes(file.type) ||
+    !IMAGE_TYPES.includes(mediaType) ||
     file.size <= CLIENT_NORMALIZE_BYTES ||
     typeof document === 'undefined'
   ) {
@@ -86,7 +102,7 @@ export async function normalizeImageForUpload(file: File): Promise<File> {
     const ctx = canvas.getContext('2d')
     if (!ctx) return file
     ctx.drawImage(img, 0, 0, targetW, targetH)
-    const outType = file.type === 'image/png' ? 'image/webp' : file.type
+    const outType = mediaType === 'image/png' ? 'image/webp' : mediaType
     const blob = await new Promise<Blob | null>((resolve) =>
       canvas.toBlob((result) => resolve(result), outType, 0.9),
     )
