@@ -410,6 +410,21 @@ class InspectEnvTests(unittest.TestCase):
                 inspect_project(self.repo)["stacks"][0]["manager_installed"]
             )
 
+    def test_preview_uses_brew_alias_and_install_uses_verified_target(self):
+        from bugpilot import inspect_env
+
+        brew = self.home / "brew"
+        target = self.write("Cellar/fvm/3.2/bin/fvm-cli", root=brew, executable=True)
+        alias = brew / "bin/fvm"
+        alias.parent.mkdir()
+        alias.symlink_to(target)
+        with (
+            patch("bugpilot.detect._BREW", (brew,)),
+            patch("bugpilot.host.version_manager_bins", return_value=[alias.parent]),
+        ):
+            self.assertEqual(inspect_env._which_trusted("fvm", self.home), str(alias))
+            self.assertEqual(inspect_env._manager_entry("fvm", self.home), target)
+
     def test_range_is_not_a_pin_and_path_cannot_supply_an_untrusted_manager(self):
         self.init_git()
         self.write("package.json", '{"engines":{"node":"<20"}}')
@@ -711,7 +726,7 @@ class InspectEnvTests(unittest.TestCase):
             patch.object(
                 inspect_env,
                 "_which_trusted",
-                side_effect=lambda name, _home=None: {
+                side_effect=lambda name, _home=None, *, canonical=False: {
                     "fvm": "/opt/homebrew/bin/fvm",
                     "pod": "/opt/homebrew/bin/pod",
                 }.get(name, ""),

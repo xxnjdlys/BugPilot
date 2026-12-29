@@ -222,11 +222,12 @@ def _format_ver(ver: tuple[int, int, int]) -> str:
     return f"{ver[0]}.{ver[1]}.{ver[2]}"
 
 
-def _which_trusted(binary: str, home: Path) -> str | None:
+def _which_trusted(binary: str, home: Path, *, canonical: bool = False) -> str | None:
+    """Preview needs the bin alias on PATH. Install runs the verified file directly."""
     for folder in (*host.version_manager_bins(home), *detect._SYSTEM):
         path = Path(folder) / binary
-        if detect._executable(path, path.parent):
-            return str(path)
+        if target := detect._executable(path, path.parent):
+            return str(target if canonical else path)
         # Homebrew's bin links must stay inside the named formula.
         try:
             target = path.resolve(strict=True)
@@ -234,66 +235,58 @@ def _which_trusted(binary: str, home: Path) -> str | None:
             continue
         formula = "cocoapods" if binary == "pod" else re.escape(binary)
         scope = detect._brew_scope(target, formula)
-        if scope and detect._executable(target, scope):
-            return str(path)
+        if scope and (entry := detect._executable(target, scope)):
+            return str(entry if canonical else path)
     return None
 
 
-def _manager_installed(manager: str, home: Path) -> bool:
+def _manager_entry(manager: str, home: Path) -> Path | None:
+    """Resolve the same trusted executable or startup script for inspection and setup."""
     if manager == "n":
+        if (home / ".n").is_symlink():
+            return None
         for prefix in (home / ".n", *detect._BREW):
             target = detect._executable(prefix / "bin/n", prefix / "lib/node_modules/n")
             if target and target == prefix / "lib/node_modules/n/bin/n":
-                return True
-        return (
-            bool(_which_trusted("n", home))
-            and detect._contained(home / ".n", home) is not None
-        )
-    if manager == "nvm":
-        script = detect._contained(home / ".nvm/nvm.sh", home / ".nvm")
-        return bool(script and script.is_file())
+                return target
+    if manager in ("nvm", "sdkman", "gvm"):
+        base = home / ("." + manager)
+        script = {"nvm": "nvm.sh", "sdkman": "bin/sdkman-init.sh", "gvm": "scripts/gvm"}
+        target = detect._contained(base / script[manager], base)
+        return target if target and target.is_file() else None
+    if manager == "xcode":
+        swift = Path("/usr/bin/swift")
+        return swift if swift.is_file() else None
+    if manager == "fvm":
+        target = detect._executable(home / ".pub-cache/bin/fvm", home / ".pub-cache")
+        if target:
+            return target
     if manager == "fnm":
         has_home = (
             detect._contained(home / ".local/share/fnm", home) is not None
             or detect._contained(home / "Library/Application Support/fnm", home)
             is not None
         )
-        return has_home and bool(_which_trusted("fnm", home))
-    if manager == "volta":
-        return detect._contained(home / ".volta", home) is not None and bool(
-            _which_trusted("volta", home)
-        )
-    if manager == "mise":
-        return detect._contained(home / ".local/share/mise", home) is not None and bool(
-            _which_trusted("mise", home)
-        )
-    if manager == "asdf":
-        return detect._contained(home / ".asdf", home) is not None and bool(
-            _which_trusted("asdf", home)
-        )
-    if manager == "pyenv":
-        return detect._contained(home / ".pyenv", home) is not None and bool(
-            _which_trusted("pyenv", home)
-        )
+        if not has_home:
+            return None
+    if manager in ("n", "volta", "mise", "asdf", "pyenv"):
+        folder = ".local/share/mise" if manager == "mise" else "." + manager
+        if host._safe_canonical_dir(home / folder) is None:
+            return None
     if manager == "uv":
         has_uv = (
             detect._contained(home / ".local/share/uv", home) is not None
             or detect._executable(home / ".local/bin/uv", home / ".local/bin")
             is not None
         )
-        return has_uv and bool(_which_trusted("uv", home))
-    if manager in ("sdkman", "gvm"):
-        base = home / ("." + manager)
-        script = base / ("bin/sdkman-init.sh" if manager == "sdkman" else "scripts/gvm")
-        target = detect._contained(script, base)
-        return bool(target and target.is_file())
-    if manager == "xcode":
-        return Path("/usr/bin/swift").is_file()
-    if manager == "fvm" and detect._executable(
-        home / ".pub-cache/bin/fvm", home / ".pub-cache"
-    ):
-        return True
-    return bool(_which_trusted(manager, home))
+        if not has_uv:
+            return None
+    path = _which_trusted(manager, home, canonical=True)
+    return Path(path) if path else None
+
+
+def _manager_installed(manager: str, home: Path) -> bool:
+    return _manager_entry(manager, home) is not None
 
 
 def _preferred_manager(

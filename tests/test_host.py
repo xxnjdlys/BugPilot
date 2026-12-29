@@ -103,6 +103,29 @@ class HostCapabilityTests(unittest.TestCase):
             stable.symlink_to(folder / "node")
             self.assertNotEqual(host.service_node(self.home), stable)
 
+    def test_homebrew_cpu_order_and_versioned_node_candidates(self):
+        for arch, first in (("arm64", "/opt/homebrew"), ("x86_64", "/usr/local")):
+            with self.subTest(arch=arch), patch("platform.machine", return_value=arch):
+                self.assertEqual(host.homebrew_roots()[0], Path(first))
+                self.assertEqual(
+                    set(host.homebrew_roots()),
+                    {Path("/opt/homebrew"), Path("/usr/local")},
+                )
+        intel = self.home / "intel"
+        apple = self.home / "apple"
+        for root in (intel, apple):
+            exe = root / "Cellar/node@24/24.20.0_1/bin/node"
+            exe.parent.mkdir(parents=True)
+            exe.touch(mode=0o700)
+        with patch.object(host, "homebrew_roots", return_value=(intel, apple)):
+            candidate = host.service_node(self.home)
+            self.assertEqual(candidate, intel / "Cellar/node@24/24.20.0_1/bin/node")
+            candidate.unlink()
+            self.assertEqual(
+                host.service_node(self.home),
+                apple / "Cellar/node@24/24.20.0_1/bin/node",
+            )
+
     def test_pi_installed_under_older_nvm_uses_service_node(self):
         from bugpilot import agents
         from pi_stub import standalone

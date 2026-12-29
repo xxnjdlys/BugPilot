@@ -27,7 +27,7 @@ import tarfile
 import time
 from urllib.parse import quote, urlparse
 
-from . import db, isolation, notify, repair, runlog
+from . import db, host, isolation, notify, repair, runlog
 from .models import (
     BuildPreview,
     Preview,
@@ -731,73 +731,46 @@ def _node_supported(raw: str) -> bool:
     return version is not None and NODE_MIN <= version < NODE_MAX
 
 
-def _version_sort_key(path: Path) -> tuple[int, tuple[int, int, int]]:
-    version = _parse_node_version(path.name) or (0, 0, 0)
-    return (1 if version == NODE_MIN else 0, version)
-
-
 def _npm_for(node: Path) -> Path | None:
-    candidates = []
-    for base in (node.parent.parent, node.resolve().parent.parent):
-        candidates.append(base / "lib/node_modules/npm/bin/npm-cli.js")
-        candidates.append(base / "libexec/lib/node_modules/npm/bin/npm-cli.js")
-    sibling_npm = node.parent / "npm"
-    if sibling_npm.exists():
-        resolved = sibling_npm.resolve()
-        if resolved.name == "npm-cli.js":
-            candidates.append(resolved)
-    for item in candidates:
-        if item.is_file():
-            return item.resolve()
+    # Do not pair a trusted executable with a redirected npm or an unrelated PATH entry.
+    prefix = node.parent.parent
+    for name in (
+        "lib/node_modules/npm/bin/npm-cli.js",
+        "libexec/lib/node_modules/npm/bin/npm-cli.js",
+    ):
+        candidate = prefix / name
+        try:
+            if candidate.is_file() and candidate.resolve(strict=True) == candidate:
+                return candidate
+        except (OSError, RuntimeError):
+            continue
     return None
 
 
 def _node_candidates() -> list[Path]:
-    home = Path.home()
-    explicit_n = os.environ.get("N_PREFIX")
-    candidates: list[Path] = []
-    prefixes = [Path(explicit_n)] if explicit_n else []
-    prefixes.append(home / ".n")
-    for prefix in dict.fromkeys(prefixes):
-        versions = prefix / "n/versions/node"
-        if versions.is_dir():
-            for entry in sorted(
-                versions.iterdir(), key=_version_sort_key, reverse=True
-            ):
-                if entry.is_dir() and _node_supported(entry.name):
-                    candidates.append(entry / "bin/node")
-        candidates.append(prefix / "bin/node")
-    for base, tail in (
-        (home / ".nvm/versions/node", "bin/node"),
-        (home / ".local/share/fnm/node-versions", "installation/bin/node"),
-        (
-            home / "Library/Application Support/fnm/node-versions",
-            "installation/bin/node",
-        ),
-        (home / ".volta/tools/image/node", "bin/node"),
-        (home / ".local/share/mise/installs/node", "bin/node"),
-        (home / ".asdf/installs/nodejs", "bin/node"),
-    ):
-        if base.is_dir():
-            for entry in sorted(base.iterdir(), key=_version_sort_key, reverse=True):
-                if entry.is_dir() and _node_supported(entry.name):
-                    candidates.append(entry / tail)
-    if not explicit_n:
-        if on_path := shutil.which("node"):
-            candidates.append(Path(on_path))
-        for system in (
-            Path("/opt/homebrew/opt/node@24/bin/node"),
-            Path("/usr/local/opt/node@24/bin/node"),
-            Path("/opt/homebrew/bin/node"),
-            Path("/usr/local/bin/node"),
-        ):
-            candidates.append(system)
+    home = Path.home().resolve()
+    configured = os.getenv("N_PREFIX")
+    brew = () if configured else host.homebrew_roots()
+    prefixes = (home / ".n", *brew)
+    if configured and Path(configured).is_absolute():
+        prefixes = (Path(configured), *prefixes)
+    candidates = [
+        node
+        for ver, node, _ in host.node_installations(home, brew=brew, n_roots=prefixes)
+        if _node_supported(ver)
+    ]
+    # A direct n / system install may have no versioned cache. Never follow
+    # mutable aliases here. Supported Cellar/cache targets were enumerated above.
+    for prefix in prefixes:
+        node = prefix / "bin/node"
+        if host._safe_canonical_exec(node, node.parent) == node:
+            candidates.append(node)
     return list(dict.fromkeys(candidates))
 
 
 def node_tools() -> tuple[Path, Path]:
     for node in _node_candidates():
-        if not (node.is_file() and os.access(node, os.X_OK)):
+        if host._safe_canonical_exec(node, node.parent) != node:
             continue
         npm = _npm_for(node)
         if npm is None:
@@ -805,6 +778,8 @@ def node_tools() -> tuple[Path, Path]:
         try:
             proc = subprocess.run(
                 [node, "--version"],
+                cwd="/",
+                stdin=subprocess.DEVNULL,
                 capture_output=True,
                 text=True,
                 env={"PATH": "/usr/bin:/bin", "HOME": str(Path.home())},

@@ -17,7 +17,7 @@ from .isolation import BRANCH_PREFIX
 RESERVED_BRANCH = BRANCH_PREFIX.rstrip("/")
 
 _SYSTEM = ("/usr/bin", "/bin", "/usr/sbin", "/sbin")
-_BREW = (Path("/opt/homebrew"), Path("/usr/local"))
+_BREW = host.homebrew_roots()
 _HOST_BIN = (*(str(root / "bin") for root in _BREW), *_SYSTEM)
 _JVM_ROOTS = (Path("/Library/Java/JavaVirtualMachines"),)
 _STUDIO_APPS = (Path("/Applications/Android Studio.app"),)
@@ -544,69 +544,36 @@ def installed_nodes(prefer=None):
             seen_execs.add(resolved)
             cached.append((ver, exe, scope))
 
+    default = host._read_nvm_default_prefix(home / ".nvm")
+    preferred = (
+        _prefix(default) if default and re.fullmatch(_VERSION, default) else None
+    )
+    for raw, exe, scope in host.node_installations(home, brew=_BREW, n_roots=roots):
+        add_cached(_version(raw), exe, scope)
+
     for base in dict.fromkeys(roots):
-        cache = []
-        for folder in _dirs(base / "n/versions/node"):
-            if re.fullmatch(_VERSION, folder.name) and _executable(
-                folder / "bin/node", folder
-            ):
-                item = (_version(folder.name), folder / "bin/node", folder)
-                cache.append(item)
-                add_cached(*item)
         tool = base / "bin/node"
         if _executable(tool, tool.parent):
             version = _version_probe(tool, tool.parent).removeprefix("v")
             if re.fullmatch(_VERSION, version):
                 active.append((_version(version), tool, tool.parent))
-        else:
+        elif tool.is_symlink():
             # A stock n alias may point into its own numeric cache, never into a repo.
-            for item in cache:
-                if _executable(tool, item[2]) == item[1]:
+            for item in cached:
+                if (
+                    item[2].parent == base / "n/versions/node"
+                    and _executable(tool, item[2]) == item[1]
+                ):
                     active.append(item)
                     break
+    if preferred:
+        active.extend(
+            item
+            for item in cached
+            if item[2].parent == home / ".nvm/versions/node" and preferred(item[0])
+        )
 
-    # Multi-manager version-scoped Node caches (nvm, fnm, Volta, mise, asdf).
-    nvm_default = host._read_nvm_default_prefix(home / ".nvm")
-    nvm_default_test = (
-        _prefix(nvm_default)
-        if nvm_default and re.fullmatch(_VERSION, nvm_default)
-        else None
-    )
-    for base, tail, is_nvm in (
-        (home / ".nvm/versions/node", "bin/node", True),
-        (
-            home / "Library/Application Support/fnm/node-versions",
-            "installation/bin/node",
-            False,
-        ),
-        (home / ".local/share/fnm/node-versions", "installation/bin/node", False),
-        (home / ".volta/tools/image/node", "bin/node", False),
-        (home / ".local/share/mise/installs/node", "bin/node", False),
-        (home / ".asdf/installs/nodejs", "bin/node", False),
-    ):
-        for folder in _dirs(base):
-            raw = folder.name.removeprefix("v")
-            if not re.fullmatch(_VERSION, raw):
-                continue
-            exe = folder / tail
-            if _executable(exe, folder):
-                item = (_version(raw), exe, folder)
-                add_cached(*item)
-                if is_nvm and nvm_default_test and nvm_default_test(item[0]):
-                    active.append(item)
-
-    # Homebrew Cellar formulas (node and versioned keg-only node@24 / node@22, etc.)
-    # read version statically from Cellar folder names, avoiding extra probes.
     for base in _BREW:
-        for formula in _dirs(base / "Cellar"):
-            if not re.fullmatch(r"node(?:@\d+)?", formula.name):
-                continue
-            for folder in _dirs(formula):
-                raw = folder.name.split("_", 1)[0]
-                if re.fullmatch(_VERSION, raw) and _executable(
-                    folder / "bin/node", folder
-                ):
-                    add_cached(_version(raw), folder / "bin/node", folder)
         if found := _host_tool(base / "bin/node", "node"):
             tool, scope = found
             if (
@@ -618,7 +585,8 @@ def installed_nodes(prefer=None):
                 if re.fullmatch(_VERSION, version):
                     add_cached(_version(version), tool, scope)
 
-    cached.sort(reverse=True)
+    # Equal versions retain the host's native Homebrew and manager priority.
+    cached.sort(key=lambda item: item[0], reverse=True)
     # Prefer the version-scoped cache of the active version over n's mutable bin.
     ordered = []
     for item in active:

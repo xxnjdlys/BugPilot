@@ -560,6 +560,37 @@ listener.close()
         with patch.dict(os.environ, env, clear=True):
             self.assertEqual(preview.node_tools(), (node.resolve(), npm.resolve()))
 
+    def test_preview_ignores_arbitrary_path_and_redirected_node_or_npm(self):
+        home = self.root / "home"
+        elsewhere = self.root / "unrelated"
+        exe = elsewhere / "bin/node"
+        npm = elsewhere / "lib/node_modules/npm/bin/npm-cli.js"
+        exe.parent.mkdir(parents=True)
+        npm.parent.mkdir(parents=True)
+        exe.write_text("#!/bin/sh\necho v24.20.0\n")
+        exe.chmod(0o700)
+        npm.touch()
+        base = home / ".n/n/versions/node/24.20.0"
+        base.parent.mkdir(parents=True)
+        base.symlink_to(elsewhere, target_is_directory=True)
+        with (
+            patch.dict(
+                os.environ, {"HOME": str(home), "PATH": str(exe.parent)}, clear=True
+            ),
+            patch("bugpilot.host.homebrew_roots", return_value=(), create=True),
+            patch.object(preview.subprocess, "run") as run,
+        ):
+            with self.assertRaises(preview.PreviewError):
+                preview.node_tools()
+            run.assert_not_called()
+            base.unlink()
+            (base / "bin").mkdir(parents=True)
+            (base / "bin/node").touch(mode=0o700)
+            (base / "lib").symlink_to(elsewhere / "lib", target_is_directory=True)
+            with self.assertRaises(preview.PreviewError):
+                preview.node_tools()
+            run.assert_not_called()
+
 
 class CommitOidTest(unittest.TestCase):
     def test_accepts_bare_and_repo_prefixed_oid_only(self):

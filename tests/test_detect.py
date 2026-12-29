@@ -282,6 +282,17 @@ class DetectionTests(unittest.TestCase):
             )
         probe.assert_not_called()
 
+    def test_project_node_tie_uses_native_homebrew_order(self):
+        from bugpilot.detect import installed_nodes
+
+        native = self.tool("apple/Cellar/node@22/22.14.0/bin/node")
+        fallback = self.tool("intel/Cellar/node@22/22.14.0/bin/node")
+        roots = (self.home / "apple", self.home / "intel")
+        with patch("bugpilot.detect._BREW", roots):
+            self.assertEqual(
+                [exe for _, exe, _ in installed_nodes()], [native, fallback]
+            )
+
     def test_homebrew_alias_requires_a_matching_versioned_formula_target(self):
         prefix = self.home / "homebrew"
         binary = self.tool("homebrew/Cellar/node/26.3.0/bin/node")

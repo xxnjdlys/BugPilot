@@ -68,10 +68,16 @@ USER_MANAGER_REL_BINS: tuple[str, ...] = (
     ".cargo/bin",
 )
 
+
+def homebrew_roots() -> tuple[Path, Path]:
+    """Prefer native Homebrew, retaining the other standard layout as fallback."""
+    roots = Path("/opt/homebrew"), Path("/usr/local")
+    return roots[::-1] if platform.machine() == "x86_64" else roots
+
+
 HOST_TOOL_BINS: tuple[str, ...] = (
-    "/opt/homebrew/bin",
+    *(str(prefix / "bin") for prefix in homebrew_roots()),
     "/opt/homebrew/sbin",
-    "/usr/local/bin",
     "/usr/local/go/bin",
 )
 
@@ -562,92 +568,77 @@ def version_manager_bins(
     return list(dict.fromkeys(candidates))
 
 
-def service_node(home: Path) -> Path | None:
-    """Prefer an immutable version-scoped Node.js >=24.20.0 <25 across trusted managers."""
-    resolved_home = home.expanduser().resolve()
+def node_installations(
+    home: Path,
+    *,
+    brew: tuple[Path, ...] | None = None,
+    n_roots: tuple[Path, ...] | None = None,
+) -> list[tuple[str, Path, Path]]:
+    """Version, immutable executable and scope. Discovery never executes a candidate.
 
-    def pick_from_version_dirs(
-        entries: list[tuple[str, Path]],
-    ) -> Path | None:
-        matched: list[tuple[bool, tuple[int, int, int], Path]] = []
-        for raw_ver, node in entries:
-            ver_clean = raw_ver.removeprefix("v").split("_", 1)[0]
-            if not re.fullmatch(r"24\.[0-9]{1,4}\.[0-9]{1,4}", ver_clean):
-                continue
-            ver = _version_key(ver_clean)
-            if ver < (24, 20, 0):
-                continue
-            try:
-                if (
-                    node.is_file()
-                    and not node.is_symlink()
-                    and node.resolve(strict=True) == node
-                    and os.access(node, os.X_OK)
-                ):
-                    matched.append((ver_clean == "24.20.0", ver, node))
-            except (OSError, RuntimeError):
-                continue
-        if not matched:
-            return None
-        matched.sort(reverse=True)
-        return matched[0][2]
+    Aliases and version constraints are caller policy. Discovery ignores PATH, shims
+    and redirected parents. Only the local preview CLI may name a custom n prefix.
+    """
+    home = home.expanduser().resolve()
+    brew = homebrew_roots() if brew is None else brew
+    prefixes = n_roots if n_roots is not None else (home / ".n", *brew)
+    candidates = []
 
-    # 1. n version caches (highest priority, preserving original behavior).
-    for prefix in (resolved_home / ".n", Path("/opt/homebrew"), Path("/usr/local")):
-        base = _safe_canonical_dir(prefix / "n/versions/node")
-        if base is None:
-            continue
+    def children(folder):
+        if _safe_canonical_dir(folder) is None:
+            return []
         try:
-            found = pick_from_version_dirs(
-                [(p.name, p / "bin/node") for p in base.iterdir() if not p.is_symlink()]
-            )
-            if found is not None:
-                return found
+            return sorted(folder.iterdir())
         except OSError:
-            continue
+            return []
 
-    # 2. nvm / fnm / volta / mise / asdf version-scoped Node 24.20+.
-    multi_entries: list[tuple[str, Path]] = []
+    def collect(folder, priority, *, tail="bin/node", cellar=False):
+        for scope in children(folder):
+            raw = re.sub(r"_\d+$", "", scope.name) if cellar else scope.name
+            match = re.fullmatch(r"v?([0-9]{1,6}(?:\.[0-9]{1,6}){0,2})", raw)
+            if not match or os.pathsep in str(scope):
+                continue
+            node = scope / tail
+            if _safe_canonical_exec(node, scope) != node:
+                continue
+            version = match[1]
+            # Stable service order within the same manager priority, without
+            # excluding other versions that a registered project may need.
+            rank = (-priority, version == "24.20.0", _version_key(version))
+            candidates.append((rank, version, node, scope))
+
+    for i, prefix in enumerate(dict.fromkeys(prefixes)):
+        collect(prefix / "n/versions/node", i)
     for base, tail in (
-        (resolved_home / ".nvm/versions/node", "bin/node"),
+        (home / ".nvm/versions/node", "bin/node"),
         (
-            resolved_home / "Library/Application Support/fnm/node-versions",
+            home / "Library/Application Support/fnm/node-versions",
             "installation/bin/node",
         ),
-        (resolved_home / ".local/share/fnm/node-versions", "installation/bin/node"),
-        (resolved_home / ".volta/tools/image/node", "bin/node"),
-        (resolved_home / ".local/share/mise/installs/node", "bin/node"),
-        (resolved_home / ".asdf/installs/nodejs", "bin/node"),
+        (home / ".local/share/fnm/node-versions", "installation/bin/node"),
+        (home / ".volta/tools/image/node", "bin/node"),
+        (home / ".local/share/mise/installs/node", "bin/node"),
+        (home / ".asdf/installs/nodejs", "bin/node"),
     ):
-        canonical = _safe_canonical_dir(base)
-        if canonical is None:
-            continue
-        try:
-            for entry in canonical.iterdir():
-                if not entry.is_symlink():
-                    multi_entries.append((entry.name, entry / tail))
-        except OSError:
-            continue
-    if found := pick_from_version_dirs(multi_entries):
-        return found
+        collect(base, len(prefixes), tail=tail)
+    for i, prefix in enumerate(brew):
+        for formula in children(prefix / "Cellar"):
+            if re.fullmatch(r"node(?:@\d+)?", formula.name):
+                collect(formula, len(prefixes) + i + 1, cellar=True)
+    return [
+        (version, node, scope)
+        for _, version, node, scope in sorted(candidates, reverse=True)
+    ]
 
-    # 3. Homebrew Cellar node / node@24.
-    brew_entries: list[tuple[str, Path]] = []
-    for brew_root in (Path("/opt/homebrew"), Path("/usr/local")):
-        cellar = _safe_canonical_dir(brew_root / "Cellar")
-        if cellar is None:
-            continue
-        for formula in ("node@24", "node"):
-            fdir = _safe_canonical_dir(cellar / formula)
-            if fdir is None:
-                continue
-            try:
-                for entry in fdir.iterdir():
-                    if not entry.is_symlink():
-                        brew_entries.append((entry.name, entry / "bin/node"))
-            except OSError:
-                continue
-    return pick_from_version_dirs(brew_entries)
+
+def service_node(home: Path) -> Path | None:
+    """Pi prefers an immutable version-scoped Node.js >=24.20.0 <25."""
+    for version, node, _ in node_installations(home):
+        if re.fullmatch(r"24\.[0-9]{1,4}\.[0-9]{1,4}", version) and _version_key(
+            version
+        ) >= (24, 20, 0):
+            return node
+    return None
 
 
 def playwright_install_hint(home: Path | None = None) -> str:
