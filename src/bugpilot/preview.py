@@ -1245,6 +1245,35 @@ def _project_static_entry(
     )
 
 
+def recommended_previews(repos: list[Repo]) -> list[str]:
+    """Fast, subprocess-free preview platform recommendations for single-repo projects."""
+    if len(repos) != 1:
+        return []
+
+    repo_root = Path(repos[0].path)
+    if is_bugpilot_source(repo_root):
+        return []
+    stack = repos[0].stack
+    candidates: list[str] = []
+    if stack == "uni-app" or (repo_root / "project.config.json").is_file():
+        candidates.append("wechat")
+    if (
+        stack in {"android", "flutter", "uni-app"}
+        or (repo_root / "android" / "app").is_dir()
+    ):
+        candidates.append("android")
+    if (
+        stack == "swift"
+        or (stack == "flutter" and (repo_root / "ios").is_dir())
+        or (repo_root / "ios" / "Podfile").is_file()
+    ):
+        candidates.append("ios")
+
+    if static.detect_recipe(repo_root) is not None:
+        candidates.append("static")
+    return candidates
+
+
 def project_view(conn, project: sqlite3.Row, *, admin: bool) -> ProjectPreview:
     """Current baseline and independent runs. Members see only offered artifacts."""
     pid = project["id"]
@@ -1273,9 +1302,7 @@ def project_view(conn, project: sqlite3.Row, *, admin: bool) -> ProjectPreview:
     }
     static_entry = _project_static_entry(conn, pid, repos, admin=admin)
     if admin:
-        recommended = set(
-            db._recommended_previews([Repo.model_validate(r) for r in repos])
-        )
+        recommended = set(recommended_previews([Repo.model_validate(r) for r in repos]))
         configured_keys = {key for key, cfg in configs.items() if cfg}
         if static_entry.configured or static_entry.status in {"building", "ready"}:
             configured_keys.add("static")

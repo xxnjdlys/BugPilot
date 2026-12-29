@@ -15,7 +15,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 from . import __version__
-from .models import Cloudflare, Project, Repo, Run
+from .models import Cloudflare, Project, Run
 
 SCHEMA_VERSION = 1
 SCHEMA_MIN_VERSION = "0.1.1"
@@ -1092,116 +1092,12 @@ def lan_cert_url() -> str:
     return f"{lan_url()}/cert"
 
 
-def _recommended_previews(repos: list[Repo]) -> list[str]:
-    """Fast, subprocess-free preview platform recommendations for single-repo projects."""
-    if len(repos) != 1:
-        return []
-    from .preview import is_bugpilot_source
-
-    repo_root = Path(repos[0].path)
-    if is_bugpilot_source(repo_root):
-        return []
-    stack = repos[0].stack
-    candidates: list[str] = []
-    if stack == "uni-app" or (repo_root / "project.config.json").is_file():
-        candidates.append("wechat")
-    if (
-        stack in {"android", "flutter", "uni-app"}
-        or (repo_root / "android" / "app").is_dir()
-    ):
-        candidates.append("android")
-    if (
-        stack == "swift"
-        or (stack == "flutter" and (repo_root / "ios").is_dir())
-        or (repo_root / "ios" / "Podfile").is_file()
-    ):
-        candidates.append("ios")
-    from .previews import static as static_preview
-
-    if static_preview.detect_recipe(repo_root) is not None:
-        candidates.append("static")
-    return candidates
-
-
 def project(
     conn: sqlite3.Connection, row: sqlite3.Row, *, admin: bool = True
 ) -> Project:
-    repos = [Repo.model_validate(r) for r in json.loads(row["repos"])]
-    agent_mode = any(r.verify == "agent" for r in repos)
-    blockers = [f"{r.name}: {msg}" for r in repos for msg in r.blockers]
-    unverified = [f"{r.name}: {msg}" for r in repos for msg in r.unverified]
-    if row["fault"]:
-        blockers.append(row["fault"])
-    if not admin:
-        repos = []
-        blockers = ["自动修复需管理员检查"] if blockers else []
-        unverified = (
-            ["此项目由 Agent 自行验证，BugPilot 不做独立验证"] if agent_mode else []
-        )
-    counts = dict(
-        conn.execute(
-            "SELECT status,count(*) FROM bugs WHERE project_id=? GROUP BY status",
-            (row["id"],),
-        )
-    )
-    cf = cloud(conn) if row["access"] == "both" else None
-    local = f"{lan_url()}/p/{row['id']}" if admin or not cf else ""
-    wechat = None
-    android = None
-    ios = None
-    static_preview = None
-    recommended_previews: list[str] = []
-    if admin:
-        from .previews import android as android_preview
-        from .previews import ios as ios_preview
-        from .previews import static as static_preview_mod
-        from .previews import wechat as wechat_preview
+    from .project_views import project as assemble
 
-        wechat = wechat_preview.project_info(conn, row, repos)
-        android = android_preview.project_info(conn, row, repos)
-        ios = ios_preview.project_info(conn, row, repos)
-        static_preview = static_preview_mod.project_info(conn, row, repos)
-        recommended_previews = _recommended_previews(repos)
-    wecom_chatid = ""
-    wecom_chat_name = ""
-    notify_events: list[str] | None = None
-    if admin:
-        pn = conn.execute(
-            "SELECT wecom_chatid, wecom_chat_name, notify_events FROM project_notify WHERE project_id=?",
-            (row["id"],),
-        ).fetchone()
-        if pn:
-            wecom_chatid = pn["wecom_chatid"]
-            wecom_chat_name = pn["wecom_chat_name"]
-            if pn["notify_events"]:
-                try:
-                    parsed = json.loads(pn["notify_events"])
-                    if isinstance(parsed, list):
-                        notify_events = [str(item) for item in parsed]
-                except ValueError:
-                    notify_events = None
-    return Project(
-        id=row["id"],
-        name=row["name"],
-        access=row["access"],
-        enabled=bool(row["enabled"]) and not blockers,
-        blockers=blockers,
-        unverified=unverified,
-        repos=repos,
-        counts=counts,
-        url=f"https://{cf.hostname}/p/{row['id']}" if cf else local,
-        lan_url=local if admin else None,
-        auto_merge=bool(row["auto_merge"]),
-        main_branch=row["main_branch"] if admin else "",
-        wechat=wechat,
-        android=android,
-        ios=ios,
-        static_preview=static_preview,
-        recommended_previews=recommended_previews,
-        wecom_chatid=wecom_chatid,
-        wecom_chat_name=wecom_chat_name,
-        notify_events=notify_events,
-    )
+    return assemble(conn, row, admin=admin)
 
 
 def run_view(row: sqlite3.Row) -> Run:

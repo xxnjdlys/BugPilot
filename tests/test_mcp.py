@@ -118,6 +118,21 @@ class McpServerTests(unittest.TestCase):
         self.assertEqual(self.client.get("/api/mcp").status_code, 405)
         self.assertEqual(self.client.delete("/api/mcp").status_code, 405)
 
+    def test_authentication_precedes_rpc_and_tool_validation(self):
+        for params, req_id in (
+            ({"name": "missing"}, 1),
+            ({"name": "bugpilot_get_bug", "arguments": {}}, 2),
+            ({"name": "bugpilot_list_projects"}, None),
+            ([], 3),
+        ):
+            with self.subTest(params=params):
+                response = self.rpc(None, "tools/call", params, req_id=req_id)
+                self.assertEqual(response.status_code, 401)
+        invalid = self.client.post("/api/mcp", content=b"{")
+        self.assertEqual(invalid.status_code, 401)
+        unknown = self.rpc(self.admin_code, "tools/call", {"name": "missing"})
+        self.assertEqual(unknown.json()["error"]["code"], -32602)
+
     def test_initialize_notifications_and_flat_tool_catalog(self):
         init_res = self.rpc(
             self.admin_code,
@@ -282,6 +297,7 @@ class McpServerTests(unittest.TestCase):
         self.assertFalse(res["isError"])
         self.assertEqual(attached["bug"]["status"], "pending")
         self.assertTrue(attached["run_queued"])
+        self.assertEqual(attached["run_note"], "修复请求已排队，请等待执行。")
         self.assertTrue(woke.called)
 
         # 3. Simulate background Pi completing repair commit on isolated branch.

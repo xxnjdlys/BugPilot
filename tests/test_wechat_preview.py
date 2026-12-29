@@ -3628,9 +3628,9 @@ class ApiTest(WechatCase):
             ("ready", 30),
         )
         # 关闭事务先排入合并，再停止预览；存在其他排队运行时唤醒执行器。
-        from bugpilot import api as api_module
+        from bugpilot import operations
 
-        original = api_module.stop_wechat
+        original = operations.stop_wechat
         seen = []
 
         def record_stop(ctx, pid, number, rid, outcome):
@@ -3646,7 +3646,7 @@ class ApiTest(WechatCase):
 
         self.wake.reset_mock()
         with (
-            patch.object(api_module, "stop_wechat", record_stop),
+            patch.object(operations, "stop_wechat", record_stop),
             patch("bugpilot.worker.wake_merges") as wake_merge,
         ):
             closed = self.act(

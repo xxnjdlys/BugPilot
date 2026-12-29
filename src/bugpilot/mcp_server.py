@@ -40,7 +40,15 @@ from fastapi import BackgroundTasks, HTTPException, Request
 from fastapi.responses import JSONResponse, Response
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
-from . import __version__, api, db, security, worker
+from . import (
+    __version__,
+    attachments,
+    db,
+    operations,
+    project_views,
+    security,
+    worker,
+)
 from .models import (
     Bug,
     Comment,
@@ -137,7 +145,7 @@ class SubmitBugArgs(_ToolInput):
     )
     run_now: bool = Field(
         default=False,
-        description="管理员可用：当 has_attachments=false 时，提报成功后立即唤醒后台隔离沙箱 Pi 开始修复（免等定时扫描）",
+        description="管理员可用：当 has_attachments=false 时，提报成功后请求后台修复，无需等到下轮定时扫描",
     )
 
 
@@ -162,7 +170,7 @@ class UploadAttachmentArgs(_ToolInput):
     )
     run_now: bool = Field(
         default=False,
-        description="管理员可用：finalize=true 入队后是否立即唤醒后台 Worker 运行修复",
+        description="管理员可用：finalize=true 入队后是否请求后台处理修复队列",
     )
 
 
@@ -180,7 +188,7 @@ class TriggerRunArgs(_ToolInput):
     project_id: str = Field(
         min_length=1,
         max_length=32,
-        description="要立即唤醒后台自动修复队列的项目编号（仅管理员可用）",
+        description="要请求修复的项目编号（仅管理员可用）",
     )
 
 
@@ -317,7 +325,7 @@ TOOL_DEFINITIONS: tuple[tuple[str, str, type[_ToolInput]], ...] = (
     ),
     (
         "bugpilot_submit_bug",
-        "向指定项目提报新问题。若需附截图请设 has_attachments=true 后再调 bugpilot_upload_attachment；管理员无附图时可设 run_now=true 立即唤醒后台 Pi 自动修复。",
+        "向指定项目提报新问题。若需附截图请设 has_attachments=true 后再调 bugpilot_upload_attachment；管理员无附图时可设 run_now=true 请求后台修复。",
         SubmitBugArgs,
     ),
     (
@@ -332,7 +340,7 @@ TOOL_DEFINITIONS: tuple[tuple[str, str, type[_ToolInput]], ...] = (
     ),
     (
         "bugpilot_trigger_run",
-        "（仅管理员）立即唤醒后台 Worker 处理指定项目的待修复队列，无需等待定时扫描。",
+        "（仅管理员）请求后台处理指定项目的待修复队列。请求入队后等待执行，无需等到下轮定时扫描。",
         TriggerRunArgs,
     ),
     (
@@ -347,7 +355,7 @@ TOOL_DEFINITIONS: tuple[tuple[str, str, type[_ToolInput]], ...] = (
     ),
     (
         "bugpilot_create_install_link",
-        "为已就绪的 Android APK 或 iOS IPA 运行记录签发 30 分钟局域网免登手机直装链接。",
+        "为已就绪的 Android APK 或 iOS IPA 运行记录签发 30 分钟局域网免登手机直装链接。仅限可信测试者，签发者失去项目权限后失效。",
         CreateInstallLinkArgs,
     ),
     (
@@ -427,7 +435,7 @@ def _decode_base64_image(encoded: str) -> bytes:
 
 
 def _maybe_queue_immediate_run(
-    ctx: api.Context, pid: str, background_tasks: BackgroundTasks
+    ctx: operations.Context, pid: str, background_tasks: BackgroundTasks
 ) -> tuple[bool, str]:
     if not ctx.user.admin:
         return (
@@ -436,14 +444,12 @@ def _maybe_queue_immediate_run(
         )
     project = db.project(ctx.conn, ctx.require(pid), admin=True)
     if project.blockers:
-        return False, "项目存在预检阻塞项，暂未触发立即运行：" + "；".join(
-            project.blockers
-        )
+        return False, "项目存在预检阻塞项，暂未请求修复：" + "；".join(project.blockers)
     if not project.enabled:
         return False, "项目自动修复当前处于暂停状态，问题已入队保存"
     if worker.queue_request(ctx.conn, pid):
         background_tasks.add_task(worker.wake_requests)
-    return True, "已唤醒后台 Worker 立即处理修复队列"
+    return True, "修复请求已排队，请等待执行。"
 
 
 def _execute_tool(
@@ -465,27 +471,64 @@ def _execute_tool(
         )
         return _tool_output(f"参数校验未通过：{details}", is_error=True)
 
-    read_only = name in {
-        "bugpilot_list_projects",
-        "bugpilot_list_bugs",
-        "bugpilot_get_bug",
-        "bugpilot_get_run_log",
-    } or (
-        name == "bugpilot_project_preview"
-        and isinstance(parsed, ProjectPreviewArgs)
-        and parsed.action == "view"
+    read_only = (
+        isinstance(parsed, UploadAttachmentArgs)
+        or name
+        in {
+            "bugpilot_list_projects",
+            "bugpilot_list_bugs",
+            "bugpilot_get_bug",
+            "bugpilot_get_run_log",
+        }
+        or (
+            name == "bugpilot_project_preview"
+            and isinstance(parsed, ProjectPreviewArgs)
+            and parsed.action == "view"
+        )
     )
 
     try:
+        if isinstance(parsed, UploadAttachmentArgs) and parsed.image_base64:
+            with attachments.upload(
+                request,
+                parsed.project_id,
+                parsed.number,
+                lambda: _decode_base64_image(parsed.image_base64),
+                bearer=True,
+            ) as (ctx, aid):
+                bug_now = ctx.bug(parsed.project_id, parsed.number)
+                run_queued = False
+                run_note = ""
+                if parsed.finalize and bug_now.status == "more":
+                    bug_now = operations.transition(
+                        parsed.project_id,
+                        parsed.number,
+                        Transition(action="retry"),
+                        ctx,
+                        background_tasks,
+                    )
+                    if parsed.run_now:
+                        run_queued, run_note = _maybe_queue_immediate_run(
+                            ctx, parsed.project_id, background_tasks
+                        )
+                out: dict[str, Any] = {
+                    "attachment_id": aid,
+                    "bug": bug_now.model_dump(),
+                    "run_queued": run_queued,
+                }
+                if run_note:
+                    out["run_note"] = run_note
+                return _tool_output(out)
+
         with db.connect(write=not read_only) as conn:
             user_row = security.authenticate_bearer(conn, request)
-            ctx = api.Context(conn, request, user_row=user_row)
+            ctx = operations.Context(conn, request, user_row=user_row)
 
             if isinstance(parsed, ListProjectsArgs):
-                items = [p.model_dump() for p in api.list_projects(ctx)]
+                items = [p.model_dump() for p in project_views.list_projects(ctx)]
                 scan: dict[str, Any] | None = None
                 if not os.getenv("BUGPILOT_PREVIEW_ID"):
-                    scan = api.scan_schedule(ctx).model_dump()
+                    scan = project_views.scan_schedule(ctx).model_dump()
                 return _tool_output(
                     {
                         "user": {
@@ -528,7 +571,9 @@ def _execute_tool(
 
             if isinstance(parsed, GetBugArgs):
                 return _tool_output(
-                    api.detail(parsed.project_id, parsed.number, ctx).model_dump()
+                    project_views.detail(
+                        parsed.project_id, parsed.number, ctx
+                    ).model_dump()
                 )
 
             if isinstance(parsed, SubmitBugArgs):
@@ -541,7 +586,7 @@ def _execute_tool(
                     steps=parsed.steps,
                     expected=parsed.expected,
                 )
-                created = api.submit(
+                created = operations.submit(
                     parsed.project_id,
                     sub,
                     ctx,
@@ -563,47 +608,19 @@ def _execute_tool(
                 return _tool_output(result_payload)
 
             if isinstance(parsed, UploadAttachmentArgs):
-                if not parsed.image_base64:
-                    if parsed.file_path:
-                        return _tool_output(
-                            "当前通过纯远程 HTTP MCP 直连，服务端无法直接读取调用端电脑的本地路径 "
-                            f"`{parsed.file_path}`。请传入 `image_base64`，或安装 BugPilot 跨平台插件包（内置本地读取桥接器）。",
-                            is_error=True,
-                        )
+                if parsed.file_path:
                     return _tool_output(
-                        "请提供 `file_path`（经本地桥接器）或 `image_base64`。",
+                        "当前通过纯远程 HTTP MCP 直连，服务端无法直接读取调用端电脑的本地路径 "
+                        f"`{parsed.file_path}`。请传入 `image_base64`，或安装 BugPilot 跨平台插件包（内置本地读取桥接器）。",
                         is_error=True,
                     )
-                raw_img = _decode_base64_image(parsed.image_base64)
-                saved = api.save_attachment_bytes(
-                    ctx, parsed.project_id, parsed.number, raw_img
+                return _tool_output(
+                    "请提供 `file_path`（经本地桥接器）或 `image_base64`。",
+                    is_error=True,
                 )
-                bug_now = ctx.bug(parsed.project_id, parsed.number)
-                run_queued = False
-                run_note = ""
-                if parsed.finalize and bug_now.status == "more":
-                    bug_now = api.transition(
-                        parsed.project_id,
-                        parsed.number,
-                        Transition(action="retry"),
-                        ctx,
-                        background_tasks,
-                    )
-                    if parsed.run_now:
-                        run_queued, run_note = _maybe_queue_immediate_run(
-                            ctx, parsed.project_id, background_tasks
-                        )
-                out: dict[str, Any] = {
-                    "attachment_id": saved["id"],
-                    "bug": bug_now.model_dump(),
-                    "run_queued": run_queued,
-                }
-                if run_note:
-                    out["run_note"] = run_note
-                return _tool_output(out)
 
             if isinstance(parsed, AddCommentArgs):
-                api.comment(
+                operations.comment(
                     parsed.project_id,
                     parsed.number,
                     Comment(text=parsed.text),
@@ -618,7 +635,7 @@ def _execute_tool(
                 )
 
             if isinstance(parsed, TriggerRunArgs):
-                res = api.request_run(parsed.project_id, background_tasks, ctx)
+                res = operations.request_run(parsed.project_id, background_tasks, ctx)
                 return _tool_output(
                     {"project_id": parsed.project_id, "queued": res.queued}
                 )
@@ -658,7 +675,7 @@ def _execute_tool(
                     trans_kwargs["target"] = parsed.target
                 if parsed.merge is not None:
                     trans_kwargs["merge"] = parsed.merge
-                updated = api.transition(
+                updated = operations.transition(
                     parsed.project_id,
                     parsed.number,
                     Transition(**trans_kwargs),
@@ -670,7 +687,9 @@ def _execute_tool(
             if isinstance(parsed, ProjectPreviewArgs):
                 if parsed.action == "view":
                     return _tool_output(
-                        api.project_preview(parsed.project_id, ctx).model_dump()
+                        project_views.project_preview(
+                            parsed.project_id, ctx
+                        ).model_dump()
                     )
                 if parsed.platform is None:
                     return _tool_output(
@@ -685,13 +704,13 @@ def _execute_tool(
                     expected_run_id=parsed.expected_run_id,
                     expected_commit=parsed.expected_commit,
                 )
-                view = api.project_preview_action(
+                view = operations.project_preview_action(
                     parsed.project_id, act, ctx, background_tasks
                 )
                 return _tool_output(view.model_dump())
 
             if isinstance(parsed, CreateInstallLinkArgs):
-                link = api.create_install_link(
+                link = operations.create_install_link(
                     parsed.project_id,
                     parsed.run_id,
                     request,
@@ -712,7 +731,7 @@ def _execute_tool(
                 )
 
             if isinstance(parsed, GetRunLogArgs):
-                log_res = api.run_log(parsed.project_id, parsed.run_id, ctx)
+                log_res = project_views.run_log(parsed.project_id, parsed.run_id, ctx)
                 text = log_res.get("text")
                 if isinstance(text, str):
                     lines = text.splitlines()
@@ -757,12 +776,6 @@ def _handle_single_rpc(
     else:
         return _rpc_error(req_id, -32602, "params 必须是 JSON 对象") if has_id else None
 
-    # Every HTTP request to /api/mcp must carry a valid Bearer invite code up front,
-    # including notifications/discovery, so unauthenticated probes reveal nothing.
-    if method != "tools/call":
-        with db.connect(write=False) as conn:
-            security.authenticate_bearer(conn, request)
-
     if not has_id:
         return None
     if method == "initialize":
@@ -782,7 +795,10 @@ def _handle_single_rpc(
             return _rpc_error(req_id, -32602, "工具参数 arguments 必须是对象")
         if tool_name not in _TOOL_MAP:
             return _rpc_error(req_id, -32602, f"未知的 MCP 工具：{tool_name}")
-        output = _execute_tool(tool_name, tool_args, request, background_tasks)
+        pending = BackgroundTasks()
+        output = _execute_tool(tool_name, tool_args, request, pending)
+        if not output.get("isError"):
+            background_tasks.tasks.extend(pending.tasks)
         return _rpc_result(req_id, output)
     return _rpc_error(req_id, -32601, f"不支持的方法：{method}")
 
@@ -790,8 +806,14 @@ def _handle_single_rpc(
 def handle_http_request(
     request: Request, raw_body: bytes, background_tasks: BackgroundTasks
 ) -> Response:
+    # Reject unauthorized requests before parsing or exposing tool schemas.
+    # Each tool also rechecks its caller in its own transaction.
     try:
+        with db.connect() as conn:
+            security.authenticate_bearer(conn, request)
         payload = json.loads(raw_body.decode("utf-8"))
+    except HTTPException as exc:
+        return JSONResponse({"detail": exc.detail}, status_code=exc.status_code)
     except (UnicodeDecodeError, json.JSONDecodeError):
         return JSONResponse(
             _rpc_error(None, -32700, "JSON 解析失败"),

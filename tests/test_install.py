@@ -933,6 +933,33 @@ class InstallerTests(unittest.TestCase):
             marker.unlink()
             self.assertNotEqual(api.get("/api/me").status_code, 503)
 
+    def test_api_recovers_interrupted_attachments_after_maintenance(self):
+        from threading import Event
+
+        from bugpilot import agents, db
+        from bugpilot.api import create_app
+        from fastapi.testclient import TestClient
+
+        self.enterContext(patch.dict(os.environ, BUGPILOT_HOME=str(self.base)))
+        db.setup()
+        marker = self.base / ".upgrade.json"
+        marker.write_text("{}")
+        image = self.base / "attachments" / ("a" * 40 + ".png")
+        image.touch(mode=0o600)
+        pending = image.with_name(f".{image.name}.pending")
+        pending.hardlink_to(image)
+        ready = Event()
+        with (
+            patch.object(agents, "start_background_refresh", side_effect=ready.set),
+            TestClient(create_app(warm_agents=True)),
+        ):
+            self.assertTrue(pending.exists())
+            self.assertTrue(image.exists())
+            marker.unlink()
+            self.assertTrue(ready.wait(5))
+            self.assertFalse(pending.exists())
+            self.assertFalse(image.exists())
+
     def legacy_upgrade(self, *, services=False):
         """Real pre-versioned schema and staged migration code, no launchctl or pip."""
         source = self.release_source()
@@ -1035,7 +1062,7 @@ class InstallerTests(unittest.TestCase):
     def test_same_version_upgrade_rehearses_real_migration_and_keeps_private_wal_backup(
         self,
     ):
-        from bugpilot import api
+        from bugpilot import operations, project_views
 
         root, old, release, conn, args = self.legacy_upgrade()
         with conn:
@@ -1096,10 +1123,10 @@ class InstallerTests(unittest.TestCase):
         request = Mock()
         request.app.state.external = False
         user = conn.execute("SELECT * FROM users WHERE id=2").fetchone()
-        ctx = api.Context(conn, request, user_row=user)
+        ctx = operations.Context(conn, request, user_row=user)
         with conn:
             ctx.event("P0001", 1, "comment", "after migration")
-        detail = api.detail("P0001", 1, ctx)
+        detail = project_views.detail("P0001", 1, ctx)
         self.assertEqual(detail.bug.reporter, "visitor")
         self.assertEqual(detail.events[-1].text, "after migration")
         self.assertEqual(detail.runs[0].id, 7)

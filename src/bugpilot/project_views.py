@@ -1,0 +1,158 @@
+"""Read models shared by the HTTP and MCP entry points."""
+
+from __future__ import annotations
+
+import json
+import os
+import sqlite3
+from typing import TYPE_CHECKING
+
+from fastapi import HTTPException
+
+from . import db, preview, runlog, schedule
+from .models import Detail, Event, Project, ProjectPreview, Repo, ScanSchedule
+
+if TYPE_CHECKING:
+    from .operations import Context
+
+
+def project(
+    conn: sqlite3.Connection, row: sqlite3.Row, *, admin: bool = True
+) -> Project:
+    repos = [Repo.model_validate(r) for r in json.loads(row["repos"])]
+    agent_mode = any(r.verify == "agent" for r in repos)
+    blockers = [f"{r.name}: {msg}" for r in repos for msg in r.blockers]
+    unverified = [f"{r.name}: {msg}" for r in repos for msg in r.unverified]
+    if row["fault"]:
+        blockers.append(row["fault"])
+    if not admin:
+        repos = []
+        blockers = ["自动修复需管理员检查"] if blockers else []
+        unverified = (
+            ["此项目由 Agent 自行验证，BugPilot 不做独立验证"] if agent_mode else []
+        )
+    counts = dict(
+        conn.execute(
+            "SELECT status,count(*) FROM bugs WHERE project_id=? GROUP BY status",
+            (row["id"],),
+        )
+    )
+    cf = db.cloud(conn) if row["access"] == "both" else None
+    local = f"{db.lan_url()}/p/{row['id']}" if admin or not cf else ""
+    wechat = None
+    android = None
+    ios = None
+    static_preview = None
+    recommended_previews: list[str] = []
+    if admin:
+        from .previews import android as android_preview
+        from .previews import ios as ios_preview
+        from .previews import static as static_preview_mod
+        from .previews import wechat as wechat_preview
+
+        wechat = wechat_preview.project_info(conn, row, repos)
+        android = android_preview.project_info(conn, row, repos)
+        ios = ios_preview.project_info(conn, row, repos)
+        static_preview = static_preview_mod.project_info(conn, row, repos)
+        recommended_previews = preview.recommended_previews(repos)
+    wecom_chatid = ""
+    wecom_chat_name = ""
+    notify_events: list[str] | None = None
+    if admin:
+        pn = conn.execute(
+            "SELECT wecom_chatid, wecom_chat_name, notify_events FROM project_notify WHERE project_id=?",
+            (row["id"],),
+        ).fetchone()
+        if pn:
+            wecom_chatid = pn["wecom_chatid"]
+            wecom_chat_name = pn["wecom_chat_name"]
+            if pn["notify_events"]:
+                try:
+                    parsed = json.loads(pn["notify_events"])
+                    if isinstance(parsed, list):
+                        notify_events = [str(item) for item in parsed]
+                except ValueError:
+                    notify_events = None
+    return Project(
+        id=row["id"],
+        name=row["name"],
+        access=row["access"],
+        enabled=bool(row["enabled"]) and not blockers,
+        blockers=blockers,
+        unverified=unverified,
+        repos=repos,
+        counts=counts,
+        url=f"https://{cf.hostname}/p/{row['id']}" if cf else local,
+        lan_url=local if admin else None,
+        auto_merge=bool(row["auto_merge"]),
+        main_branch=row["main_branch"] if admin else "",
+        wechat=wechat,
+        android=android,
+        ios=ios,
+        static_preview=static_preview,
+        recommended_previews=recommended_previews,
+        wecom_chatid=wecom_chatid,
+        wecom_chat_name=wecom_chat_name,
+        notify_events=notify_events,
+    )
+
+
+def list_projects(ctx: Context) -> list[Project]:
+    return [project(ctx.conn, r, admin=ctx.user.admin) for r in ctx.visible()]
+
+
+def scan_schedule(ctx: Context) -> ScanSchedule:
+    if os.getenv("BUGPILOT_PREVIEW_ID"):
+        raise HTTPException(409, "隔离预览副本内不能读取扫描计划")
+    running = bool(
+        ctx.conn.execute(
+            "SELECT 1 FROM runs WHERE result='running' AND stage!='merge' LIMIT 1"
+        ).fetchone()
+    )
+    return ScanSchedule(
+        next_scan_at=schedule.next_scan_at(ctx.conn, schedule.saved_interval(ctx.conn)),
+        server_time=schedule.now_iso(),
+        running=running,
+    )
+
+
+def detail(pid: str, number: int, ctx: Context) -> Detail:
+    bug = ctx.bug(pid, number)
+    events = ctx.conn.execute(
+        "SELECT * FROM events WHERE project_id=? AND number=? ORDER BY id",
+        (pid, number),
+    )
+    runs = ctx.conn.execute(
+        "SELECT r.*, b.platform, a.run_id IS NOT NULL AND a.removed_at='' AS apk, "
+        "i.run_id IS NOT NULL AND i.removed_at='' AS ipa "
+        "FROM runs r LEFT JOIN build_runs b ON b.run_id=r.id "
+        "LEFT JOIN apks a ON a.run_id=r.id "
+        "LEFT JOIN ipas i ON i.run_id=r.id "
+        "WHERE r.project_id=? AND r.number=? ORDER BY r.id DESC",
+        (pid, number),
+    )
+    return Detail(
+        bug=bug,
+        events=[Event.model_validate(dict(r)) for r in events],
+        runs=[db.run_view(r) for r in runs],
+        preview=preview.view(ctx.conn, pid, number, ctx.user.id, admin=ctx.user.admin),
+    )
+
+
+def project_preview(pid: str, ctx: Context) -> ProjectPreview:
+    return preview.project_view(ctx.conn, ctx.require(pid), admin=ctx.user.admin)
+
+
+def run_log(pid: str, run_id: int, ctx: Context) -> dict[str, str | None]:
+    """The scrubbed tail of one WeChat, Android, iOS or static preview run's build log,
+    for admins only. Repair logs stay on the Mac (`bugpilot log`). None means the
+    executor has not written anything yet."""
+    ctx.require_admin()
+    ctx.require(pid)
+    row = ctx.conn.execute(
+        "SELECT stage FROM runs WHERE id=? AND project_id=? AND stage IN ('wechat','build','preview')",
+        (run_id, pid),
+    ).fetchone()
+    if not row:
+        raise HTTPException(404, "运行不存在或没有可查看的日志")
+    return {"text": runlog.tail(row["stage"], run_id)}
