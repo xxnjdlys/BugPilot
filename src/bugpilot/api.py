@@ -581,6 +581,12 @@ def update_project(
         if data.wechat_enabled is True:
             wechat.set_enabled(ctx.conn, pid, True, ctx.user.name)
         if data.wechat_auto_preview is not None:
+            if (
+                data.wechat_auto_preview
+                and data.wechat_expected_placeholder is not None
+                and data.wechat_expected_placeholder != wechat.placeholder()
+            ):
+                raise ValueError("微信出码模式已变化，请刷新后重新确认自动出码")
             wechat.set_auto_preview(
                 ctx.conn, pid, data.wechat_auto_preview, ctx.user.name
             )

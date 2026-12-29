@@ -160,6 +160,37 @@ class InitTest(unittest.TestCase):
                     self.assertTrue(parser.parse_args(argv).as_json)
             self.assertFalse(parser.parse_args(command).as_json)
 
+    def test_inferred_node_recipe_offline_until_explicitly_authorized(self):
+        (self.repo / "package.json").write_text(
+            json.dumps(
+                {
+                    "scripts": {"build": "astro build"},
+                    "dependencies": {"astro": "1.0.0"},
+                }
+            )
+        )
+        (self.repo / "package-lock.json").write_text(
+            '{"lockfileVersion":3,"packages":{}}'
+        )
+        self.cli("init", "--allow-model-data")
+
+        def register(*args):
+            return json.loads(self.cli("static-preview", "set", "--json", *args))
+
+        inferred = register()
+        self.assertEqual(inferred["mode"], "node")
+        self.assertEqual(inferred["install_network"], "none")
+        self.assertEqual(inferred["build_network"], "none")
+        self.assertFalse(inferred["enabled"])
+        self.assertFalse(inferred["auto_preview"])
+        authorized = register("--install-network", "https", "--auto-preview")
+        self.assertEqual(authorized["install_network"], "https")
+        self.assertTrue(authorized["auto_preview"])
+        self.assertEqual(register(), authorized)
+        changed = register("--script", "other")
+        self.assertEqual(changed["install_network"], "none")
+        self.assertFalse(changed["auto_preview"])
+
     def test_admin_and_code_commands_display_names_with_invite_codes(self):
         self.assertIn("尚未记录", self.cli("admin"))
         self.cli("init", "--allow-model-data")
@@ -1021,21 +1052,21 @@ class InitTest(unittest.TestCase):
             )
         )
 
-        # 交互式向导输入顺序（测试启发式默认值：一路回车直接采用推荐的 restore 与 https）：
+        # 交互式向导输入顺序（明确授权挂回推荐文件与受控 HTTPS）：
         # 0. 项目：回车确认当前目录项目 (P0001)
         # 1. 脚本：回车选第 1 项 (build:mp-weixin)
         # 2. 产物：回车选第 1 项 (apps/client/dist/build/mp-weixin)
         # 3. AppID：回车选第 1 项 (wx23f5b86f991213e4)
         # 4. 私钥路径：输入 pem_key 路径
-        # 5. 挂回策略：直接回车（默认第 1 项「采用自动检测推荐」，自动选中 client_config_test.json）
-        # 6. 编译网络：直接回车（默认选中 https，因 scripts/prepare.mjs 含 fetch(）
+        # 5. 挂回策略：选择 1，挂回 client_config_test.json
+        # 6. 编译网络：选择 2，允许受控 HTTPS
         # 7. 自动出码触发范围：选 2 (filter)
         # 8. 监听多选：直接回车（保持自动预勾选的 workspace 子包 apps/client）
         # 9. 正式构建/robot：n
         # 10. 确认保存：y
         # 11. 若真实预检就绪询问三项默认开关：n
         replies = "\n".join(
-            ["", "", "", "", str(pem_key), "", "", "2", "", "n", "y", "n", ""]
+            ["", "", "", "", str(pem_key), "1", "2", "2", "", "n", "y", "n", ""]
         )
         output = io.StringIO()
         previous = os.umask(0o077)
@@ -1100,8 +1131,8 @@ class InitTest(unittest.TestCase):
                 (run_id, appid),
             )
         # 交互向导顺序：项目(回车) -> 脚本(回车) -> 产物(回车) -> AppID(回车) -> 私钥沿用(回车)
-        # -> 挂回(3=不挂回) -> 编译网络(1=none) -> 监听(1=all) -> 正式构建(n) -> 停止预览并保存(回车=1)
-        stop_replies = "\n".join(["", "", "", "", "", "3", "1", "1", "n", "", ""])
+        # -> 挂回(3=不挂回) -> 编译网络(1=none) -> 监听(1=all) -> 正式构建(n) -> 停止预览并保存(1)
+        stop_replies = "\n".join(["", "", "", "", "", "3", "1", "1", "n", "1", ""])
         stop_out = io.StringIO()
         previous = os.umask(0o077)
         try:
@@ -1163,8 +1194,8 @@ class InitTest(unittest.TestCase):
         # 交互向导顺序：
         # 1. 项目：回车确认当前目录项目 (P0001)
         # 2. 包名：回车选自动检测到的 com.acme.demo
-        # 3. 签名证书：输入 cert 路径
-        # 4. 构建配方：回车选第 1 项（配置隔离构建命令）
+        # 3. 拒绝自动检查签名，输入 cert 路径
+        # 4. 构建配方：选择 1（配置隔离构建命令）
         # 5. 构建命令：回车选第 1 项 (npm run build:android)
         # 6. APK 规则：回车选第 1 项 (app/build/outputs/apk/release/*.apk)
         # 7. 是否挂回被忽略路径：y
@@ -1172,7 +1203,9 @@ class InitTest(unittest.TestCase):
         # 9. 自动构建触发范围：选 2 (filter)
         # 10. 监听多选：回车（保持预勾选的 workspace 子包 apps/client）
         # 11. 确认保存：y
-        replies = "\n".join(["", "", str(cert), "", "", "", "y", "1", "2", "", "y", ""])
+        replies = "\n".join(
+            ["", "", "n", str(cert), "1", "", "", "y", "1", "2", "", "y", ""]
+        )
         output = io.StringIO()
         previous = os.umask(0o077)
         try:
@@ -1423,6 +1456,43 @@ class OnboardingJsonCliTests(unittest.TestCase):
         home.mkdir(mode=0o700)
         self.cli_proc("doctor", "--json")
         self.assertEqual(list(home.iterdir()), [])
+
+    def test_explicit_default_branch_reset_is_atomic_and_retains_secondary_repos(self):
+        for repo in (self.repo, self.extra_repo):
+            if repo != self.repo:
+                subprocess.run(
+                    ["git", "-C", str(repo), "branch", "release"],
+                    env=self.env,
+                    check=True,
+                )
+        args = (
+            "init",
+            "--json",
+            "--branch",
+            "release",
+            "--allow-model-data",
+            "--repo",
+            str(self.extra_repo),
+        )
+        first = json.loads(self.cli_proc(*args).stdout)
+        self.assertTrue(first["ok"], first)
+        self.cli_proc("pause")
+        for flags in ((), ("--branch", "release")):
+            result = json.loads(self.cli_proc("init", "--json", *flags).stdout)
+            self.assertEqual(
+                [repo["branch"] for repo in result["repos"]], ["release", "release"]
+            )
+            self.assertFalse(result["enabled"])
+        conflicting = self.cli_proc(*args, "--default-branch")
+        self.assertEqual(conflicting.returncode, 2)
+        self.assertFalse(json.loads(conflicting.stdout)["ok"])
+        result = json.loads(self.cli_proc("init", "--json", "--default-branch").stdout)
+        self.assertTrue(result["ok"], result)
+        self.assertTrue(all(repo["branch"] != "release" for repo in result["repos"]))
+        self.assertEqual(len(result["repos"]), 2)
+        self.assertFalse(result["enabled"])
+        with patch.dict(os.environ, self.env), db.connect() as conn:
+            self.assertEqual(projects.find(conn, "P0001")["main_branch"], "")
 
     def test_inspect_init_and_doctor_json_support_non_interactive_agent_onboarding(
         self,

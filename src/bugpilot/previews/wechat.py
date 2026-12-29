@@ -145,7 +145,7 @@ ORIGIN_LABEL = {"auto": "自动出码", "manual": "管理员手动"}
 
 
 # ---- 占位出码 ----------------------------------------------------------------------------------------
-# 本阶段唯一偏离文档之处：真实私钥到位后 `bugpilot wechat placeholder off` 即回到真实出码。
+# `bugpilot wechat placeholder off` 恢复真实出码前，须先撤回占位模式下的自动授权。
 # 占位只换掉“出码子进程”这一处接缝——不联网、不加载 miniprogram-ci、不需要私钥与已安装
 # 工具；父进程流水线（超时、Seatbelt、读图校验、原子替换、条件更新）两种模式共用。
 # 只能由管理员在 CLI 显式开关，真实出码失败绝不回退到占位。
@@ -175,13 +175,25 @@ def set_placeholder(enabled: bool) -> None:
     with _lock() as held:
         if not held:
             raise PreviewError("微信预览执行器正在运行，请稍后再切换占位模式")
-        with db.connect() as conn:
+        # 排队和项目授权也使用数据库写事务，切换标记之前不能放行新的请求。
+        with db.connect(write=True) as conn:
             _refuse_active(conn, None, action)
-        marker = db.home() / PLACEHOLDER
-        shared.private_dir(marker.parent)
-        if enabled:
-            shared.json_write(marker, {"enabled": True, "at": db.now()})
-        else:
+            marker = db.home() / PLACEHOLDER
+            shared.private_dir(marker.parent)
+            if enabled:
+                shared.json_write(marker, {"enabled": True, "at": db.now()})
+                return
+            if placeholder():
+                # 已停用预览的项目仍可能保留占位模式下的自动授权。
+                grants = conn.execute(
+                    "SELECT project_id FROM wechat_configs WHERE auto_preview=1 ORDER BY project_id"
+                )
+                projects = "、".join(row[0] for row in grants)
+                if projects:
+                    raise PreviewError(
+                        f"请先在项目设置中关闭 {projects} 的「修复后自动生成预览码」，"
+                        "再关闭占位模式。如需自动向微信发送测试构建包，请在切换后重新开启。"
+                    )
             marker.unlink(missing_ok=True)
 
 
@@ -1368,7 +1380,7 @@ def set_enabled(conn, pid: str, value: bool, actor: str) -> None:
 def set_auto_preview(conn, pid: str, value: bool, actor: str) -> None:
     """修复后自动生成预览码：默认关闭，与确认后自动合入分别授权。"""
     cfg = config(conn, pid)
-    if cfg is None or not cfg["enabled"]:
+    if cfg is None or (value and not cfg["enabled"]):
         raise PreviewError("请先启用微信预览")
     conn.execute(
         "UPDATE wechat_configs SET auto_preview=?, updated_at=? WHERE project_id=?",
@@ -2680,6 +2692,15 @@ def run_cli(args) -> int:
     return 0
 
 
+def confirm_auto_preview(ui, *, placeholder: bool) -> bool:
+    """Both the init wizard and standalone registration require these grants."""
+    if not ui.confirm("允许微信小程序自动构建联网下载依赖？"):
+        return False
+    return placeholder or ui.confirm(
+        "允许每次自动出码使用托管私钥向微信发送测试构建包（可能经 COS）？"
+    )
+
+
 def configure(args) -> WechatProject:
     """`wechat set`: scripts from the baseline package.json, safe dist paths, strict AppIDs,
     keys hosted per AppID; refused while the project has an unfinished preview."""
@@ -2754,7 +2775,6 @@ def configure(args) -> WechatProject:
             raise PreviewError("真实出码需要代码上传私钥：请提供 --test-key")
         with db.connect(write=True) as conn:
             first = config(conn, pid) is None
-            registered_at = db.now()
             conn.execute(
                 "INSERT INTO wechat_configs(project_id,enabled,auto_preview,test_script,test_dist,"
                 "test_appid,prod_script,prod_dist,prod_appid,robot,robots,node_fallback,"
@@ -2782,33 +2802,36 @@ def configure(args) -> WechatProject:
                     json.dumps(restore, ensure_ascii=False),
                     build_network,
                     json.dumps(watch, ensure_ascii=False),
-                    registered_at,
+                    db.now(),
                 ),
             )
+            registered = config(conn, pid)
             info = project_info(conn, {"id": pid}, repos)
+    from ..cli_ui import UI
+
+    ui = UI(
+        plain=getattr(args, "plain", False),
+        no_input=getattr(args, "no_input", False) or getattr(args, "as_json", False),
+    )
     if (
         not first
         or info.placeholder
         or not _real_ready(info)
         or os.getenv("BUGPILOT_PREVIEW_ID")
-        or getattr(args, "no_input", False)
-        or not (sys.stdin.isatty() and sys.stdout.isatty())
+        or not ui.can_confirm
     ):
         return info
 
-    answer = ""
-    with suppress(EOFError):
-        answer = (
-            input(
-                f"{pid} 首次登记的默认设置：启用微信预览；修复后自动向微信（可能经 COS）"
-                "发送测试构建包并出码；确认关闭后自动合入本地基线，不推送。"
-                "输入 y 启用三项，回车或 n 仅登记 [y/N] "
-            )
-            .strip()
-            .lower()
-        )
-    if answer not in {"y", "yes"}:
+    if not ui.confirm(
+        f"{pid} 已登记。启用微信预览，允许手动出码向微信发送构建包（可能经 COS）？"
+    ):
         return info
+    auto_preview = ui.confirm(
+        "修复后自动执行小程序构建脚本并出码？"
+    ) and confirm_auto_preview(ui, placeholder=info.placeholder)
+    auto_merge = not row["auto_merge"] and ui.confirm(
+        "复测确认关闭后，将唯一修复提交自动合入本地基线（不推送）？"
+    )
 
     # 确认期间不持有锁；生效前复核配置未被其他终端或网页修改。
     with _lock() as held:
@@ -2819,15 +2842,17 @@ def configure(args) -> WechatProject:
             cfg = config(conn, pid)
             if (
                 cfg is None
-                or cfg["updated_at"] != registered_at
+                or cfg != registered
                 or current["repos"] != row["repos"]
                 or current["auto_merge"] != row["auto_merge"]
                 or placeholder()
             ):
-                raise PreviewError("确认期间配置已变化，未启用默认设置；请查看项目设置")
+                raise PreviewError("确认期间配置已变化，未启用所选设置；请查看项目设置")
             set_enabled(conn, pid, True, "管理员")
-            set_auto_preview(conn, pid, True, "管理员")
-            conn.execute("UPDATE projects SET auto_merge=1 WHERE id=?", (pid,))
+            if auto_preview:
+                set_auto_preview(conn, pid, True, "管理员")
+            if auto_merge:
+                conn.execute("UPDATE projects SET auto_merge=1 WHERE id=?", (pid,))
             return project_info(conn, current, repos)
 
 

@@ -69,7 +69,7 @@ describe('项目设置', () => {
     expect(options[0]?.text()).toBe('自动（develop）')
     expect(select?.element instanceof HTMLSelectElement && select.element.value).toBe('')
     await select?.setValue('master')
-    expect(view.text()).toContain('修复从主分支创建，确认关闭后合回主分支')
+    expect(view.text()).toContain('修复从这条分支开始。满足合入条件后，修复会合入这条本地分支')
     await view.get('form').trigger('submit')
     await flushPromises()
     expect(patch).toHaveBeenCalledWith(
@@ -279,7 +279,7 @@ describe('项目设置', () => {
       ?.find('input[type=checkbox]')
     expect(box?.element instanceof HTMLInputElement && box.element.checked).toBe(false)
     expect(view.text()).toContain('确认后自动合入本地基线')
-    expect(view.text()).toContain('合入本地 develop；不推送、不部署')
+    expect(view.text()).toContain('合入本地 develop。管理员关闭时需另选合入。不推送、不部署')
     await box?.setValue(true)
     await view.get('form').trigger('submit')
     await flushPromises()
@@ -310,6 +310,7 @@ it('微信预览的两个开关分别提交；占位模式与出码外发对管�
   const view = mountSettings(current)
   await flushPromises()
   expect(view.text()).toContain('占位二维码：未上传微信，不可扫码')
+  expect(view.text()).toContain('退出占位模式前')
   expect(view.text()).toContain('修复后自动生成预览码')
   const toggles = view.findAll('.setting-toggle input')
   expect(toggles).toHaveLength(4)
@@ -321,7 +322,9 @@ it('微信预览的两个开关分别提交；占位模式与出码外发对管�
   await flushPromises()
   expect(patch).toHaveBeenCalledWith(
     '/api/projects/{pid}',
-    expect.objectContaining({ body: { wechat_auto_preview: true } }),
+    expect.objectContaining({
+      body: { wechat_auto_preview: true, wechat_expected_placeholder: true },
+    }),
   )
   view.unmount()
   patch.mockRestore()
@@ -346,6 +349,28 @@ it('微信预览的两个开关分别提交；占位模式与出码外发对管�
   expect(guide.text()).toContain('尚未登记')
   expect(guide.text()).toContain('bugpilot wechat set --project P0003')
   bare.unmount()
+})
+
+it('停用微信预览后仍可单独撤销保留的自动出码授权', async () => {
+  const current: Project = {
+    ...entry('P0001', 'mini', 'lan'),
+    wechat: { configured: true, enabled: false, auto_preview: true, placeholder: true },
+  }
+  const patch = vi.spyOn(api, 'PATCH').mockResolvedValue({
+    response: new Response(),
+    data: current,
+  })
+  const view = mountSettings(current)
+  await flushPromises()
+  const toggle = view.findAll('.setting-toggle input')[3]!
+  expect(toggle.attributes('disabled')).toBeUndefined()
+  await toggle.setValue(false)
+  await view.get('form').trigger('submit')
+  await flushPromises()
+  expect(patch).toHaveBeenCalledWith(
+    '/api/projects/{pid}',
+    expect.objectContaining({ body: { wechat_auto_preview: false } }),
+  )
 })
 
 describe('Android 安装包设置', () => {

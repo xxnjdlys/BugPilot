@@ -131,9 +131,15 @@ def check_sharing(
         raise ValueError("外网项目不能与其他项目共享仓库，请先在本机解除重复关联")
 
 
-def set_access(pid: str, mode: str) -> Project:
+def set_access(pid: str, mode: str, *, expected: str | None = None) -> Project:
     with db.connect(write=True) as conn:
         row = find(conn, pid)
+        root = Path(row["root"])
+        if (
+            expected is not None
+            and registration_snapshot(root, root, [row]) != expected
+        ):
+            raise ValueError("登记信息已变化，未开启项目外网访问，请重新核对")
         check_access(conn, mode)
         check_sharing(conn, pid, mode, row["repos"])
         conn.execute("UPDATE projects SET access=? WHERE id=?", (mode, pid))
@@ -168,6 +174,7 @@ def registration_snapshot(root: Path, location: Path, matches) -> str:
         (
             r["id"],
             r["root"],
+            r["name"],
             r["access"],
             r["enabled"],
             r["main_branch"],
@@ -298,6 +305,7 @@ def register(
     access: str | None = None,
     *,
     main_branch: str | None = None,
+    reset_branch: bool = False,
     auto_merge: bool | None = None,
     allow_model_data: bool = False,
     allow_shared_repo: bool = False,
@@ -337,13 +345,15 @@ def register(
             repos = {}
         repos.update({r["path"]: r for r in [primary, *others]})
         values = list(repos.values())
-        chosen_branch = (
-            main_branch.strip()
-            if main_branch is not None
-            else (row["main_branch"] if row else "")
-        )
-        if main_branch is not None and not chosen_branch:
-            raise ValueError("主分支不能为空")
+        chosen_branch = row["main_branch"] if row else ""
+        if reset_branch:
+            if main_branch is not None:
+                raise ValueError("恢复自动选择和固定主分支不能同时使用")
+            chosen_branch = ""
+        elif main_branch is not None:
+            chosen_branch = main_branch.strip()
+            if not chosen_branch:
+                raise ValueError("主分支不能为空")
         payload, chosen_auto_merge = repository_settings(
             conn,
             pid,
@@ -352,6 +362,7 @@ def register(
             chosen_branch,
             auto_merge,
             access,
+            reset_branch=reset_branch,
             model_paths={str(p) for p in added} if allow_model_data else set(),
             shared_repos={
                 str(p): sorted(r["id"] for r in matches)

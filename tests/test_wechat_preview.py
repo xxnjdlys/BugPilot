@@ -2031,16 +2031,67 @@ class ConfigTest(WechatCase):
                 ).fetchone()
             )
 
-    def test_first_ready_registration_can_accept_all_three_defaults(self):
+    def test_wechat_preview_auto_upload_and_merge_are_independent(self):
+        self.cli("wechat", "remove", "--project", PID)
+        self.cli("wechat", "placeholder", "off")
+        self.fake_tool()
+        for replies, switches, code in (
+            (["y", "n", "n"], (1, 0, 0), 0),
+            (["y", "y", "n", "n"], (1, 0, 0), 0),
+            (["y", "y", "y", "n", "n"], (1, 0, 0), 0),
+            (["y", "y", "y", "y", "n"], (1, 1, 0), 0),
+            (["y", "y", "y", "y", EOFError()], (0, 0, 0), 130),
+        ):
+            out = io.StringIO()
+            with (
+                self.subTest(replies=replies),
+                redirect_stdout(out),
+                redirect_stderr(out),
+                patch("sys.stdin.isatty", return_value=True),
+                patch.object(out, "isatty", return_value=True),
+                patch("builtins.input", side_effect=replies),
+            ):
+                self.assertEqual(cli.main([*self.SET, str(self.key)]), code)
+                self.assertEqual(self.switches(), switches)
+            self.cli("wechat", "remove", "--project", PID)
+
+    def test_first_registration_rechecks_entire_recipe_before_grant(self):
+        self.cli("wechat", "remove", "--project", PID)
+        self.cli("wechat", "placeholder", "off")
+        self.fake_tool()
+
+        def answer(prompt):
+            if "自动合入" in prompt:
+                with db.connect(write=True) as conn:
+                    conn.execute(
+                        "UPDATE wechat_configs SET test_script='different' WHERE project_id=?",
+                        (PID,),
+                    )
+            return "y"
+
+        out = io.StringIO()
+        with (
+            redirect_stdout(out),
+            redirect_stderr(out),
+            patch("sys.stdin.isatty", return_value=True),
+            patch.object(out, "isatty", return_value=True),
+            patch("builtins.input", side_effect=answer),
+        ):
+            self.assertEqual(cli.main([*self.SET, str(self.key)]), 1)
+        self.assertIn("配置已变化", out.getvalue())
+        self.assertEqual(self.switches(), (0, 0, 0))
+
+    def test_first_ready_registration_can_accept_all_three_grants(self):
         self.cli("wechat", "remove", "--project", PID)
         self.cli("wechat", "placeholder", "off")
         self.fake_tool()
         confirm = self.terminal_set("y")
-        confirm.assert_called_once()
-        prompt = confirm.call_args.args[0]
+        self.assertEqual(confirm.call_count, 5)
+        prompt = "".join(call.args[0] for call in confirm.call_args_list)
         self.assertIn("微信", prompt)
         self.assertIn("COS", prompt)
         self.assertIn("本地基线", prompt)
+        self.assertTrue(all("[y/N]" in call.args[0] for call in confirm.call_args_list))
         self.assertEqual(self.switches(), (1, 1, 1))
         self.assertEqual(self.detail()["bug"]["status"], "modified")
         with db.connect() as conn:
@@ -2280,6 +2331,76 @@ class ConfigTest(WechatCase):
         self.refused("存在未结束的微信预览", "wechat", "placeholder", "off")
         self.refused("存在未结束的微信预览", *self.SET, key)
         self.assertEqual(self.row(queued)["result"], "queued")
+
+    def test_placeholder_cannot_convert_automatic_grants_to_real_uploads(self):
+        self.enable(wechat_auto_preview=True)
+        for expected in ((1, 1, 0), (0, 1, 0)):
+            with self.subTest(switches=expected):
+                if not expected[0]:
+                    disabled = self.client.patch(
+                        f"/api/projects/{PID}", json={"wechat_enabled": False}
+                    )
+                    self.assertEqual(disabled.status_code, 200, disabled.text)
+                error = self.refused("自动生成预览码", "wechat", "placeholder", "off")
+                self.assertIn(PID, error)
+                self.assertTrue(wechat.placeholder())
+                self.assertEqual(self.switches(), expected)
+
+    def test_admin_can_revoke_automatic_uploads_without_enabling_wechat(self):
+        self.enable(wechat_auto_preview=True)
+        route = f"/api/projects/{PID}"
+        disabled = self.client.patch(route, json={"wechat_enabled": False})
+        self.assertEqual(disabled.status_code, 200, disabled.text)
+        revoke = {"wechat_auto_preview": False}
+        self.assertEqual(self.member.patch(route, json=revoke).status_code, 403)
+        self.assertEqual(self.switches(), (0, 1, 0))
+        revoked = self.client.patch(route, json=revoke)
+        self.assertEqual(revoked.status_code, 200, revoked.text)
+        self.assertEqual(self.switches(), (0, 0, 0))
+        self.cli("wechat", "placeholder", "off")
+        self.assertFalse(wechat.placeholder())
+        refused = self.client.patch(route, json={"wechat_auto_preview": True})
+        self.assertEqual(refused.status_code, 409, refused.text)
+        self.assertEqual(self.switches(), (0, 0, 0))
+
+    def test_placeholder_switch_serializes_with_new_requests(self):
+        marker = db.home() / wechat.PLACEHOLDER
+        unlink = Path.unlink
+
+        def check_lock(path, *args, **kwargs):
+            if path == marker:
+                with contextlib.closing(
+                    sqlite3.connect(db.home() / "bugpilot.sqlite3", timeout=0)
+                ) as writer:
+                    with self.assertRaisesRegex(sqlite3.OperationalError, "locked"):
+                        writer.execute("BEGIN IMMEDIATE")
+            return unlink(path, *args, **kwargs)
+
+        with patch.object(Path, "unlink", check_lock):
+            wechat.set_placeholder(False)
+        self.assertFalse(marker.exists())
+
+    def test_wechat_auto_rejects_a_stale_coding_mode(self):
+        self.enable()
+        route = f"/api/projects/{PID}"
+        for current in (True, False):
+            with self.subTest(placeholder=current):
+                grant = {
+                    "wechat_expected_placeholder": not current,
+                    "wechat_auto_preview": True,
+                }
+                changed = self.client.patch(route, json=grant)
+                self.assertEqual(changed.status_code, 409, changed.text)
+                self.assertEqual(self.switches(), (1, 0, 0))
+                grant["wechat_expected_placeholder"] = current
+                allowed = self.client.patch(route, json=grant)
+                self.assertEqual(allowed.status_code, 200, allowed.text)
+                self.assertEqual(self.switches(), (1, 1, 0))
+                revoke = self.client.patch(route, json={"wechat_auto_preview": False})
+                self.assertEqual(revoke.status_code, 200, revoke.text)
+            if current:
+                self.fake_tool()
+                self.cli("wechat", "placeholder", "off")
 
     def test_show_and_doctor_report_placeholder_and_real_readiness_separately(self):
         out = self.cli("wechat", "show", "--project", PID)

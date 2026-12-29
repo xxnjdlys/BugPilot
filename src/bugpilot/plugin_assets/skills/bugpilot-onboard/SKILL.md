@@ -33,27 +33,30 @@ description: 在 BugPilot 常驻宿主机上执行服务体检（doctor）、项
 ### 第二步：只读体检与工具链核对
 对目标 Git 仓库执行 `"$HOME/.local/bin/bugpilot" inspect "$target" --json`：
 - 保存返回的 `target_path` 与 `registration_snapshot`（后续 `init` 必传 `--expect-registration` 防并发状态漂移）。
-- 展示识别到的技术栈、版本声明、已匹配の本机版本管理器（原生复用 `n`/`nvm`/`fnm`/`Volta`/`mise`/`asdf`/Homebrew、`pyenv`/`uv`、`SDKMAN`/系统 JDK、`FVM`/独立 Flutter、`GVM`，已满足要求时不重复安装）、`guides.effective_source` 及 `git.blockers`。
+- 展示识别到的技术栈、版本声明、已匹配的本机版本管理器（原生复用 `n`/`nvm`/`fnm`/`Volta`/`mise`/`asdf`/Homebrew、`pyenv`/`uv`、`SDKMAN`/系统 JDK、`FVM`/独立 Flutter、`GVM`，已满足要求时不重复安装）、`guides.effective_source` 及 `git.blockers`。
 - 若缺少所需 SDK 版本，汇总缺失清单征得用户同意后再按受信任管理器补齐；若老项目无版本声明文件需锁定低版本，记下精确版本留待第四步用 `guide set --toolchain` 配置沙箱兜底。
 
 ### 第三步：取得模型数据授权并登记项目
-1. 先检查 `registrations`：已登记且无需变更设置时直接跳至第四步。
+1. 先检查 `registrations`：已登记且无需变更设置时直接跳至第四步。更新已有项目只传用户要改变的字段。省略分支选项保留原设置，明确要求恢复自动选择时用 `--default-branch`，不能与 `--branch` 同传。
 2. 新建或新增关联仓库前，向用户展示仓库路径、当前激活模型 `agent.active` 与扫描间隔，并**单独询问**：
    > 自动修复会在隔离工作树运行工具并写入本地修复分支，问题、评论、截图、项目规范和源码片段会发送给所选模型服务商。允许该仓库启用自动修复吗？
 3. 同时确认主分支（来自 `git.branches`，默认 `git.default_main_branch`）、访问范围（默认 `lan`）以及单仓项目是否开启确认后自动合入（默认 `--no-auto-merge`）。
-4. 获准后执行非交互登记：
+4. 以下仅为新建单仓项目示例，获准后在目标目录登记。
    ```sh
    (cd "$target" && "$HOME/.local/bin/bugpilot" init --expect-registration "$snapshot" --allow-model-data --access lan --branch "$branch" --no-auto-merge --no-input --json)
    ```
 
+5. 多仓时逐仓体检和确认模型数据、共享范围。主仓命令按顺序为每个关联仓增加 `--repo "$linked_target" --expect-registration "$linked_snapshot"`，不启用自动合入。快照不符时重新体检，不得删掉快照重试。
+6. 分别报告 `readiness` 中的服务、项目、模型、修复、验证环境和四端预览状态。登记后取消会保留已保存的设置，继续前核对当前状态。
+
 ### 第四步：隔离沙箱实测验证与托管开发规范配置
-拿到项目编号 `ID` 后，确保后台 Pi 在沙箱内能真正跑通该项目的自动化检查：
+拿到项目编号 `ID` 后，逐仓验证。多仓时为每条 `guide` 命令附上 `--repo "$target"` 选定对应仓库。
 1. **工具链兜底（按需）**：`"$HOME/.local/bin/bugpilot" guide set --project "$ID" --toolchain <工具>=<精确版本> --json`。
-2. **沙箱实测预演与缓存预热**：只读查看项目测试脚本与锁文件，拟定**单次非交互（non-watch）**检查命令（如依赖安装 + 单测 + 类型检查/构建），说明命令并获准后运行：
+2. **沙箱实测预演与缓存预热**：只读查看项目测试脚本与锁文件，拟定**单次非交互（non-watch）**检查命令（如依赖安装 + 单测 + 类型检查/构建），先确认命令，再单独确认联网下载依赖和写入缓存，均获准后运行：
    ```sh
    "$HOME/.local/bin/bugpilot" guide verify --project "$ID" --command "<单次验证命令>" --json
    ```
-   若失败则根据 `output` 调整为可离线/沙箱跑通的命令子集，直至 `ok=true`。
+   若失败，根据 `output` 说明原因。调整命令须重新确认。沙箱不可用、基线改变、依赖未就绪或相同原因反复失败时停止，说明未验证和恢复条件。仅将已在该基线通过的命令写成标准检查，不能记录跳过或失败的命令为已验证。
 3. **保存托管规范（仅 `guides.effective_source="none"` 时）**：基于真实目录职责与上一步实测通过的验证命令，起草 ≤ 3500 字符的简体中文规范（**严禁**包含常驻 watch 命令、本机私人绝对路径、`KEY=...` 凭据赋值占位符或 `git commit/push/sudo`），完整展示给用户确认后写入：
    ```sh
    "$HOME/.local/bin/bugpilot" guide set --project "$ID" --stdin --json <<'EOF'

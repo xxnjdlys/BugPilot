@@ -219,6 +219,7 @@ class Settings(Input):
     shared_repos: dict[str, list[str]] | None = Field(default=None, max_length=20)
     wechat_enabled: bool | None = None
     wechat_auto_preview: bool | None = None
+    wechat_expected_placeholder: bool | None = None
     android_enabled: bool | None = None
     android_auto_build: bool | None = None
     ios_enabled: bool | None = None

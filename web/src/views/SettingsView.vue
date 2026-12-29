@@ -205,8 +205,10 @@ const changes = computed(() => {
   const wechat = props.project.wechat
   if (wechat && wechatEnabled.value !== wechat.enabled)
     settings.wechat_enabled = wechatEnabled.value
-  if (wechat && wechatAuto.value !== wechat.auto_preview)
+  if (wechat && wechatAuto.value !== wechat.auto_preview) {
     settings.wechat_auto_preview = wechatAuto.value
+    if (wechatAuto.value) settings.wechat_expected_placeholder = Boolean(wechat.placeholder)
+  }
   const android = props.project.android
   // 包名与签名证书只能在常驻 Mac 上登记；没登记过就不提交 Android 的开关。
   if (android?.configured && androidEnabled.value !== android.enabled)
@@ -361,7 +363,7 @@ function submit() {
             ><small v-else>{{
               multiple
                 ? '指定的主分支须在每个仓库存在。自动模式按仓库分别选择。'
-                : '修复从主分支创建，确认关闭后合回主分支。默认依次选 develop、master、main，都没有时取第一个本地分支；候选来自本机 Git。'
+                : '修复从这条分支开始。满足合入条件后，修复会合入这条本地分支。默认依次选 develop、master、main，都没有时取第一个本地分支；候选来自本机 Git。'
             }}</small></label
           >
           <label class="setting-toggle"
@@ -375,7 +377,7 @@ function submit() {
               ><small class="quiet">{{
                 multiple
                   ? '多仓库项目只支持手动合并。保存后自动合入将关闭。'
-                  : `复测确认关闭后，把已验收的修复提交合入本地 ${project.repos[0]?.branch ?? '基线分支'}；不推送、不部署。`
+                  : `提报人确认关闭后，将已验收的唯一修复提交合入本地 ${mainBranch || branches.data.value?.default || project.repos[0]?.branch || '基线分支'}。管理员关闭时需另选合入。不推送、不部署。`
               }}</small></span
             ></label
           >
@@ -399,11 +401,13 @@ function submit() {
               ><input
                 v-model="wechatAuto"
                 type="checkbox"
-                :disabled="!wechatEnabled && !project.wechat.enabled"
+                :disabled="
+                  !wechatEnabled && !project.wechat.enabled && !project.wechat.auto_preview
+                "
               /><span
                 ><strong>修复后自动生成预览码</strong
                 ><small class="quiet"
-                  >修复完成即自动构建测试构建并出码；关闭只取消尚未就绪的自动任务。与「确认后自动合入」分别授权。</small
+                  >修复完成后自动生成微信测试预览码。关闭只取消尚未就绪的自动任务。与「确认后自动合入」分别授权。</small
                 ></span
               ></label
             >
@@ -411,7 +415,9 @@ function submit() {
               <AlertTriangle :size="16" />
               <div>
                 <strong>占位二维码：未上传微信，不可扫码</strong>
-                <p>常驻 Mac 当前为占位出码：不向微信上传任何内容，生成的二维码无法扫码。</p>
+                <p>
+                  退出占位模式前，请先关闭自动生成预览码。切换到真实出码后，重新开启会把测试包发往微信。
+                </p>
               </div>
             </div>
             <p v-else class="quiet small">

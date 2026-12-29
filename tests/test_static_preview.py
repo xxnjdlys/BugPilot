@@ -223,6 +223,25 @@ class StaticPreviewTest(unittest.TestCase):
         self.assertIsInstance(static.configure("remove", "P0001"), dict)
         self.assertFalse(self.eligible())
 
+    def test_stale_confirmation_cannot_restore_previous_recipe_permissions(self):
+        shown = static.configure(
+            "set", "P0001", install_network="https", auto_preview=True
+        )
+        disabled = static.configure("disable", "P0001")
+        with self.assertRaisesRegex(PreviewError, "已变化"):
+            static.configure(
+                "set",
+                "P0001",
+                expected=(self.repo, shown),
+                install_network="https",
+                auto_preview=True,
+            )
+        with self.assertRaisesRegex(PreviewError, "已变化"):
+            static.configure(
+                "set", "P0001", expected=(self.root / "other", disabled), enable=True
+            )
+        self.assertEqual(static.configure("show", "P0001"), disabled)
+
     def test_automatic_start_cannot_take_over_a_manual_request(self):
         from bugpilot import worker
 

@@ -11,18 +11,16 @@ import subprocess
 import sys
 import tempfile
 import webbrowser
+from contextlib import ExitStack
 from pathlib import Path
 
 from pydantic import ValidationError
 
 from . import __version__, agents, cert, db, domain, projects
-from .cli import diagnostics
+from .cli import diagnostics, onboarding
 from .cli.diagnostics import (
     TUNNEL_START as TUNNEL_START,
     _LOOPBACK_HINT,
-    _show_registration,
-    write_qr,
-    _preview_hints,
     _admin_hint,
     _agents_refresh_command,
     _clean_worktrees_command,
@@ -39,8 +37,15 @@ from .cli.diagnostics import (
     tunnel_running,
     tunnel_start,
 )
+from .cli.onboarding import (
+    _allow_mobile_build,
+    _execute_sdk_install_action,
+    _init_step_guides_and_verify,
+    _init_step_switches as _init_step_switches,
+    _installed_versions_for_ecosystem,
+    _run_sandbox_verify_loop as _run_sandbox_verify_loop,
+)
 from .cli.parser import format_root_help, parser
-from contextlib import ExitStack
 from .cli_ui import (
     Option,
     RUN_RESULT_META,
@@ -653,7 +658,10 @@ def _pick_wechat_key(
 
     if len(options) > 1:
         picked = ui.select(
-            "选择代码上传私钥文件（.key）", options, default=0, allow_cancel=True
+            "选择要读取并托管的代码上传私钥文件（.key）",
+            options,
+            default=0 if options[0].value == "__keep__" else len(options) - 1,
+            allow_cancel=True,
         )
         if picked is None:
             raise KeyboardInterrupt
@@ -902,7 +910,7 @@ def _wechat_set_wizard(args: argparse.Namespace, ui: UI) -> argparse.Namespace:
                     Option(
                         "auto",
                         f"采用自动检测推荐（推荐）：{'、'.join(suggested_restore)}",
-                        "直接回车即可，已自动排除构建写入目录与敏感目录",
+                        "编译时只读挂回所列文件，已排除构建写入目录与敏感目录",
                     )
                 )
                 if cleaned_existing and cleaned_existing != suggested_restore:
@@ -957,10 +965,19 @@ def _wechat_set_wizard(args: argparse.Namespace, ui: UI) -> argparse.Namespace:
                     )
                 )
 
+            default_mode = "none"
+            if cleaned_existing:
+                default_mode = (
+                    "auto" if cleaned_existing == suggested_restore else "keep"
+                )
             restore_mode = ui.select(
                 "编译前只读挂回被 Git 忽略的配置/缓存（--restore）",
                 restore_mode_opts,
-                default=0,
+                default=next(
+                    i
+                    for i, opt in enumerate(restore_mode_opts)
+                    if opt.value == default_mode
+                ),
                 allow_cancel=True,
             )
             if restore_mode is None:
@@ -973,7 +990,7 @@ def _wechat_set_wizard(args: argparse.Namespace, ui: UI) -> argparse.Namespace:
                 restore = []
             else:
                 suggested_set = set(suggested_restore)
-                default_pick = suggested_restore or cleaned_existing
+                default_pick = cleaned_existing
                 restore_opts = [
                     Option(
                         p,
@@ -1004,7 +1021,7 @@ def _wechat_set_wizard(args: argparse.Namespace, ui: UI) -> argparse.Namespace:
     existing_net = existing["build_network"] if existing else ""
     build_network = args.build_network
     if build_network == "none":
-        default_https = suggested_https or existing_net == "https"
+        default_https = existing_net == "https"
         if suggested_https:
             ui.note(
                 "检测到构建脚本包含网络请求（如 fetch），若编译期需拉取公开远程配置建议选受控 HTTPS。"
@@ -1222,7 +1239,7 @@ def _wechat_set_wizard(args: argparse.Namespace, ui: UI) -> argparse.Namespace:
                 ),
                 Option("cancel", "取消，保留现有预览与配置", "不做任何修改"),
             ],
-            default=0,
+            default=1,
             allow_cancel=True,
         )
         if decision != "stop_save":
@@ -1232,7 +1249,7 @@ def _wechat_set_wizard(args: argparse.Namespace, ui: UI) -> argparse.Namespace:
             ui.ok(f"已停止微信预览（运行 {'、'.join(map(str, stopped))}）")
         else:
             print(f"已停止微信预览（运行 {'、'.join(map(str, stopped))}）")
-    elif not ui.confirm("确认保存以上微信小程序预览配置？", default=True):
+    elif not ui.confirm("确认保存以上微信小程序预览配置及所选上传私钥？"):
         raise KeyboardInterrupt
 
     args.project = pid
@@ -1427,8 +1444,15 @@ def _pick_android_cert(
     include_debug = bool(
         ui.raw_tty or os.getenv("BUGPILOT_ANDROID_DEBUG_KEYSTORE", "").strip()
     )
-    discovered = android.discover_signing_candidates(
-        repo_path, package_name, include_host_debug=include_debug
+    scan = ui.confirm(
+        "允许只读检查项目签名配置和口令、本机 Android 密钥库、APK 与下载目录的证书，提取公开指纹？"
+    )
+    discovered = (
+        android.discover_signing_candidates(
+            repo_path, package_name, include_host_debug=include_debug
+        )
+        if scan
+        else []
     )
     ks_prompts: dict[str, tuple[Path, str]] = {}
     options: list[Option] = []
@@ -1469,7 +1493,7 @@ def _pick_android_cert(
             options.append(
                 Option(key, str(cand["subject"]), str(cand.get("hint") or ""))
             )
-    for path in _recent_download_certs():
+    for path in _recent_download_certs() if scan else ():
         options.append(Option(f"file:{path}", path.name, shorten_path(path.parent)))
     options.append(
         Option(
@@ -1502,6 +1526,8 @@ def _pick_android_cert(
             _, src, digest = picked.split(":", 2)
             return None, digest, src
         if picked == "debug_init":
+            if not ui.confirm("确认在本机创建 Android Debug 签名密钥库？"):
+                _abort_or_skip(allow_skip)
             ks_path, digest = android.ensure_debug_keystore()
             if ui.styled:
                 ui.ok(
@@ -1551,9 +1577,10 @@ def _pick_android_cert(
 
 def _gradle_signing_mode(repo_path: Path) -> tuple[bool, bool]:
     """Return `(has_custom_release_signing, release_falls_back_to_debug)`."""
-    from .previews import android
-
-    has_key_props = android.parse_key_properties(repo_path) is not None
+    has_key_props = any(
+        (repo_path / rel).is_file()
+        for rel in ("android/key.properties", "key.properties")
+    )
     texts: list[str] = []
     for rel in (
         "android/app/build.gradle",
@@ -1643,10 +1670,14 @@ def _detect_android_build_commands(
                 skip_toks = ("verify", "test", "check", "lint", "doctor", "debug")
                 for name, script_cmd in sorted(scripts.items()):
                     low = str(name).lower()
-                    if any(tok in low for tok in ("android", "apk")) and not any(
-                        tok in low for tok in skip_toks
+                    if (
+                        re.fullmatch(r"[a-z0-9_][a-z0-9_:.-]*", low)
+                        and isinstance(script_cmd, str)
+                        and script_cmd.strip()
+                        and any(tok in low for tok in ("android", "apk"))
+                        and not any(tok in low for tok in skip_toks)
                     ):
-                        add(f"npm run {name}", str(script_cmd)[:72])
+                        add(f"npm run {name}", "package.json 中的构建脚本")
         except (OSError, ValueError):
             pass
 
@@ -1661,7 +1692,7 @@ def _detect_android_build_commands(
             add("./gradlew assembleRelease", "根目录 Gradle Release 构建")
             add("./gradlew assembleDebug", "根目录 Gradle Debug 构建")
     if (repo_path / "android" / "gradlew").is_file():
-        add("cd android && ./gradlew assembleRelease", "android/ 目录 Gradle 构建")
+        add("./android/gradlew -p android assembleRelease", "android/ 目录 Gradle 构建")
     return found[:12]
 
 
@@ -1730,65 +1761,33 @@ def _ask_build_preview_enable_choice(
     already_auto_merge: bool,
     ui: UI,
 ) -> tuple[bool, bool, bool]:
-    """Prompt on real TTYs to enable preview + auto-build (+ auto-merge) right after saving."""
-    if not ui.raw_tty:
+    """Only request new grants. Existing switches stay unchanged on re-registration."""
+    if not ui.raw_tty or (
+        already_enabled and (not has_build_cmd or already_auto_build)
+    ):
         return False, False, False
-    if already_enabled and (not has_build_cmd or already_auto_build):
+    enable = not already_enabled
+    if enable and not ui.confirm(
+        f"启用 {platform_label} 安装包预览，允许项目成员下载已就绪的安装包？"
+    ):
         return False, False, False
-
-    options: list[Option] = []
-    if has_build_cmd:
-        if single_repo and not already_auto_merge:
-            options.append(
-                Option(
-                    "all_with_merge",
-                    f"启用 {platform_label} 预览 + 修复后自动构建 + 复测确认后自动合入（推荐）",
-                    "形成提 Bug → 自动修复 → 自动出包 → 复测确认自动合入主分支闭环（不推送）",
-                )
-            )
-        options.append(
-            Option(
-                "enable_and_auto",
-                f"启用 {platform_label} 预览 + 修复后自动构建"
-                + ("（推荐）" if already_auto_merge or not single_repo else ""),
-                "Agent 修复完成后自动在隔离沙箱打包并进入待复测",
-            )
-        )
-        options.append(
-            Option(
-                "enable_only",
-                f"仅启用 {platform_label} 预览（手动点击构建）",
-                "不自动触发后台构建，需要时由管理员在详情页手动点击",
-            )
-        )
-    else:
-        options.append(
-            Option(
-                "enable_only",
-                f"立即启用 {platform_label} 预览（推荐）",
-                "可在发布复测时上传已签名安装包供成员扫码复测",
-            )
-        )
-    options.append(
-        Option(
-            "later",
-            "暂不开启开关",
-            "稍后可在网页「项目设置」里随时开启",
+    auto_build = (
+        has_build_cmd
+        and ui.confirm(f"修复后自动执行 {platform_label} 构建命令并生成签名安装包？")
+        and _allow_mobile_build(platform_label, ui)
+    )
+    if already_auto_build and not auto_build:
+        ui.note("停用前已开启自动构建，未获重新授权，保留停用状态。")
+        return False, False, False
+    auto_merge = (
+        has_build_cmd
+        and single_repo
+        and not already_auto_merge
+        and ui.confirm(
+            "复测确认关闭后，允许将唯一修复提交自动合入本地主分支（不推送）？"
         )
     )
-    picked = ui.select(
-        f"是否立即启用 {platform_label} 自动化预览开关？",
-        options,
-        default=0,
-        allow_cancel=True,
-    )
-    if picked == "all_with_merge":
-        return True, True, True
-    if picked == "enable_and_auto":
-        return True, True, False
-    if picked == "enable_only":
-        return True, False, False
-    return False, False, False
+    return enable, auto_build, auto_merge
 
 
 def _android_set_wizard(
@@ -1879,7 +1878,7 @@ def _android_set_wizard(
         recipe_opts = [
             Option(
                 "configure",
-                "配置隔离构建命令（修复后自动打包 APK）",
+                "配置隔离构建命令（自动打包 APK 另行授权）",
                 "自动推荐工程构建命令与 APK 产物路径",
             ),
             Option(
@@ -1892,7 +1891,7 @@ def _android_set_wizard(
             recipe_opts.append(
                 Option("clear", "清除现有构建配方", "改为仅手工上传已签名 APK")
             )
-        default_recipe = 0 if (existing_cmd or cmd_candidates) else 1
+        default_recipe = 0 if existing_cmd else 1
         recipe_choice = ui.select(
             "是否配置 Android 自动构建配方？",
             recipe_opts,
@@ -2084,7 +2083,7 @@ def _android_set_wizard(
         elif clear_watch:
             ui.kv("监听路径", "已清除（所有修复均触发）", label_width=10)
         ui.bar()
-    if not ui.confirm("确认保存以上 Android 预览配置？", default=True):
+    if not ui.confirm("确认保存以上 Android 预览配置？"):
         _abort_or_skip(embedded_in_init)
 
     has_final_cmd = bool(not clear_build and (build_command or existing_cmd))
@@ -2110,6 +2109,7 @@ def _android_set_wizard(
             args.enable_auto_merge = True
 
     args.project = pid
+    args.wizard_snapshot = (row["repos"], row["auto_merge"], existing)
     args.package = package
     args.cert = cert
     args.cert_sha256 = cert_sha256 or None
@@ -2222,7 +2222,10 @@ def _pick_ios_cert(
                 "不重新读取证书",
             )
         )
-    discovered_profiles = ios.discover_signing_candidates(bundle_id)
+    scan = ui.confirm(
+        "允许只读检查本机 iOS 描述文件和下载目录的证书，提取公开签名指纹？"
+    )
+    discovered_profiles = ios.discover_signing_candidates(bundle_id) if scan else []
     for cand in discovered_profiles:
         digest = str(cand["cert_sha256"])
         method_lbl = ios.EXPORT_METHOD_LABELS.get(
@@ -2239,13 +2242,13 @@ def _pick_ios_cert(
                 f"{cand['profile_name']} · {method_lbl}{dev_txt}{exp_txt}",
             )
         )
-    for path in _recent_download_certs():
+    for path in _recent_download_certs() if scan else ():
         options.append(Option(f"file:{path}", path.name, shorten_path(path.parent)))
     if allow_skip and not discovered_profiles and not existing_digest:
         options.append(
             Option(
                 "__skip__",
-                "暂跳过 iOS 预览登记（推荐：本机尚未检测到匹配的 Apple 真机描述文件）",
+                "暂跳过 iOS 预览登记",
                 "稍后在 Xcode 登录 Apple 开发者账号后运行 bugpilot ios set 即可补齐",
             )
         )
@@ -2445,7 +2448,7 @@ def _ios_set_wizard(
         recipe_opts = [
             Option(
                 "configure",
-                "配置隔离构建命令（修复后自动打包 IPA 并支持无线直装）",
+                "配置隔离构建命令（自动打包 IPA 另行授权）",
                 "需要提供构建命令与 IPA 产物规则",
             ),
             Option(
@@ -2458,7 +2461,7 @@ def _ios_set_wizard(
             recipe_opts.append(
                 Option("clear", "清除现有构建配方", "改为仅手工上传已签名 IPA")
             )
-        default_recipe = 0 if (existing_cmd or cmd_candidates) else 1
+        default_recipe = 0 if existing_cmd else 1
         recipe_choice = ui.select(
             "是否配置 iOS 自动构建配方？",
             recipe_opts,
@@ -2638,7 +2641,7 @@ def _ios_set_wizard(
         elif clear_watch:
             ui.kv("监听路径", "已清除（所有修复均触发）", label_width=10)
         ui.bar()
-    if not ui.confirm("确认保存以上 iOS 预览配置？", default=True):
+    if not ui.confirm("确认保存以上 iOS 预览配置？"):
         _abort_or_skip(embedded_in_init)
 
     has_final_cmd = bool(not clear_build and (build_command or existing_cmd))
@@ -2664,6 +2667,7 @@ def _ios_set_wizard(
             args.enable_auto_merge = True
 
     args.project = pid
+    args.wizard_snapshot = (row["repos"], row["auto_merge"], existing)
     args.bundle_id = bundle_id
     args.cert = cert
     args.cert_sha256 = cert_sha256 or None
@@ -3142,7 +3146,10 @@ def _project_followup(info: Project, ui: UI, *, after_init: bool = False) -> Non
     elif action == "log":
         from .runlog import run_log
 
-        run_log(argparse.Namespace(run=None, follow=False, pick=False), ui=ui)
+        run_log(
+            argparse.Namespace(run=None, follow=False, pick=False, project_id=info.id),
+            ui=ui,
+        )
     elif action == "remove":
         _remove_project_command(
             argparse.Namespace(
@@ -3150,486 +3157,6 @@ def _project_followup(info: Project, ui: UI, *, after_init: bool = False) -> Non
             ),
             ui,
         )
-
-
-def _execute_sdk_install_action(
-    manager: str, action: dict[str, object], ui: UI
-) -> bool:
-    """Execute one validated version-manager SDK install action after explicit user consent."""
-    from . import detect, host
-
-    tool = str(action.get("tool") or "")
-    version = str(action.get("version") or "")
-    raw_argv = action.get("argv")
-    if not tool or not version or not isinstance(raw_argv, list) or not raw_argv:
-        return False
-    home = Path.home().resolve()
-    vm_path = os.pathsep.join(
-        [*host.version_manager_bins(home), os.environ.get("PATH", "")]
-    )
-    env = {
-        **os.environ,
-        "PATH": vm_path,
-        "N_PREFIX": os.environ.get("N_PREFIX") or str(home / ".n"),
-    }
-    if manager == "sdkman":
-        init_sh = detect._contained(
-            home / ".sdkman/bin/sdkman-init.sh", home / ".sdkman"
-        )
-        if not init_sh or not init_sh.is_file():
-            ui.warn("未找到可信的 ~/.sdkman/bin/sdkman-init.sh，跳过自动安装。")
-            return False
-        argv = [
-            "/bin/bash",
-            "-c",
-            'source "$1" && sdk install "$2" "$3"',
-            "_",
-            str(init_sh),
-            tool,
-            version,
-        ]
-    elif manager == "gvm":
-        init_sh = detect._contained(home / ".gvm/scripts/gvm", home / ".gvm")
-        if not init_sh or not init_sh.is_file():
-            ui.warn("未找到可信的 ~/.gvm/scripts/gvm，跳过自动安装。")
-            return False
-        argv = [
-            "/bin/bash",
-            "-c",
-            'source "$1" && gvm install "$2" -B',
-            "_",
-            str(init_sh),
-            f"go{version}",
-        ]
-    elif manager == "nvm":
-        init_sh = detect._contained(home / ".nvm/nvm.sh", home / ".nvm")
-        if not init_sh or not init_sh.is_file():
-            ui.warn("未找到可信的 ~/.nvm/nvm.sh，跳过自动安装。")
-            return False
-        argv = [
-            "/bin/bash",
-            "-c",
-            'source "$1" && nvm install "$2"',
-            "_",
-            str(init_sh),
-            version,
-        ]
-    else:
-        argv = [str(part) for part in raw_argv]
-
-    with ui.spinner(f"正在通过 {manager} 安装 {tool} {version}…"):
-        try:
-            proc = subprocess.run(
-                argv,
-                env=env,
-                stdin=subprocess.DEVNULL,
-                capture_output=True,
-                text=True,
-                timeout=600,
-                check=False,
-            )
-        except (OSError, subprocess.SubprocessError) as exc:
-            ui.warn(f"安装 {tool} {version} 失败：{exc}")
-            return False
-    if proc.returncode != 0:
-        tail = "\n".join((proc.stderr or proc.stdout or "").strip().splitlines()[-6:])
-        ui.warn(f"{manager} 安装 {tool} {version} 未成功（exit {proc.returncode}）")
-        if tail:
-            for line in tail.splitlines():
-                ui.note(line)
-        return False
-    ui.ok(f"已安装 {tool} {version}")
-    return True
-
-
-def _run_sandbox_verify_loop(
-    pid: str,
-    initial_cmd: str,
-    ui: UI,
-    *,
-    repo_selector: str | None = None,
-) -> tuple[str, bool]:
-    """Return the command to keep and whether it actually passed in the sandbox."""
-    from . import guides
-
-    cmd = initial_cmd.strip()
-    while cmd:
-        with ui.spinner(f"正在隔离沙箱中实测自动化验证并预热依赖缓存：{cmd}"):
-            try:
-                res = guides.verify_in_sandbox(
-                    pid, cmd, repo_selector=repo_selector, timeout=300
-                )
-            except ValueError as exc:
-                ui.warn(f"无法执行沙箱预演：{exc}")
-                return cmd, False
-        if res["ok"]:
-            ui.ok(
-                f"隔离沙箱自动化测试通过（{res['duration_seconds']}s），包缓存已预热就绪"
-            )
-            return cmd, True
-
-        reason = (
-            "执行超时"
-            if res["timed_out"]
-            else f"退出码 {res['exit_code']}（{res['duration_seconds']}s）"
-        )
-        ui.warn(f"沙箱验证未通过：{reason}")
-        out_lines = str(res.get("output") or "").strip().splitlines()
-        for line in out_lines[-10:]:
-            ui.note(line)
-        next_act = ui.select(
-            "沙箱验证未通过，如何继续？",
-            [
-                Option(
-                    "edit",
-                    "修改自动化验证命令并重试",
-                    "如存在历史 lint 警告可改为仅运行单元测试或编译检查",
-                ),
-                Option(
-                    "continue",
-                    "保留配置并继续下一步（不阻塞项目接入）",
-                    "稍后可随时用 bugpilot guide verify 调整",
-                ),
-            ],
-            default=1,
-            allow_cancel=True,
-        )
-        if next_act != "edit":
-            return cmd, False
-        cmd = ui.text_input("请输入新的单次非交互验证命令", allow_cancel=True) or ""
-    return initial_cmd, False
-
-
-def _installed_versions_for_ecosystem(eco: str, repo_root: Path) -> list[str]:
-    """Return deduplicated trusted installed version strings for an ecosystem."""
-    from . import detect
-
-    plan = detect._Plan(repo_root)
-    if eco == "node":
-        prefix = Path(os.environ.get("N_PREFIX") or plan.home / ".n")
-        raw = [
-            f"{v[0]}.{v[1]}.{v[2]}"
-            for v, exe, scope in detect.installed_nodes(prefer=prefix)
-            if not (scope.is_relative_to(repo_root) or repo_root.is_relative_to(scope))
-            and plan.tool(exe, scope)
-        ]
-    elif eco == "python":
-        raw = [
-            f"{v[0]}.{v[1]}.{v[2]}"
-            for v, _, _ in detect.installed_pythons(plan, [lambda v: v[0] == 3])
-        ]
-    elif eco == "go":
-        raw = [f"{v[0]}.{v[1]}.{v[2]}" for v, _, _ in detect.installed_go(plan)]
-    elif eco == "flutter":
-        raw = [
-            f"{v[0]}.{v[1]}.{v[2]}" for v, _, _ in detect.installed_flutter(plan, [])
-        ]
-    else:
-        raw = []
-    return list(dict.fromkeys(raw))
-
-
-def _prompt_fallback_toolchains(
-    repo_root: Path,
-    candidates: dict[str, str],
-    ui: UI,
-) -> dict[str, str]:
-    """Ask user to confirm, pick another installed version, or skip fallback locking."""
-    chosen: dict[str, str] = {}
-    for eco, matched_ver in candidates.items():
-        installed = _installed_versions_for_ecosystem(eco, repo_root)
-        if matched_ver and matched_ver not in installed:
-            installed.insert(0, matched_ver)
-        opts = [
-            Option(
-                "__none__",
-                f"暂不锁定 {eco} 兜底版本（推荐，修复时自动匹配）",
-                "避免误将老项目锁定到不兼容版本；随时可用 bugpilot guide set --toolchain 补设",
-            )
-        ]
-        for ver in installed[:8]:
-            hint = (
-                "当前自动匹配版本" if ver == matched_ver else "本机已安装的受信任版本"
-            )
-            opts.append(Option(ver, f"锁定 {eco}={ver}", hint))
-        picked = ui.select(
-            f"仓库未声明 {eco} 版本文件，是否为沙箱锁定兜底版本？（不修改业务仓库）",
-            opts,
-            default=0,
-            allow_cancel=True,
-        )
-        if picked and picked != "__none__":
-            chosen[eco] = picked
-    return chosen
-
-
-def _init_step_preflight(
-    cwd: Path, ui: UI, branch: str | None
-) -> tuple[dict, dict[str, str], dict | None]:
-    """Step 1/5 of guided `init`: validate Git repo, check services, admin code, Pi & SDKs."""
-    from .inspect_env import inspect_project
-
-    ui.step(1, 5, "环境与项目工具链体检")
-    report = inspect_project(cwd, branch=branch)
-    git_info = report.get("git") or {}
-    git_blockers = list(git_info.get("blockers") or [])
-    if git_blockers:
-        for reason in git_blockers:
-            ui.warn(reason)
-        if not git_info.get("has_commits"):
-            ui.note(
-                "请先在仓库执行首次提交（git add . && git commit -m 'init'）后重试。"
-            )
-        elif git_info.get("reserved_branch_conflict"):
-            ui.note("请先重命名与 bugpilot/ 冲突的本地分支后再运行 bugpilot init。")
-        raise ValueError("；".join(git_blockers))
-
-    if not db.admin_initialized() and not db.has_admin():
-        if ui.confirm(
-            "本机尚未创建管理员登录邀请码，是否现在一键生成并复制？", default=True
-        ):
-            new_code = db.admin_code(rotate=False)
-            ui.ok(f"已创建管理员邀请码：{ui.bold(new_code)}")
-            ui.copy_action("管理员邀请码", new_code)
-            ui.note("请妥善保管；后续随时可在本机终端运行 bugpilot admin 查看。")
-
-    doc: dict | None = None
-    agent_err = ""
-    try:
-        doc = _doctor_report()
-        svc_ok = not doc["lan"]["binding_stale"] and all(
-            item["healthy"] for item in doc["services"].values()
-        )
-        pi_ok = bool(doc["agent"]["pi_ready"])
-        active_model = str(doc["agent"]["active"] or "")
-        agent_err = str(doc["agent"].get("error") or "")
-    except Exception:
-        svc_ok, pi_ok, active_model = None, None, ""
-
-    if svc_ok is False and (db.home() / ".installed-by-bugpilot").is_file():
-        ui.kv("后台服务", ui.yellow("未运行或待恢复"), status="warn", label_width=12)
-        if ui.confirm("是否现在启动 BugPilot 本机后台服务？", default=True):
-            if service_command("start") == 0:
-                svc_ok = True
-                doc = None
-                ui.ok("BugPilot 后台服务已启动")
-    elif svc_ok:
-        ui.kv(
-            "后台服务", ui.green("本机 API 与 HTTPS 正常"), status="ok", label_width=12
-        )
-
-    if pi_ok:
-        ui.kv(
-            "Pi 模型",
-            ui.green(f"已就绪（{active_model}）"),
-            status="ok",
-            label_width=12,
-        )
-    elif pi_ok is False:
-        if "未找到 Pi" in agent_err:
-            pi_msg = (
-                "未检测到 Pi（请先安装：npm install -g @earendil-works/pi-coding-agent，"
-                "然后运行 pi auth login 与 bugpilot agents refresh）"
-            )
-        else:
-            pi_msg = "待登录或待选模型（接入后运行 pi auth login 与 bugpilot agents refresh）"
-        ui.kv(
-            "Pi 模型",
-            ui.yellow(pi_msg),
-            status="warn",
-            label_width=12,
-        )
-
-    stacks = report.get("stacks") or []
-    if not stacks:
-        ui.kv("识别技术栈", ui.dim("通用 Git 仓库"), label_width=12)
-    for item in stacks:
-        loc = "" if item["subdir"] == "." else f" ({item['subdir']})"
-        if item["sdk_ready"]:
-            ver_disp = item["matched_version"] or item["required_spec"]
-            ui.kv(
-                f"栈 {item['stack']}{loc}",
-                ui.green(f"已就绪（{ver_disp}）"),
-                status="ok",
-                label_width=12,
-            )
-        else:
-            mgr = item["recommended_manager"]
-            mgr_hint = "已安装" if item["manager_installed"] else "未安装"
-            ui.kv(
-                f"栈 {item['stack']}{loc}",
-                ui.yellow(
-                    f"缺少匹配 SDK（声明 {item['required_spec']} · {mgr} {mgr_hint}）"
-                ),
-                status="warn",
-                label_width=12,
-            )
-        for note in item.get("notes") or []:
-            ui.note(note)
-
-    installable = [
-        (str(item["recommended_manager"]), act, str(item["install_sdk_cmd"]))
-        for item in stacks
-        if not item["sdk_ready"]
-        and item["manager_installed"]
-        and item.get("install_actions")
-        for act in item["install_actions"]
-    ]
-    if installable:
-        cmds_preview = " && ".join(
-            dict.fromkeys(cmd for _, _, cmd in installable if cmd)
-        )
-        ui.note(f"可自动补齐命令：{cmds_preview}")
-        if ui.confirm(
-            "检测到缺少上述版本 SDK，是否现在调用本机版本管理器下载补齐？",
-            default=True,
-        ):
-            installed_any = False
-            for mgr, act, _ in installable:
-                if _execute_sdk_install_action(mgr, act, ui):
-                    installed_any = True
-            if installed_any:
-                report = inspect_project(cwd, branch=branch)
-                stacks = report.get("stacks") or []
-
-    existing_tc = dict((report.get("guides") or {}).get("toolchains") or {})
-    pending_fallbacks: dict[str, str] = {}
-    for item in stacks:
-        eco = str(item.get("ecosystem") or "")
-        matched_ver = str(item.get("matched_version") or "")
-        if (
-            eco in ("node", "python", "go", "flutter")
-            and not item.get("version_sources")
-            and matched_ver
-            and eco not in existing_tc
-            and eco not in pending_fallbacks
-        ):
-            pending_fallbacks[eco] = matched_ver
-
-    return report, pending_fallbacks, doc
-
-
-def _init_step_guides_and_verify(
-    info: Project, root: Path, report: dict, ui: UI
-) -> bool:
-    """Step 3/5 of guided `init`: auto-detect validation command, verify in sandbox & save guide."""
-    from . import guides, inspect_env
-
-    ui.step(3, 5, "自动化测试配置与隔离沙箱验证")
-    if not info.enabled or info.blockers:
-        ui.warn("当前仓库存在阻塞项（如尚无初始提交），已跳过自动化测试预演。")
-        return False
-
-    g_items = guides.project_guides_report(info.id)["repositories"]
-    g_by_name = {str(item.get("name") or ""): item for item in g_items}
-    multi = len(info.repos) > 1
-    any_verified = False
-
-    for repo_entry in info.repos:
-        repo_path = Path(repo_entry.path)
-        repo_sel = repo_entry.name if multi else None
-        repo_tag = f"（仓库 {repo_entry.name}）" if multi else ""
-        if multi:
-            ui.section(f"仓库 {repo_entry.name}", shorten_path(repo_path))
-            try:
-                repo_report = inspect_env.inspect_project(
-                    repo_path, branch=repo_entry.branch
-                )
-                stacks = repo_report.get("stacks") or []
-            except ValueError:
-                stacks = []
-        else:
-            stacks = report.get("stacks") or []
-
-        g_info = g_by_name.get(repo_entry.name) or (
-            g_items[0] if g_items and not multi else {}
-        )
-        eff_src = str(g_info.get("effective_source") or "none")
-        stack_names = {str(item.get("stack") or "") for item in stacks}
-        cmd_candidates = guides.detect_validation_commands(repo_path, stacks)
-
-        if eff_src == "repository":
-            files_txt = "、".join(g_info.get("baseline_files") or [])
-            ui.ok(
-                f"主分支已自带开发规范{repo_tag}（{files_txt}），Agent 修复时将直接遵循"
-            )
-            if cmd_candidates:
-                top_cmd = cmd_candidates[0][0]
-                if ui.confirm(
-                    f"是否在隔离沙箱中预演一次自动化测试{repo_tag}（{top_cmd}）并预热缓存？",
-                    default=False,
-                ):
-                    _, ok_now = _run_sandbox_verify_loop(
-                        info.id, top_cmd, ui, repo_selector=repo_sel
-                    )
-                    any_verified = any_verified or ok_now
-            continue
-
-        if eff_src == "managed":
-            ui.ok(f"已配置 BugPilot 内部托管开发规范{repo_tag}")
-            if cmd_candidates:
-                top_cmd = cmd_candidates[0][0]
-                if ui.confirm(
-                    f"是否重新在隔离沙箱中实测一次自动化测试{repo_tag}（{top_cmd}）？",
-                    default=False,
-                ):
-                    _, ok_now = _run_sandbox_verify_loop(
-                        info.id, top_cmd, ui, repo_selector=repo_sel
-                    )
-                    any_verified = any_verified or ok_now
-            continue
-
-        chosen_cmd = ""
-        if cmd_candidates:
-            cmd_opts = [Option(c, c, h) for c, h in cmd_candidates] + [
-                Option(
-                    "__manual__",
-                    "自定义输入单次自动化验证命令",
-                    "例如 npm ci && npm test（须为非监听命令）",
-                ),
-                Option(
-                    "__skip__",
-                    "暂不指定固定测试命令",
-                    "仅生成基础托管规范，由 Agent 自行探测命令",
-                ),
-            ]
-            picked_cmd = ui.select(
-                f"确认项目{repo_tag}的自动化测试/检查命令（Agent 每次修复后自动执行）",
-                cmd_opts,
-                default=0,
-                allow_cancel=True,
-            )
-            if picked_cmd == "__manual__":
-                raw_cmd = ui.text_input("请输入单次非交互验证命令（留空跳过）：") or ""
-                chosen_cmd = raw_cmd.strip()
-            elif picked_cmd and picked_cmd != "__skip__":
-                chosen_cmd = picked_cmd
-        elif stack_names == {"static-html"}:
-            ui.note(
-                f"纯静态 HTML 项目{repo_tag}无需配置单元测试命令，将直接生成精简托管开发规范。"
-            )
-        else:
-            if ui.confirm(
-                f"未自动识别到{repo_tag}测试脚本，是否手动指定一条自动化验证命令？",
-                default=False,
-            ):
-                chosen_cmd = (ui.text_input("请输入单次非交互验证命令：") or "").strip()
-
-        final_cmd = chosen_cmd
-        if chosen_cmd:
-            if ui.confirm(
-                f"现在在隔离沙箱中实测运行一次{repo_tag}验证命令并预热依赖缓存？（推荐）",
-                default=True,
-            ):
-                final_cmd, ok_now = _run_sandbox_verify_loop(
-                    info.id, chosen_cmd, ui, repo_selector=repo_sel
-                )
-                any_verified = any_verified or ok_now
-
-        draft = guides.generate_default_guide(repo_path, stacks, final_cmd)
-        guides.save_repo_guide(info.id, repo_selector=repo_sel, content=draft)
-        ui.ok(f"已自动生成并保存{repo_tag}内部托管开发规范（业务仓库保持只读）")
-    return any_verified
 
 
 def _static_preview_set_wizard(
@@ -3642,6 +3169,11 @@ def _static_preview_set_wizard(
     """Interactive wizard for registering Web static preview (direct HTML / script / Node)."""
     from .previews import static as static_preview
 
+    current = static_preview.configure("show", pid)
+    if current["configured"] and not ui.confirm(
+        "已有静态预览配方，是否重新配置？保存新配方时需重新选择访问范围、联网与自动构建权限。"
+    ):
+        return current
     detected = static_preview.detect_recipe(root)
     unsupported_node_lock = bool(
         detected
@@ -3660,14 +3192,13 @@ def _static_preview_set_wizard(
             summary_parts.append(f"直出目录 {detected['dist']}")
         ui.ok("自动识别到网页静态预览配方：" + " · ".join(summary_parts))
         if unsupported_node_lock:
-            lock_label = (
-                "未检测到 package-lock.json"
-                if detected.get("lock") == "none"
-                else f"检测到 {detected.get('lock')} 锁文件"
-            )
+            lock_label = {
+                "none": "未检测到 package-lock.json",
+                "npm": "锁文件或包管理器声明不符合要求",
+            }.get(detected.get("lock"), f"检测到 {detected.get('lock')} 锁文件")
             ui.warn(
-                f"{lock_label}：静态预览 Node 构建模式目前仅支持 npm package-lock.json；"
-                "可改选「自定义（如本地打包脚本 script 模式）」或按 Esc 暂跳过。"
+                f"{lock_label}。Node 模式要求使用 npm 且只有 package-lock.json 一种锁文件。"
+                "可选「自定义」登记本地打包脚本，或按 Esc 暂跳过。"
             )
     else:
         ui.note("未自动识别到标准静态网页入口，可手动选择构建模式与产物目录。")
@@ -3821,7 +3352,7 @@ def _static_preview_set_wizard(
     access_opts = [
         Option(
             "lan",
-            "局域网 HTTPS（推荐，支持本机和手机扫码复测）",
+            "局域网 HTTPS（支持本机和手机扫码复测）",
             f"https://{db.lan_ip()}:<随机端口> · 复用 BugPilot 局域网证书，项目成员可见"
             if has_lan
             else "当前未检测到局域网 IPv4，可改选仅本机回环",
@@ -3836,45 +3367,58 @@ def _static_preview_set_wizard(
     chosen_access = ui.select(
         "选择网页预览访问范围",
         access_opts,
-        default=0 if has_lan else 1,
+        default=1,
         allow_cancel=True,
     )
     if chosen_access is None:
         raise _WizardSkipped()
 
-    auto_preview = False
-    if not embedded_in_init:
-        auto_preview = ui.confirm(
-            "修复完成后自动构建并启动网页预览？（推荐）",
-            default=True,
-        )
+    install_network = "none"
+    if chosen_mode == "node" and ui.confirm(
+        "允许安装依赖时通过受控 HTTPS 下载锁定的 npm 包？"
+    ):
+        install_network = "https"
+    if chosen_mode != "direct":
+        command = f"npm run {chosen_script}" if chosen_mode == "node" else chosen_script
+        ui.note(f"网页预览将在断网沙箱内执行仓库命令：{command}")
+    enabled = ui.confirm("登记后启用网页静态预览，允许管理员手动启动预览？")
+    auto_preview = (
+        enabled
+        and not embedded_in_init
+        and ui.confirm("修复完成后自动构建并启动网页预览？")
+    )
 
     watch: list[str] | None = None
     if chosen_dir != ".":
         if ui.confirm(
             f"仅当修复改动命中 {chosen_dir}/ 目录时才自动触发网页预览？（推荐，避免后端改动触发前端重建）",
-            default=True,
+            default=False,
         ):
             watch = [chosen_dir]
 
+    if not ui.confirm(
+        f"确认保存静态预览配方（目录 {chosen_dir}，产物 {chosen_dist}，访问范围 {chosen_access}）？"
+    ):
+        raise _WizardSkipped()
     result = static_preview.configure(
         "set",
         pid,
+        expected=(root, current),
         mode=chosen_mode,
         project_dir=chosen_dir,
         script=chosen_script,
         dist=chosen_dist,
-        install_network="https" if chosen_mode == "node" else "none",
+        install_network=install_network,
         build_network="none",
         access=chosen_access,
         spa=chosen_spa,
         csp_mode="standard",
         watch=watch,
-        enable=True,
-        auto_preview=auto_preview if not embedded_in_init else False,
+        enable=enabled,
+        auto_preview=auto_preview,
     )
     ui.ok(
-        f"已登记并启用网页静态预览（{chosen_mode} · 产物 {chosen_dist} · "
+        f"已登记{'并启用' if enabled else ''}网页静态预览（{chosen_mode} · 产物 {chosen_dist} · "
         f"{'局域网 HTTPS' if chosen_access == 'lan' else '仅本机 127.0.0.1'}）"
     )
     return result
@@ -3914,7 +3458,6 @@ def _init_step_previews(info: Project, root: Path, report: dict, ui: UI) -> list
     static_info = static_preview.configure("show", info.id)
 
     platform_opts: list[Option] = []
-    defaults: list[str] = []
     for plat in candidates:
         if plat == "wechat":
             configured = bool(info.wechat and info.wechat.configured)
@@ -3926,8 +3469,6 @@ def _init_step_previews(info: Project, root: Path, report: dict, ui: UI) -> list
                     "修复后自动编译并生成微信真机开发版预览二维码",
                 )
             )
-            if not configured:
-                defaults.append("wechat")
         elif plat == "android":
             configured = bool(info.android and info.android.configured)
             hint = (
@@ -3938,27 +3479,16 @@ def _init_step_previews(info: Project, root: Path, report: dict, ui: UI) -> list
                 else "本机暂缺 Android SDK build-tools 或 JDK，可先跳过或仅登记包名"
             )
             platform_opts.append(Option("android", "Android 安装包预览（APK）", hint))
-            if not configured and apk_tools_ok:
-                defaults.append("android")
         elif plat == "ios":
             configured = bool(info.ios and info.ios.configured)
-            detected_bids = _detect_ios_bundle_ids(root, "")
-            first_bid = detected_bids[0][0] if detected_bids else ""
-            has_local_profile = bool(
-                xcode_ok and ios.discover_signing_candidates(first_bid)
-            )
             hint = (
                 "已登记，勾选可修改配置"
                 if configured
-                else "已检测到本机 Apple 签名证书，支持 iPhone Safari 扫码无线安装"
-                if has_local_profile
-                else "自动识别 Bundle ID 与构建配方（需本机有效开发证书或手动提供指纹）"
+                else "尝试识别 Bundle ID，部分项目需手动提供构建命令与签名指纹"
                 if xcode_ok
                 else "本机未检测到完整 Xcode，可先跳过"
             )
             platform_opts.append(Option("ios", "iOS 安装包预览（IPA）", hint))
-            if not configured and xcode_ok:
-                defaults.append("ios")
         elif plat == "static":
             configured = bool(static_info.get("configured"))
             detected_static = static_preview.detect_recipe(root)
@@ -3973,7 +3503,7 @@ def _init_step_previews(info: Project, root: Path, report: dict, ui: UI) -> list
                 lock_name = detected_static.get("lock") or "非 npm"
                 static_hint = (
                     f"检测到 {detected_static['label']}（{lock_name}）："
-                    "Node 模式暂需 package-lock.json，如需自定义打包脚本可勾选配置"
+                    "Node 模式要求 npm 与单一 package-lock.json，可勾选配置自定义打包脚本"
                 )
             elif detected_static:
                 static_hint = f"检测到 {detected_static['label']}（产物 {detected_static['dist']}），支持本机或局域网手机扫码预览"
@@ -3989,19 +3519,18 @@ def _init_step_previews(info: Project, root: Path, report: dict, ui: UI) -> list
                     static_hint,
                 )
             )
-            if not configured and static_lock_ok:
-                defaults.append("static")
 
     stack_label = info.repos[0].stack or "当前"
     ui.note(
-        f"检测到 {stack_label} 工程支持以下预览端；现在绑定后，Agent 修完 Bug 即可自动出包/出码复测。"
+        f"检测到 {stack_label} 工程支持以下预览端。选择后登记配方，自动构建与自动合入另行授权。"
     )
     picked = ui.multiselect(
         "选择现在要配置绑定的预览端（空格勾选/取消，回车确认）",
         platform_opts,
-        defaults=defaults,
         allow_cancel=True,
     )
+    if picked is None:
+        raise KeyboardInterrupt
     if not picked:
         ui.note(
             "已跳过构建预览绑定；后续随时可重新运行 bugpilot init 或对应 set 向导补齐。"
@@ -4015,8 +3544,8 @@ def _init_step_previews(info: Project, root: Path, report: dict, ui: UI) -> list
                 tool_st = wechat.tool_status()
                 if not tool_st.ok and not wechat.placeholder():
                     if ui.confirm(
-                        "尚未安装受管微信出码工具 miniprogram-ci，是否现在自动安装？",
-                        default=True,
+                        "尚未安装受管微信出码工具 miniprogram-ci，是否现在联网下载并安装？",
+                        default=False,
                     ):
                         with ui.spinner("正在受管沙箱内安装 miniprogram-ci…"):
                             wechat.setup()
@@ -4097,616 +3626,26 @@ def _init_step_previews(info: Project, root: Path, report: dict, ui: UI) -> list
     return configured_now
 
 
-def _init_step_switches(
-    pid: str,
-    ui: UI,
-    *,
-    explicit_auto_merge: bool | None,
-    has_verified_tests: bool,
-    touched_previews: list[str],
-) -> Project:
-    """Step 5/5 of guided `init`: one-click enable preview switches, auto-build & auto-merge."""
-    from .previews import android, ios, static as static_preview, wechat
-    from .previews.shared import PreviewError
-
-    ui.step(5, 5, "开启自动化闭环与访问交付")
-    with db.connect() as conn:
-        info = db.project(conn, projects.find(conn, pid))
-
-    if len(info.repos) == 1:
-        switch_opts: list[Option] = []
-        defaults: list[str] = []
-
-        if info.wechat and info.wechat.configured:
-            wx_can_enable = not info.wechat.reasons
-            if wx_can_enable and not (info.wechat.enabled and info.wechat.auto_preview):
-                switch_opts.append(
-                    Option(
-                        "wechat_auto",
-                        "微信小程序：启用预览并在修复后自动生成预览码",
-                        "编译后经 miniprogram-ci 生成真机预览码"
-                        if not info.wechat.placeholder
-                        else "当前为离线占位二维码模式",
-                    )
-                )
-                if "wechat" in touched_previews or info.wechat.enabled:
-                    defaults.append("wechat_auto")
-
-        if info.android and info.android.configured:
-            if info.android.build_ready and not (
-                info.android.enabled and info.android.auto_build
-            ):
-                switch_opts.append(
-                    Option(
-                        "android_auto",
-                        "Android 安装包：启用预览并在修复后自动隔离打包 APK",
-                        f"包名 {info.android.package_name} · 就绪后自动进入待复测",
-                    )
-                )
-                if "android" in touched_previews or not info.android.enabled:
-                    defaults.append("android_auto")
-            elif not info.android.build_ready and not info.android.enabled:
-                switch_opts.append(
-                    Option(
-                        "android_enable",
-                        "Android 安装包：启用预览（发布复测时上传已签名 APK）",
-                        f"包名 {info.android.package_name}",
-                    )
-                )
-                defaults.append("android_enable")
-
-        if info.ios and info.ios.configured:
-            if info.ios.build_ready and not (info.ios.enabled and info.ios.auto_build):
-                switch_opts.append(
-                    Option(
-                        "ios_auto",
-                        "iOS 安装包：启用预览并在修复后自动隔离打包 IPA",
-                        f"Bundle ID {info.ios.bundle_id} · 支持局域网 Safari 无线安装",
-                    )
-                )
-                if "ios" in touched_previews or not info.ios.enabled:
-                    defaults.append("ios_auto")
-            elif not info.ios.build_ready and not info.ios.enabled:
-                switch_opts.append(
-                    Option(
-                        "ios_enable",
-                        "iOS 安装包：启用预览（发布复测时上传已签名 IPA）",
-                        f"Bundle ID {info.ios.bundle_id}",
-                    )
-                )
-                defaults.append("ios_enable")
-
-        if info.static_preview and info.static_preview.configured:
-            if not (info.static_preview.enabled and info.static_preview.auto_preview):
-                access_desc = (
-                    "局域网 HTTPS（支持手机扫码）"
-                    if info.static_preview.access == "lan"
-                    else "仅本机 127.0.0.1"
-                )
-                switch_opts.append(
-                    Option(
-                        "static_auto",
-                        "网页静态预览：启用并在修复后自动构建预览",
-                        f"模式 {info.static_preview.mode} · 产物 {info.static_preview.dist} · {access_desc}",
-                    )
-                )
-                if "static" in touched_previews or info.static_preview.enabled:
-                    defaults.append("static_auto")
-
-        if explicit_auto_merge is None and not info.auto_merge:
-            switch_opts.append(
-                Option(
-                    "auto_merge",
-                    f"确认后自动合入：人工复测确认关闭后合入本地 {info.repos[0].branch or '主分支'}",
-                    "仅针对已绑定预览/测试版本的唯一修复提交，不自动推送远端",
-                )
-            )
-            if touched_previews or has_verified_tests:
-                defaults.append("auto_merge")
-
-        if switch_opts:
-            picked = ui.multiselect(
-                "确认开启以下自动化开关（空格勾选/取消，回车立即生效）",
-                switch_opts,
-                defaults=defaults,
-                allow_cancel=True,
-            )
-            if picked:
-                chosen = set(picked)
-                try:
-                    with db.connect(write=True) as conn:
-                        if "wechat_auto" in chosen:
-                            wechat.set_enabled(conn, pid, True, "管理员")
-                            wechat.set_auto_preview(conn, pid, True, "管理员")
-                        if "android_auto" in chosen:
-                            android.set_enabled(conn, pid, True, "管理员")
-                            android.set_auto_build(conn, pid, True, "管理员")
-                        elif "android_enable" in chosen:
-                            android.set_enabled(conn, pid, True, "管理员")
-                        if "ios_auto" in chosen:
-                            ios.set_enabled(conn, pid, True, "管理员")
-                            ios.set_auto_build(conn, pid, True, "管理员")
-                        elif "ios_enable" in chosen:
-                            ios.set_enabled(conn, pid, True, "管理员")
-                        if "static_auto" in chosen:
-                            static_preview.set_enabled(conn, pid, True, "管理员")
-                            static_preview.set_auto_preview(conn, pid, True, "管理员")
-                        if "auto_merge" in chosen:
-                            conn.execute(
-                                "UPDATE projects SET auto_merge=1 WHERE id=?", (pid,)
-                            )
-                    ui.ok("已启用所选自动化开关")
-                except PreviewError as exc:
-                    ui.warn(f"部分预览开关未能启用：{exc}")
-
-    with db.connect() as conn:
-        updated_info = db.project(conn, projects.find(conn, pid))
-
-    needs_mobile_or_lan_qr = bool(
-        (updated_info.android and updated_info.android.enabled)
-        or (updated_info.ios and updated_info.ios.enabled)
-        or (
-            updated_info.static_preview
-            and updated_info.static_preview.enabled
-            and updated_info.static_preview.access == "lan"
-        )
+def _prompt_fallback_toolchains(
+    repo_root: Path, candidates: dict[str, str], ui: UI
+) -> dict[str, str]:
+    return onboarding._prompt_fallback_toolchains(
+        repo_root, candidates, ui, installed_versions=_installed_versions_for_ecosystem
     )
-    if (
-        ui.raw_tty
-        and needs_mobile_or_lan_qr
-        and not db.active_lan_domain()
-        and db.lan_ip()
-    ):
-        ui.note(
-            "可选进阶：如你拥有托管在阿里云 DNS 或 Cloudflare 的自有域名，运行 bugpilot domain set "
-            "即可自动签发 Let's Encrypt 真实证书，手机与微信扫码无需安装自签根证书。"
-        )
-    return updated_info
-
-
-def _guided_init_wizard(
-    args: argparse.Namespace,
-    ui: UI,
-    *,
-    cwd: Path,
-    targets: list[tuple[Path, Path]],
-    root: Path,
-    extra: list[Path],
-) -> None:
-    """Full 5-step one-stop interactive onboarding wizard for `bugpilot init` on real TTYs."""
-    from . import guides
-
-    ui.banner("BugPilot 一站式项目接入向导", shorten_path(root))
-    branch = getattr(args, "branch", None)
-    report, pending_fallbacks, cached_doc = _init_step_preflight(cwd, ui, branch)
-
-    # Step 2/5: Consent, main branch & access registration
-    ui.step(2, 5, "项目登记、主分支与访问范围")
-    allow_model = bool(getattr(args, "allow_model_data", False))
-    allow_shared = bool(getattr(args, "allow_shared_repo", False))
-    auto_merge = getattr(args, "auto_merge", None)
-
-    with db.connect() as conn:
-        row, added, shared = projects.registration_changes(conn, root, extra)
-        expected = projects.registration_snapshots(conn, targets)
-        if getattr(args, "expect_registration", None) not in (None, expected):
-            raise ValueError("仓库或项目归属已变化，请重新体检并确认")
-        current = db.cloud(conn)
-        managed = bool(current and current.hostname == db.setting(conn, "site_host"))
-        model = agents.config(conn).active if added and not allow_model else ""
-
-    if shared and not allow_shared:
-        for path, matches in shared.items():
-            ids = "、".join(
-                r["id"] + ("（已暂停）" if not r["enabled"] else "") for r in matches
-            )
-            ui.note(f"{path} 已关联 {ids}。可从所属主仓管理现有项目。")
-        if not confirm("仍要让不同项目独立使用这些仓库？暂停状态不共享。", ui=ui):
-            raise KeyboardInterrupt
-        allow_shared = True
-
-    if added and not allow_model:
-        for path in added:
-            ui.note(f"新增仓库：{shorten_path(path)}")
-        ui.note(
-            f"自动修复会把项目源码片段、规范、问题、评论和截图发送给所选模型服务商（当前：{model or '尚未配置'}）。"
-        )
-        if not confirm(
-            "允许这些仓库用于自动修复并发送上述数据？", default=False, ui=ui
-        ):
-            raise KeyboardInterrupt
-        allow_model = True
-
-    git_info = report.get("git") or {}
-    branches = list(git_info.get("branches") or [])
-    if len(targets) > 1:
-        from . import detect as detect_mod
-
-        common_sets = [set(detect_mod._branches(r_root)) for r_root, _ in targets]
-        common_set = set.intersection(*common_sets) if common_sets else set()
-        branches = [b for b in branches if b in common_set]
-    default_br = (
-        str(git_info.get("default_main_branch") or "")
-        if len(targets) == 1
-        else (branches[0] if branches else "")
-    )
-    saved_explicit_br = str(row["main_branch"]) if row and row["main_branch"] else ""
-    if branch is None and len(branches) > 1:
-        br_opts = (
-            [
-                Option(
-                    "__auto__",
-                    f"自动跟随默认主分支（当前解析为 {default_br}，推荐）",
-                    "按 develop → master → main 顺序自动选用",
-                )
-            ]
-            if len(targets) == 1
-            else [
-                Option(
-                    "__auto__",
-                    "各关联仓库分别沿用自身默认主分支（推荐）",
-                    "按各仓库 develop → master → main 顺序独立选用",
-                )
-            ]
-        ) + [
-            Option(
-                b,
-                b,
-                "当前已固定为此分支"
-                if b == saved_explicit_br
-                else (
-                    "各关联仓库统一固定为此分支"
-                    if len(targets) > 1
-                    else "固定为此本地分支"
-                ),
-            )
-            for b in branches
-        ]
-        def_idx = (
-            branches.index(saved_explicit_br) + 1
-            if saved_explicit_br in branches
-            else 0
-        )
-        picked_br = ui.select(
-            "确认项目主分支（修复工作树起点与确认关闭后的合入目标）",
-            br_opts,
-            default=def_idx,
-            allow_cancel=True,
-        )
-        if picked_br is None:
-            raise KeyboardInterrupt
-        if picked_br != "__auto__":
-            branch = picked_br
-    elif branch is None and default_br:
-        shown_br = saved_explicit_br or default_br
-        ui.kv("主分支", shown_br, status="ok", label_width=12)
-
-    enabled = bool(row and row["access"] == "both")
-    picked_access = ui.select(
-        "选择本项目访问范围",
-        [
-            Option("lan", "仅局域网（推荐）", "同 Wi-Fi 手机或电脑通过本机 HTTPS 访问"),
-            Option(
-                "both",
-                "局域网及外网",
-                f"复用 https://{current.hostname}"
-                if current
-                else "通过 Cloudflare workers.dev 与邮箱验证码安全访问",
-            ),
-        ],
-        default=1 if enabled else 0,
-        allow_cancel=True,
-    )
-    if picked_access is None:
-        raise KeyboardInterrupt
-    external = picked_access == "both"
-    mode = "both" if external and current else "lan"
-
-    chosen_name = args.name
-    if chosen_name is None:
-        default_name = targets[0][0].name
-        if row is None:
-            if ui.confirm(
-                f"是否为项目「{default_name}」设置简称/别名？（便于手机端与通知展示）",
-                default=False,
-            ):
-                entered = ui.text_input(
-                    "项目别名",
-                    placeholder="例如：官网、小程序端（留空沿用目录名）",
-                    allow_cancel=True,
-                    validator=lambda v: (
-                        not v or (1 <= len(v) <= 100 and v.isprintable())
-                    ),
-                    error_msg="项目别名须为 1 至 100 个可打印字符。",
-                )
-                if entered:
-                    chosen_name = entered
-        else:
-            current_name = row["name"]
-            ui.kv("项目名称", current_name, label_width=12)
-            if ui.confirm("是否修改项目名称/别名？", default=False):
-                entered = ui.text_input(
-                    "项目别名",
-                    default=current_name,
-                    placeholder=f"留空恢复默认：{default_name}",
-                    allow_cancel=True,
-                    validator=lambda v: (
-                        not v or (1 <= len(v) <= 100 and v.isprintable())
-                    ),
-                    error_msg="项目别名须为 1 至 100 个可打印字符。",
-                )
-                if entered is not None:
-                    chosen_name = entered or default_name
-
-    info = projects.register(
-        cwd,
-        args.repo,
-        chosen_name,
-        mode,
-        main_branch=branch,
-        auto_merge=auto_merge,
-        allow_model_data=allow_model,
-        allow_shared_repo=allow_shared,
-        expected=expected,
-    )
-    if saved_explicit_br and branch is None and len(branches) > 1:
-        # User explicitly switched from a pinned branch back to `__auto__`.
-        with db.connect(write=True) as conn:
-            latest_row = projects.find(conn, info.id)
-            updated_repos = projects.apply_main_branch(
-                json.loads(latest_row["repos"]), ""
-            )
-            conn.execute(
-                "UPDATE projects SET main_branch='', repos=? WHERE id=?",
-                (projects.checked_repos(updated_repos), info.id),
-            )
-            info = db.project(conn, projects.find(conn, info.id))
-
-    created = False
-    if external and not current:
-        with db.connect() as conn:
-            projects.check_sharing(
-                conn, info.id, "both", projects.find(conn, info.id)["repos"]
-            )
-        ui.note(f"已登记 {info.id}，外网开通前仅限局域网。")
-        created = setup_external(ui=ui)
-        if created:
-            info = projects.set_access(info.id, "both")
-
-    ui.ok(f"项目登记就绪：{info.id} · {info.name}")
-    if pending_fallbacks and info.repos:
-        selected_fallbacks = _prompt_fallback_toolchains(root, pending_fallbacks, ui)
-        if selected_fallbacks:
-            try:
-                guides.save_repo_guide(
-                    info.id,
-                    repo_selector=info.repos[0].name,
-                    toolchain_updates=selected_fallbacks,
-                )
-                tc_summary = "、".join(
-                    f"{k}={v}" for k, v in sorted(selected_fallbacks.items())
-                )
-                ui.ok(f"已锁定沙箱兜底运行时（不改动业务仓库）：{tc_summary}")
-            except ValueError as exc:
-                ui.note(f"工具链兜底提示：{exc}")
-
-    # Step 3/5: Automated testing & managed development guide
-    verified_tests = _init_step_guides_and_verify(info, root, report, ui)
-
-    # Step 4/5: Tech-stack matched build preview wizards (Android / iOS / WeChat / Static)
-    touched_previews = _init_step_previews(info, root, report, ui)
-
-    # Step 5/5: Enable automation switches & render final readiness card
-    info = _init_step_switches(
-        info.id,
-        ui,
-        explicit_auto_merge=auto_merge,
-        has_verified_tests=verified_tests,
-        touched_previews=touched_previews,
-    )
-    readiness = _registration_readiness(info, cached_doctor=cached_doc)
-    _show_registration(info, ui, readiness)
-    if info.access == "both":
-        ui.warn(
-            "成员邮箱需同时加入 Cloudflare Access 白名单和本项目邀请，否则收不到验证码或无法登录。"
-        )
-        if created or managed:
-            ui.note("若隧道未运行，请在终端执行 bugpilot site --connect 并保持连接。")
-        if created and confirm(
-            "现在前台连接隧道？此终端将持续运行，按 Ctrl+C 停止。", ui=ui
-        ):
-            from .site import connect_site
-
-            connect_site()
-            return
-    ui.end(
-        "项目一站式接入完成！现在即可打开后台提报 Bug 并开启自动化修复与测试。",
-        tone="green",
-    )
-    _project_followup(info, ui, after_init=True)
 
 
 def init_project(args: argparse.Namespace, ui: UI | None = None) -> None:
-    ui = ui or UI(
-        plain=bool(getattr(args, "plain", False)),
-        no_input=bool(getattr(args, "no_input", False)),
+    actions = onboarding.InitActions(
+        confirm=confirm,
+        service_command=service_command,
+        install_sdk=_execute_sdk_install_action,
+        setup_external=setup_external,
+        choose_toolchains=_prompt_fallback_toolchains,
+        verify=_init_step_guides_and_verify,
+        previews=_init_step_previews,
+        followup=_project_followup,
     )
-    target_arg = getattr(args, "path", None)
-    cwd = (
-        Path(target_arg).expanduser().resolve()
-        if target_arg is not None
-        else Path.cwd()
-    )
-    as_json = bool(getattr(args, "as_json", False))
-    branch = getattr(args, "branch", None)
-    auto_merge = getattr(args, "auto_merge", None)
-    no_input = as_json or bool(getattr(args, "no_input", False)) or not ui.interactive
-    from .detect import _git_root
-
-    targets = [_git_root(path) for path in [cwd, *args.repo]]
-    root = targets[0][0]
-    extra = [r for r, _ in targets[1:]]
-    if not no_input and not args.access and ui.raw_tty:
-        _guided_init_wizard(args, ui, cwd=cwd, targets=targets, root=root, extra=extra)
-        return
-
-    allow_model = getattr(args, "allow_model_data", False)
-    allow_shared = getattr(args, "allow_shared_repo", False)
-    can_confirm = ui.can_confirm and not as_json
-    with db.connect() as conn:
-        row, added, shared = projects.registration_changes(conn, root, extra)
-        expected = projects.registration_snapshots(conn, targets)
-        if getattr(args, "expect_registration", None) not in (None, expected):
-            raise ValueError("仓库或项目归属已变化，请重新体检并确认")
-        current = db.cloud(conn)
-        managed = current and current.hostname == db.setting(conn, "site_host")
-        model = (
-            agents.config(conn).active
-            if can_confirm and added and not allow_model
-            else ""
-        )
-    if shared and not allow_shared and can_confirm:
-        for path, matches in shared.items():
-            ids = "、".join(
-                r["id"] + ("（已暂停）" if not r["enabled"] else "") for r in matches
-            )
-            ui.note(f"{path} 已关联 {ids}。可从所属主仓管理现有项目。")
-        if not confirm("仍要让不同项目独立使用这些仓库？暂停状态不共享。", ui=ui):
-            raise KeyboardInterrupt
-        allow_shared = True
-    if added and not allow_model and can_confirm:
-        for path in added:
-            ui.note(f"新增仓库：{path}")
-        ui.note(
-            f"自动修复会把项目源码片段、规范、问题、评论和截图发送给所选模型服务商。当前模型为 {model or '尚未配置'}，以后可由管理员更换。"
-        )
-        if not confirm(
-            "允许这些仓库用于自动修复并发送上述数据？", default=False, ui=ui
-        ):
-            raise KeyboardInterrupt
-        allow_model = True
-    guided = not no_input and not args.access
-    enabled = bool(row and row["access"] == "both")
-
-    if not guided:
-        external = False
-    elif ui.raw_tty:
-        ui.banner("登记项目到 BugPilot", shorten_path(root))
-        ui.kv(
-            "当前访问范围",
-            "局域网及外网" if enabled else "仅局域网",
-            label_width=14,
-        )
-        ui.bar()
-        picked = ui.select(
-            "选择本项目访问范围",
-            [
-                Option("lan", "仅局域网（推荐）", "同 Wi-Fi 设备通过本机 HTTPS 访问"),
-                Option(
-                    "both",
-                    "局域网及外网",
-                    f"复用 https://{current.hostname}"
-                    if current
-                    else "通过 Cloudflare workers.dev 与邮箱验证访问",
-                ),
-            ],
-            default=1 if enabled else 0,
-            allow_cancel=True,
-        )
-        if picked is None:
-            raise KeyboardInterrupt
-        external = picked == "both"
-    else:
-        print("当前访问范围：" + ("局域网及外网" if enabled else "仅局域网"))
-        external = confirm("为本项目开启外网访问？", default=enabled, ui=ui)
-        if external and current:
-            print(f"复用已配置的外网入口：https://{current.hostname}")
-
-    mode = ("both" if external and current else "lan") if guided else args.access
-    info = projects.register(
-        cwd,
-        args.repo,
-        args.name,
-        mode,
-        main_branch=branch,
-        auto_merge=auto_merge,
-        allow_model_data=allow_model,
-        allow_shared_repo=allow_shared,
-        expected=expected,
-    )
-    created = False
-    if external and not current:
-        # Validate the project before provisioning. Never hold SQLite open during prompts.
-        with db.connect() as conn:
-            projects.check_sharing(
-                conn, info.id, "both", projects.find(conn, info.id)["repos"]
-            )
-        if ui.styled and ui.raw_tty:
-            ui.note(f"已登记 {info.id}，外网开通前仅限局域网。")
-        else:
-            print(f"已登记 {info.id}，外网开通前仅限局域网。")
-        created = setup_external(ui=ui)
-        if created:
-            info = projects.set_access(info.id, "both")
-
-    readiness = _registration_readiness(info)
-    if as_json:
-        qr_link, _ = write_qr(info)
-        cert_file = db.home() / "caddy/data/caddy/pki/authorities/local/root.crt"
-        admin_ready = db.admin_initialized()
-        payload = {
-            "id": info.id,
-            "name": info.name,
-            "access": info.access,
-            "enabled": info.enabled,
-            "ok": True,
-            "auto_merge": info.auto_merge,
-            "main_branch": info.repos[0].branch if info.repos else "",
-            "local_admin_url": f"http://127.0.0.1:{db.api_port()}/p/{info.id}",
-            "lan_url": info.lan_url or info.url,
-            "url": info.url,
-            "qr_path": str(qr_link),
-            "cert_path": str(cert_file),
-            "repos": [r.model_dump() for r in info.repos],
-            "blockers": info.blockers,
-            "preview_hints": _preview_hints(info),
-            "admin_initialized": admin_ready,
-            "admin_code_hint": _admin_hint(),
-            "readiness": readiness,
-        }
-        print(json.dumps(payload, ensure_ascii=False, indent=2))
-        return
-    if not guided and ui.styled:
-        ui.banner("BugPilot", f"登记项目 · {shorten_path(cwd)}")
-    _show_registration(
-        info, ui if not guided or ui.raw_tty else UI(plain=True), readiness
-    )
-    if not guided:
-        if ui.styled:
-            ui.end("项目登记完成", tone="green")
-        return
-    if info.access == "both":
-        warn_msg = "成员邮箱需同时加入 Cloudflare Access 白名单和本项目邀请，否则收不到验证码或无法登录。"
-        if ui.styled and ui.raw_tty:
-            ui.warn(warn_msg)
-            if created or managed:
-                ui.note(
-                    "若隧道未运行，请在终端执行 bugpilot site --connect 并保持连接。"
-                )
-        else:
-            print(warn_msg)
-            if created or managed:
-                print("若隧道未运行，请在终端执行 bugpilot site --connect 并保持连接。")
-        if created and confirm(
-            "现在前台连接隧道？此终端将持续运行，按 Ctrl+C 停止。", ui=ui
-        ):
-            from .site import connect_site
-
-            connect_site()
-            return
-    if ui.styled and ui.raw_tty:
-        ui.end("项目登记完成", tone="green")
-        _project_followup(info, ui, after_init=True)
+    onboarding.init_project(args, ui, actions)
 
 
 def _doctor_report(*, check_projects: bool = False) -> dict:
@@ -7457,25 +6396,26 @@ def main(argv: list[str] | None = None) -> int:
                     )
                     proj_info = db.project(conn, projects.find(conn, pid))
                 if args.static_action == "set":
-                    explicit = any(
-                        getattr(args, attr, None) is not None
-                        for attr in (
-                            "mode",
-                            "project_dir",
-                            "script",
-                            "dist",
-                            "install_network",
-                            "build_network",
-                            "access",
-                            "spa",
-                            "csp_mode",
-                            "node",
-                            "restore",
-                            "watch",
-                            "enable",
-                            "auto_preview",
-                        )
+                    fields = (
+                        "mode",
+                        "project_dir",
+                        "script",
+                        "dist",
+                        "install_network",
+                        "build_network",
+                        "access",
+                        "spa",
+                        "csp_mode",
+                        "node",
+                        "restore",
+                        "watch",
                     )
+                    recipe = {
+                        key: getattr(args, key)
+                        for key in fields
+                        if getattr(args, key) is not None
+                    }
+                    explicit = recipe or args.enable or args.auto_preview
                     if not explicit and ui.interactive and not args.as_json:
                         if len(proj_info.repos) != 1:
                             raise PreviewError("静态预览仅支持单仓库项目")
@@ -7486,24 +6426,36 @@ def main(argv: list[str] | None = None) -> int:
                         except _WizardSkipped:
                             return 0
                     else:
-                        result = configure(
-                            "set",
-                            pid,
-                            mode=args.mode,
-                            project_dir=args.project_dir,
-                            script=args.script,
-                            dist=args.dist,
-                            install_network=args.install_network,
-                            build_network=args.build_network,
-                            access=args.access,
-                            spa=args.spa,
-                            csp_mode=args.csp_mode,
-                            node=args.node,
-                            restore=args.restore,
-                            watch=args.watch,
-                            enable=args.enable,
-                            auto_preview=args.auto_preview,
+                        if len(proj_info.repos) != 1:
+                            raise PreviewError("静态预览仅支持单仓库项目")
+                        root = Path(proj_info.repos[0].path).resolve()
+                        current = configure("show", pid)
+                        saved = {
+                            key: current["dir" if key == "project_dir" else key]
+                            for key in fields
+                        }
+                        # 重复登记沿用原授权。命令、目录或范围变化时不继承旧配方权限。
+                        unchanged = (
+                            current["configured"]
+                            and current["repo"] == str(root)
+                            and all(
+                                saved[key] == value for key, value in recipe.items()
+                            )
                         )
+                        if unchanged and not (args.enable or args.auto_preview):
+                            result = current
+                        else:
+                            if unchanged:
+                                recipe = saved
+                            result = configure(
+                                "set",
+                                pid,
+                                expected=(root, current),
+                                **recipe,
+                                enable=args.enable,
+                                auto_preview=args.auto_preview
+                                or (current["auto_preview"] if unchanged else None),
+                            )
                 else:
                     result = configure(args.static_action, pid)
             except PreviewError as exc:

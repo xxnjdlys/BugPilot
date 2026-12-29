@@ -828,6 +828,7 @@ def configure(
     watch: list[str] | None = None,
     enable: bool | None = None,
     auto_preview: bool | None = None,
+    expected: tuple[Path, dict] | None = None,
 ) -> dict:
     """CLI actions `set|show|enable|disable|remove` for a project's static recipe."""
     if action not in {"set", "show", "enable", "disable", "remove"}:
@@ -849,6 +850,10 @@ def configure(
         cfg = _read(conn, pid)
         if action == "set":
             _, repo = _single_repo(repos)
+            if expected is not None:
+                root, shown = expected
+                if str(root.resolve()) != repo or shown != _info(conn, pid, repos, cfg):
+                    raise PreviewError("项目仓库或静态预览配方已变化，请重新确认")
             _compatible(conn, pid, repo)
             repo_path = Path(repo)
             explicit_options = any(

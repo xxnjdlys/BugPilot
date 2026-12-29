@@ -43,7 +43,7 @@ BUG_STATUS_META: dict[str, tuple[str, str]] = {
     "modified": ("已修改", "yellow"),
     "retest": ("待复测", "yellow"),
     "more": ("待补充", "yellow"),
-    "manual": ("待人工", "magenta"),
+    "manual": ("待人工确认", "magenta"),
     "closed": ("已关闭", "dim"),
 }
 
@@ -884,6 +884,8 @@ class UI:
 
     def confirm(self, question: str, *, default: bool = False) -> bool:
         """Confirm a yes/no prompt with modern inline toggle on real TTYs."""
+        if not self.can_confirm:
+            return False
         if not self.raw_tty:
             # Keep exact legacy prompt behavior for fake TTY tests and non-termios stdin.
             choices = "Y/n" if default else "y/N"
@@ -898,6 +900,8 @@ class UI:
         value = default
         fd = self.stdin.fileno()
         old_attrs = termios.tcgetattr(fd)
+        # 提示独占一行并由终端自动换行，窄屏上不能截掉动作、接收方或默认选择。
+        self.write(f"{self.yellow('◆')}  {self.bold(question)}")
         try:
             self.stdout.write("\033[?25l")
             self.stdout.flush()
@@ -913,11 +917,9 @@ class UI:
                     if not value
                     else f"{self.dim('○ 否')}"
                 )
-                line = truncate(
-                    f"{self.yellow('◆')}  {self.bold(question)}  "
-                    f"{yes_part}  {self.dim('/')}  {no_part}  "
-                    f"{self.dim('(←→ / y/n / Enter)')}",
-                    self.width - 1,
+                line = (
+                    f"   {yes_part}  {self.dim('/')}  {no_part}  "
+                    f"{self.dim('←→ / y/n / Enter / Esc 取消')}"
                 )
                 self.stdout.write(f"\r\033[2K{line}")
                 self.stdout.flush()
@@ -932,22 +934,17 @@ class UI:
                     break
                 elif key == "enter":
                     break
-                elif key == "ctrl_c":
+                elif key in ("esc", "ctrl_c"):
                     raise KeyboardInterrupt
                 elif key == "eof":
                     raise EOFError
-                elif key == "esc":
-                    value = default
-                    break
         finally:
             termios.tcsetattr(fd, termios.TCSADRAIN, old_attrs)
             self.stdout.write("\r\033[2K\033[?25h")
             self.stdout.flush()
 
         answer = self.cyan("是") if value else self.dim("否")
-        self.write(
-            f"{self.green('◇')}  {self.bold(question)}  {self.dim('›')}  {answer}"
-        )
+        self.write(f"{self.green('◇')}  {answer}")
         return value
 
     def text_input(
@@ -972,17 +969,10 @@ class UI:
         label = prompt.rstrip("：: ")
         full_prompt = f"{label}{hint_suffix}："
         while True:
-            try:
-                if self.styled and self.raw_tty:
-                    raw = self._read_line(
-                        f"{self.yellow('◆')}  {self.bold(full_prompt)} "
-                    )
-                else:
-                    raw = self._read_line(full_prompt if hint_suffix else prompt)
-            except (EOFError, KeyboardInterrupt):
-                if allow_cancel:
-                    return None
-                raise
+            if self.styled and self.raw_tty:
+                raw = self._read_line(f"{self.yellow('◆')}  {self.bold(full_prompt)} ")
+            else:
+                raw = self._read_line(full_prompt if hint_suffix else prompt)
             value = raw.strip()
             if allow_cancel and value.lower() in ("q", "quit", "exit"):
                 return None
@@ -996,13 +986,20 @@ class UI:
                 self.write(error_msg)
 
     def _read_line(self, prompt: str) -> str:
+        if not self.can_confirm:
+            raise ValueError("非交互模式下请通过参数提供所需信息")
         # Use built-in input() when bound to standard streams so mocks/redirections work.
         if self.stdin is sys.stdin and self.stdout is sys.stdout:
-            return input(prompt)
-        self.stdout.write(prompt)
-        self.stdout.flush()
-        line = self.stdin.readline()
-        if line == "":
+            line = input(prompt)
+        else:
+            self.stdout.write(prompt)
+            self.stdout.flush()
+            line = self.stdin.readline()
+            if line == "":
+                raise EOFError
+        if "\x1b" in line or "\x03" in line:
+            raise KeyboardInterrupt
+        if "\x04" in line:
             raise EOFError
         return line.rstrip("\r\n")
 

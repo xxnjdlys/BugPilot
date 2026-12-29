@@ -2284,6 +2284,8 @@ export interface components {
             wechat_auto_preview?: boolean | null;
             /** Wechat Enabled */
             wechat_enabled?: boolean | null;
+            /** Wechat Expected Placeholder */
+            wechat_expected_placeholder?: boolean | null;
             /** Wecom Chat Name */
             wecom_chat_name?: string | null;
             /** Wecom Chatid */

@@ -54,7 +54,7 @@
 
 **先看现状。** 保存每个原始目标的 `target_path` 和 `registration_snapshot`。 按[项目匹配与多仓规则](docs/INSTALL.md#自动化接入)逐仓核对 `registrations` 和 `registration`。只有候选列表为空才按未登记处理。关联仓或多项目匹配时，展示项目编号、主仓和暂停状态，让用户选定项目，从核实过的主仓管理。
 
-- 已登记时展示编号、访问范围、主分支、仓库数、暂停和合入状态。无需变更就跳到第 6 步。更新时只传明确要求改变的选项。保留已有的 `both` 和暂停状态，不擅自 `resume`。
+- 已登记时展示编号、访问范围、主分支、仓库数、暂停和合入状态。无需变更就跳到第 6 步。更新时只传明确要求改变的选项。保留已有的 `both` 和暂停状态，不擅自 `resume`。不指定分支时沿用原设置。指定本地分支用 `--branch "$branch"`，确认恢复按仓库自动选择时只传 `--default-branch`。
 - 只有用户明确要求独立共享，才说明新项目可独立启用修复、原项目暂停不会传递。单独取得对所有重叠仓库的确认后，才可加 `--allow-shared-repo`。涉及外网时停止共享。
 - 关联多个仓库时，先指定主仓，逐仓核对并授权。确认目标项目的单仓预览状态，若冲突则暂停追加。说明新增关联会关闭自动合入。单仓多栈不需要 `--repo`。
 
@@ -74,7 +74,7 @@
 
 更新已有项目也传快照。多仓从主仓目标目录执行，按[自动化接入](docs/INSTALL.md#自动化接入)逐仓追加路径与快照。范围变化时先停止，重新体检并确认变化项，禁止删掉快照参数重试。
 
-核对 `id`、`main_branch`、`auto_merge`、`access`、`enabled`、`blockers` 及 `readiness` 各项。有缺口时只补对应项，勿重复登记。失败或中断先重新 `inspect`，避免重复写入。已暂停时区分主动暂停与预检阻塞。
+按 `readiness.repair_ready`、`verification_ready` 和四端 `previews` 分开说明哪些功能可用。环境检查通过不代表测试通过。核对 `id`、`main_branch`、`auto_merge`、`access`、`enabled`、`blockers` 及 `readiness` 各项。有缺口时只补对应项，勿重复登记。失败或中断先重新 `inspect`，避免重复写入。已暂停时区分主动暂停与预检阻塞。
 
 **验证自动化测试并配置开发规范。** 拿到项目编号 `ID` 后，保持业务仓库只读，让项目的自动化验证在隔离沙箱中真正跑通：
 
@@ -83,7 +83,7 @@
    ```sh
    "$HOME/.local/bin/bugpilot" guide verify --project "$ID" --command "<依赖安装与验证命令>" --json
    ```
-   若未通过，依据 `output` 调整命令参数（如全量 lint 有历史存量报错时改为对改动文件检查 + `build`）或版本兜底，直到 `ok=true` 或确认外部依赖限制。主分支已有规范（`effective_source="repository"`）的项目只需预演验证与预热缓存，不覆盖现有规范。
+   若未通过，依据 `output` 调整命令参数（如全量 lint 有历史存量报错时改为对改动文件检查 + `build`）或版本兜底，直到 `ok=true` 或确认外部依赖限制。切换命令或扩大联网范围前重新确认。跳过或失败的命令只记录为待核实，不能列入已验证的标准命令。主分支已有规范（`effective_source="repository"`）的项目只需预演验证与预热缓存，不覆盖现有规范。
 3. **生成并保存托管开发规范（仅 `effective_source="none"` 时）**：基于真实代码结构与上一步**沙箱实测通过**的验证命令，起草 ≤ 3500 字符的简体中文 Markdown 规范，依次写清：目录与核心模块职责、隔离工作树按需安装依赖与实测通过的验证命令（含因外部依赖跳过的说明）、代码生成物与须报 `manual` 的人工边界、编码复用与提交主题格式。**严禁**写入 watch/常驻命令、本机私人绝对路径（如 `/Users/...`）、带等号或冒号赋值的凭据占位符（如 `API_KEY=...`，只写变量名）、虚构脚本或 `git commit/push/sudo` 等违背隔离规则的指令。先向用户完整展示草稿，经确认后存入 BugPilot 内部规范：
    ```sh
    "$HOME/.local/bin/bugpilot" guide set --project "$ID" --stdin --json <<'EOF'
@@ -98,7 +98,7 @@
 
 - [网页静态预览](docs/INSTALL.md#可选网页静态预览) 先 `bugpilot static-preview show --project ID --json`，支持纯静态 HTML、本地打包脚本（如 `build.sh`）以及 Vue / React / Vite / Astro / Svelte / Nuxt / Next 静态导出 / uni-app H5，支持局域网 HTTPS（含手机扫码）或仅本机回环；获准才登记、启用并复查。
 - [自有局域网域名真证书](docs/INSTALL.md#可选自有局域网域名真证书)：如用户拥有托管在阿里云 DNS 或 Cloudflare DNS 的自有域名，并希望手机与微信扫码免装自签根证书，可指引用户在本人终端运行 `bugpilot domain set`（DNS 凭据由本人隐藏输入，不经助手）。
-- [微信小程序](docs/INSTALL.md#可选微信小程序预览)、[Android](docs/INSTALL.md#可选android-安装包预览) 和 [iOS](docs/INSTALL.md#可选ios-安装包预览)：当 `recommendations.preview_candidates` 命中时（例如 Flutter 同时命中 `android` 与 `ios`），主动告知用户可在项目终端直接运行一次 `bugpilot init`（一站式向导会自动串联未登记的双端绑定、本机密钥库/`debug.keystore`/Apple 描述文件签名识别并一键开启自动构建开关），或单独运行 `bugpilot wechat set` / `bugpilot android set` / `bugpilot ios set`。提醒微信出码会上传，首次向导可能同时开启自动出码和合入。Android 构建命令可联网并读取签名口令；iOS 构建阶段只读访问本机登录钥匙串与描述文件，无线 OTA 安装限局域网 HTTPS 与已注册设备的 Development / Ad Hoc / Enterprise 包。
+- [微信小程序](docs/INSTALL.md#可选微信小程序预览)、[Android](docs/INSTALL.md#可选android-安装包预览) 和 [iOS](docs/INSTALL.md#可选ios-安装包预览)：当 `recommendations.preview_candidates` 命中时（例如 Flutter 同时命中 `android` 与 `ios`），主动告知用户可在项目终端直接运行一次 `bugpilot init`（向导会按端征求读取签名材料、登记和自动构建的授权），或单独运行 `bugpilot wechat set` / `bugpilot android set` / `bugpilot ios set`。说明微信出码会上传构建包。启用预览、自动出码和确认后合入须分别取得同意。Android 构建命令可联网并读取签名口令；iOS 构建阶段只读访问本机登录钥匙串与描述文件，无线 OTA 安装限局域网 HTTPS 与已注册设备的 Development / Ad Hoc / Enterprise 包。
 - [企业微信与邮箱](docs/INSTALL.md#可选企业微信与企业邮箱通知) 先 `bugpilot notify status`。分别确认两个全局开关，不代发测试消息。
 - [AI 助手插件](docs/INSTALL.md#可选接入外部-ai-助手plugin--skill--mcp) 先 `bugpilot connect list --json` 展示本机已安装的编程/对话助手，获准后在交互终端运行 `bugpilot connect` 勾选目标，脚本须指定已授权的 `--agent` 或 `--path`（其他电脑成员可在网页「设置 → 个人账号」下载跨平台插件包）。
 - [外网](docs/INSTALL.md#可选cloudflare-tunnel--access) 优先复用已有站点。先确认资源、费用和访问策略，再由用户开通并连接。项目开放需单独确认，同时核对 Access 白名单和项目邀请。

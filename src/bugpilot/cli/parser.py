@@ -237,11 +237,17 @@ def parser(*, json_errors=False) -> argparse.ArgumentParser:
         choices=("lan", "both"),
         help="直接选择访问范围，仍需确认模型数据授权",
     )
-    init.add_argument(
+    branch_group = init.add_mutually_exclusive_group()
+    branch_group.add_argument(
         "--branch",
         metavar="BRANCH",
         default=None,
         help="固定项目主分支（修复起点与合入目标），省略则保留已有设置",
+    )
+    branch_group.add_argument(
+        "--default-branch",
+        action="store_true",
+        help="取消固定主分支，恢复按每个仓库的本地分支自动选择",
     )
     merge_group = init.add_mutually_exclusive_group()
     merge_group.add_argument(

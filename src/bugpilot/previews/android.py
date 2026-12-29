@@ -2632,6 +2632,13 @@ def run_cli(args) -> int:
             ]
         else:
             cfg = config(conn, pid)
+            expected = getattr(args, "wizard_snapshot", None)
+            if expected is not None and expected != (
+                row["repos"],
+                row["auto_merge"],
+                cfg,
+            ):
+                raise PreviewError("确认期间项目或预览配置已变化，请重新确认")
             package = args.package or (cfg["package_name"] if cfg else "")
             if not package or not PACKAGE_NAME.fullmatch(package):
                 raise PreviewError(
@@ -2710,6 +2717,16 @@ def run_cli(args) -> int:
                 )
             want_auto = bool(getattr(args, "auto_build", False))
             want_enable = bool(getattr(args, "enable", False)) or want_auto
+            if (
+                want_enable
+                and not want_auto
+                and cfg
+                and not cfg["enabled"]
+                and cfg["auto_build"]
+            ):
+                raise PreviewError(
+                    "此预览停用前已开启自动构建，恢复时请显式传入 --auto-build"
+                )
             if want_enable:
                 set_enabled(conn, pid, True, "管理员")
             if want_auto:

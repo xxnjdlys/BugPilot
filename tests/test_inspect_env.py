@@ -425,6 +425,84 @@ class InspectEnvTests(unittest.TestCase):
             self.assertEqual(inspect_env._which_trusted("fvm", self.home), str(alias))
             self.assertEqual(inspect_env._manager_entry("fvm", self.home), target)
 
+    def test_sdk_install_uses_the_inspected_manager_and_not_the_checkout(self):
+        from bugpilot import inspect_env
+        from bugpilot.cli.onboarding import _execute_sdk_install_action
+        from bugpilot.cli_ui import UI
+
+        target = self.write(
+            ".n/lib/node_modules/n/bin/n", root=self.home, executable=True
+        )
+        alias = self.home / ".n/bin/n"
+        alias.parent.mkdir(parents=True)
+        alias.symlink_to(target)
+        init = self.write(".sdkman/bin/sdkman-init.sh", root=self.home)
+        pyenv = self.write(".pyenv/bin/pyenv", root=self.home, executable=True)
+        untrusted = self.write("bin/n", executable=True)
+        shadow = self.home / ".local/bin/n"
+        shadow.parent.mkdir(parents=True)
+        shadow.symlink_to(untrusted)
+        ui = UI(plain=True)
+        n_action = inspect_env._actions("n", [("node", "24.20.0")])[0][0]
+        p_action = inspect_env._actions("pyenv", [("python", "3.13.13")])[0][0]
+        j_action = inspect_env._actions("sdkman", [("java", "21.0.6-tem")])[0][0]
+        with (
+            patch.dict(
+                os.environ,
+                PATH=str(untrusted.parent),
+                N_PREFIX=str(self.repo),
+                SDKMAN_DIR=str(self.repo),
+                BASH_ENV=str(self.repo / "init.sh"),
+            ),
+            patch("bugpilot.detect._BREW", ()),
+            patch("bugpilot.host.HOST_TOOL_BINS", ()),
+            patch("bugpilot.cli_ui.UI.write"),
+            patch(
+                "subprocess.run", return_value=subprocess.CompletedProcess([], 0)
+            ) as run,
+        ):
+            self.assertTrue(_execute_sdk_install_action("n", n_action, ui))
+            self.assertEqual(
+                run.call_args.args[0], [str(target), "download", "24.20.0"]
+            )
+            self.assertEqual(run.call_args.kwargs["cwd"], self.home)
+            env = run.call_args.kwargs["env"]
+            self.assertNotIn(str(self.repo), env["PATH"])
+            self.assertIsNone(env.get("BASH_ENV"))
+            self.assertEqual(env["N_PREFIX"], str(self.home / ".n"))
+            self.assertEqual(os.environ["N_PREFIX"], str(self.repo))
+            self.assertTrue(_execute_sdk_install_action("sdkman", j_action, ui))
+            self.assertIn(str(init), run.call_args.args[0])
+            self.assertEqual(
+                run.call_args.kwargs["env"]["SDKMAN_DIR"], str(self.home / ".sdkman")
+            )
+            self.assertTrue(_execute_sdk_install_action("pyenv", p_action, ui))
+            self.assertEqual(run.call_args.args[0], [str(pyenv), "install", "3.13.13"])
+            run.return_value = subprocess.CompletedProcess(
+                [], 1, stderr="Cookie: sid=fixture\nfailed"
+            )
+            with patch.object(ui, "note") as output:
+                self.assertFalse(_execute_sdk_install_action("n", n_action, ui))
+                self.assertNotIn("fixture", str(output.call_args_list))
+                self.assertIn("已隐藏", str(output.call_args_list))
+            with patch.dict(os.environ, PYENV_ROOT=str(self.repo)):
+                run.reset_mock()
+                self.assertFalse(_execute_sdk_install_action("pyenv", p_action, ui))
+                self.assertEqual(os.environ["PYENV_ROOT"], str(self.repo))
+                run.assert_not_called()
+            alias.unlink()
+            init.unlink()
+            run.reset_mock()
+            self.assertFalse(_execute_sdk_install_action("n", n_action, ui))
+            self.assertFalse(_execute_sdk_install_action("sdkman", j_action, ui))
+            run.assert_not_called()
+            shadow.unlink()
+            self.write(".local/bin/n", root=self.home, executable=True)
+            (self.home / ".n").rename(self.home / "elsewhere")
+            (self.home / ".n").symlink_to(self.home / "elsewhere")
+            self.assertFalse(_execute_sdk_install_action("n", n_action, ui))
+            run.assert_not_called()
+
     def test_root_inspection_follows_registered_subdirectory_guide(self):
         from bugpilot import db, guides, projects
 

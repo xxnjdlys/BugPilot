@@ -100,6 +100,63 @@ class WidthAndModeTest(unittest.TestCase):
 
 
 class PromptInteractionTest(unittest.TestCase):
+    def test_confirmation_on_real_pty_shows_risk_and_cancels_before_effect(self):
+        question = "修复后自动执行仓库构建脚本并向微信发送测试构建包（可能经 COS）？"
+        setcbreak = cli_ui.tty.setcbreak
+        for width, key, default, result in (
+            (50, b"\x1b", True, KeyboardInterrupt),
+            (80, b"\x04", True, EOFError),
+            (110, b"\x03", True, KeyboardInterrupt),
+            (50, b"\r", False, False),
+            (80, b"n", True, False),
+            (110, b"y", False, True),
+        ):
+            with self.subTest(width=width, key=key):
+                master, slave = os.openpty()
+                try:
+
+                    def feed(fd):
+                        setcbreak(fd)
+                        # 无控制终端的 PTY 直接传递 Ctrl+C 字节给 _read_key。
+                        attrs = cli_ui.termios.tcgetattr(fd)
+                        attrs[3] &= ~cli_ui.termios.ISIG
+                        cli_ui.termios.tcsetattr(fd, cli_ui.termios.TCSANOW, attrs)
+                        os.write(master, key)
+
+                    with (
+                        os.fdopen(slave, "r", closefd=False) as inp,
+                        _TTYBuffer() as out,
+                        patch.dict(
+                            os.environ, COLUMNS=str(width), BUGPILOT_NO_PROMPT="0"
+                        ),
+                        patch.object(cli_ui.tty, "setcbreak", side_effect=feed),
+                    ):
+                        ui = UI(stdin=inp, stdout=out)
+                        self.assertTrue(ui.raw_tty)
+                        before = cli_ui.termios.tcgetattr(slave)
+                        if isinstance(result, bool):
+                            self.assertIs(ui.confirm(question, default=default), result)
+                        else:
+                            with self.assertRaises(result):
+                                ui.confirm(question, default=default)
+                        after = cli_ui.termios.tcgetattr(slave)
+                        # macOS 在恢复 ICANON 时自动标记 PENDIN，下一次读取即清空。
+                        after[3] &= ~getattr(cli_ui.termios, "PENDIN", 0)
+                        self.assertEqual(after, before)
+                        rendered = out.getvalue()
+                        prompt = strip_ansi(rendered.split("\033[?25h")[0])
+                        self.assertIn(question, prompt)
+                        self.assertIn("Enter", prompt)
+                        self.assertIn("Esc", prompt)
+                finally:
+                    os.close(master)
+                    os.close(slave)
+
+    def test_no_input_and_disabled_prompts_do_not_read_defaults(self):
+        ui = UI(no_input=True, stdin=_TTYBuffer("y\n"), stdout=_TTYBuffer())
+        self.assertFalse(ui.confirm("执行？", default=True))
+        self.assertEqual(ui.stdin.tell(), 0)
+
     def test_select_fallback_supports_number_default_and_cancel(self):
         options = [
             Option("a", "第一项", "说明 A"),
@@ -711,6 +768,32 @@ class CLIEnhancedFlowTest(unittest.TestCase):
                 self.assertNotIn(self.env["BUGPILOT_CF_DNS_TOKEN"], out + err)
             prompt.assert_not_called()
 
+    def test_init_cancellation_after_registration_retains_settings_and_repeats_read_only(
+        self,
+    ):
+        with (
+            patch.object(UI, "confirm", return_value=False),
+            patch(
+                "bugpilot.__main__._init_step_guides_and_verify",
+                side_effect=KeyboardInterrupt,
+            ) as optional,
+        ):
+            code, out, err = self.run_cli(
+                ["init", "--allow-model-data", "--name", "sample"],
+                tty_mode=True,
+                raw_tty=True,
+                select_returns=["lan"],
+            )
+            self.assertEqual(code, 130, out + err)
+            self.assertIn("已保存项目登记 P0001", strip_ansi(out))
+            code, out, err = self.run_cli(
+                ["init"], tty_mode=True, raw_tty=True, select_returns=["status"]
+            )
+            self.assertEqual(code, 0, out + err)
+            self.assertIn("保留已有登记与设置", strip_ansi(out))
+            self.assertIn("sample", strip_ansi(out))
+            optional.assert_called_once()
+
     def test_static_preview_renders_card_on_tty_and_json_with_flag(self):
         self.run_cli(["init", "--no-input", "--allow-model-data"])
         code, tty_out, err = self.run_cli(
@@ -842,6 +925,29 @@ class CLIEnhancedFlowTest(unittest.TestCase):
         self.assertIn("运行 #51", strip_ansi(out))
         self.assertIn("运行 #43", strip_ansi(out))
         self.assertEqual(log.call_args.args[0].run, 43)
+
+    def test_nested_gradle_candidates_use_argv_and_safe_npm_names(self):
+        from bugpilot.__main__ import _detect_android_build_commands
+
+        (self.repo / "android").mkdir()
+        wrapper = self.repo / "android/gradlew"
+        wrapper.write_text("#!/bin/sh\n")
+        wrapper.chmod(0o755)
+        (self.repo / "package.json").write_text(
+            json.dumps(
+                {
+                    "scripts": {
+                        "build:apk": "do",
+                        "android && rm": "skip",
+                        "--android": "skip",
+                    }
+                }
+            )
+        )
+        commands = [item[0] for item in _detect_android_build_commands(self.repo, "")]
+        self.assertIn("npm run build:apk", commands)
+        self.assertIn("./android/gradlew -p android assembleRelease", commands)
+        self.assertTrue(all("&&" not in c and "--android" not in c for c in commands))
 
     def test_code_copy_formats_lan_and_external_links_with_email(self):
         self.run_cli(["init", "--no-input", "--allow-model-data"])
@@ -1153,6 +1259,277 @@ class CLIEnhancedFlowTest(unittest.TestCase):
             strip_ansi(tty_out),
         )
 
+    def test_guided_init_enter_neither_executes_nor_grants_optional_actions(self):
+        from bugpilot import guides
+        from bugpilot.previews import android, ios
+
+        report = {
+            "git": {"branches": ["main"]},
+            "stacks": [
+                {
+                    "stack": "Flutter",
+                    "subdir": ".",
+                    "sdk_ready": False,
+                    "recommended_manager": "fvm",
+                    "manager_installed": True,
+                    "required_spec": "3",
+                    "install_actions": [{"tool": "flutter"}],
+                    "install_sdk_cmd": "fvm install 3",
+                }
+            ],
+            "recommendations": {"preview_candidates": ["android", "ios"]},
+        }
+
+        def choose_default(_ui, title, options, **kwargs):
+            if title == "下一步操作":
+                return "exit"
+            return options[kwargs.get("default", 0)].value
+
+        def confirm(_ui, question, *, default=False):
+            if "发送上述数据" in question:
+                self.assertFalse(default)
+                return True
+            self.assertFalse(default, question)
+            return default
+
+        def choose_none(_ui, title, options, **kwargs):
+            self.assertFalse(kwargs.get("defaults"), title)
+            return []
+
+        with (
+            patch("bugpilot.inspect_env.inspect_project", return_value=report),
+            patch("bugpilot.__main__._execute_sdk_install_action") as install,
+            patch.object(UI, "select", choose_default),
+            patch.object(UI, "multiselect", choose_none),
+            patch.object(UI, "confirm", confirm),
+            patch.object(
+                guides, "detect_validation_commands", return_value=[("npm test", "")]
+            ),
+            patch.object(guides, "verify_in_sandbox") as run,
+            patch.object(guides, "save_repo_guide") as save,
+            patch.object(android, "discover_signing_candidates") as apk,
+            patch.object(ios, "discover_signing_candidates") as ipa,
+        ):
+            for _ in range(2):
+                code, out, err = self.run_cli(["init"], tty_mode=True, raw_tty=True)
+                self.assertEqual(code, 0, out + err)
+            for step in (install, run, save, apk, ipa):
+                step.assert_not_called()
+        with patch.dict(os.environ, self.env), db.connect() as conn:
+            self.assertEqual(
+                conn.execute("SELECT auto_merge,access FROM projects").fetchone()[:],
+                (0, "lan"),
+            )
+
+    def test_manual_signing_fingerprints_require_no_secret_discovery(self):
+        from bugpilot.__main__ import _pick_android_cert, _pick_ios_cert
+        from bugpilot.previews import android, ios
+
+        digest = "ab" * 32
+        ui = UI(stdin=_TTYBuffer(), stdout=_TTYBuffer())
+        with (
+            patch.object(UI, "confirm", return_value=False),
+            patch.object(UI, "text_input", return_value=digest),
+            patch.object(UI, "select", return_value="__manual__"),
+            patch.object(
+                android, "discover_signing_candidates", return_value=[]
+            ) as apk,
+            patch.object(ios, "discover_signing_candidates", return_value=[]) as ipa,
+            patch("bugpilot.__main__._recent_download_certs", return_value=[]) as certs,
+        ):
+            self.assertEqual(
+                _pick_android_cert(self.repo, "org.test", "", None, None, ui),
+                (None, digest, "hex"),
+            )
+            self.assertEqual(
+                _pick_ios_cert("org.test", "", None, None, ui), (None, digest)
+            )
+            apk.assert_not_called()
+            ipa.assert_not_called()
+            certs.assert_not_called()
+
+    def test_mobile_automation_needs_separate_choices(self):
+        from bugpilot.__main__ import _ask_build_preview_enable_choice
+
+        for platform in ("Android", "iOS"):
+            for answers, expected in (
+                ([False], (False, False, False)),
+                ([True, False, False], (True, False, False)),
+                ([True, True, False, False], (True, False, False)),
+                ([True, True, True, False, False], (True, False, False)),
+                ([True, True, True, True, False], (True, True, False)),
+                ([True, True, True, True, True], (True, True, True)),
+            ):
+                ui = UI(stdin=_TTYBuffer(), stdout=_TTYBuffer())
+                ui.raw_tty = True
+                with (
+                    self.subTest(platform=platform, answers=answers),
+                    patch.object(ui, "confirm", side_effect=answers) as ask,
+                    patch.object(ui, "select", return_value="all_with_merge"),
+                ):
+                    actual = _ask_build_preview_enable_choice(
+                        platform_label=platform,
+                        has_build_cmd=True,
+                        single_repo=True,
+                        already_enabled=False,
+                        already_auto_build=False,
+                        already_auto_merge=False,
+                        ui=ui,
+                    )
+                    self.assertEqual(actual, expected)
+                    self.assertEqual(ask.call_count, len(answers))
+                    self.assertTrue(
+                        all(
+                            not call.kwargs.get("default")
+                            for call in ask.call_args_list
+                        )
+                    )
+
+    def test_mobile_disabled_auto_requires_fresh_grants_even_on_enable(self):
+        from bugpilot.__main__ import _ask_build_preview_enable_choice
+        from bugpilot.previews import android, ios
+
+        self.assertEqual(
+            self.run_cli(["init", "--no-input", "--allow-model-data"])[0], 0
+        )
+        with patch.dict(os.environ, self.env):
+            for platform, module in (("Android", android), ("iOS", ios)):
+                ui = UI(stdin=_TTYBuffer(), stdout=_TTYBuffer())
+                ui.raw_tty = True
+                for answers, expected in (
+                    ([True, False], (False, False, False)),
+                    ([True, True, False], (False, False, False)),
+                    ([True, True, True, False], (False, False, False)),
+                    ([True] * 4, (True, True, False)),
+                ):
+                    with (
+                        self.subTest(platform=platform, answers=answers),
+                        patch.object(ui, "confirm", side_effect=answers) as ask,
+                    ):
+                        actual = _ask_build_preview_enable_choice(
+                            platform_label=platform,
+                            has_build_cmd=True,
+                            single_repo=True,
+                            already_enabled=False,
+                            already_auto_build=True,
+                            already_auto_merge=True,
+                            ui=ui,
+                        )
+                        self.assertEqual(actual, expected)
+                        self.assertEqual(ask.call_count, len(answers))
+                base = [platform.lower(), "set", "--project", "P0001", "--no-input"]
+                flags = [
+                    "--package" if module is android else "--bundle-id",
+                    "org.test.app",
+                    "--cert-sha256",
+                    "ab" * 32,
+                    "--build-command",
+                    "build",
+                    "--auto-build",
+                ]
+                self.assertEqual(self.run_cli(base + flags)[0], 0)
+                with db.connect(write=True) as conn:
+                    module.set_enabled(conn, "P0001", False, "管理员")
+                code, out, err = self.run_cli(base + ["--enable"])
+                self.assertEqual(code, 1, out + err)
+                self.assertIn("--auto-build", out + err)
+                with db.connect() as conn:
+                    cfg = module.config(conn, "P0001")
+                    self.assertEqual((cfg["enabled"], cfg["auto_build"]), (0, 1))
+                self.assertEqual(self.run_cli(base + ["--auto-build"])[0], 0)
+                with db.connect() as conn:
+                    cfg = module.config(conn, "P0001")
+                    self.assertEqual((cfg["enabled"], cfg["auto_build"]), (1, 1))
+
+    def test_mobile_set_wizard_respects_concurrent_disable(self):
+        from bugpilot.previews import android, ios
+
+        self.assertEqual(
+            self.run_cli(["init", "--no-input", "--allow-model-data"])[0], 0
+        )
+        for module in (android, ios):
+            base = [module.BUILDER, "set", "--project", "P0001"]
+            flags = [
+                "--package" if module is android else "--bundle-id",
+                "org.test.app",
+                "--cert-sha256",
+                "ab" * 32,
+                "--build-command",
+                "build",
+                "--enable",
+            ]
+            self.assertEqual(self.run_cli(base + flags)[0], 0)
+
+            def confirm(question, **kwargs):
+                if "自动构建读取" in question:
+                    with db.connect(write=True) as conn:
+                        module.set_enabled(conn, "P0001", False, "管理员")
+                return "只读检查" not in question and "合入" not in question
+
+            with (
+                self.subTest(platform=module.BUILDER),
+                patch.dict(os.environ, self.env),
+                patch.object(UI, "confirm", side_effect=confirm),
+                patch.object(
+                    UI,
+                    "select",
+                    side_effect=lambda _, opts, **kw: opts[kw.get("default", 0)].value,
+                ),
+            ):
+                code, out, err = self.run_cli(base, tty_mode=True, raw_tty=True)
+                self.assertEqual(code, 1, out + err)
+                self.assertIn("已变化", out + err)
+                with db.connect() as conn:
+                    cfg = module.config(conn, "P0001")
+                    self.assertEqual((cfg["enabled"], cfg["auto_build"]), (0, 0))
+
+    def test_init_switches_recheck_config_and_placeholder_before_write(self):
+        from bugpilot.__main__ import _init_step_switches
+        from bugpilot.previews import wechat
+
+        self.assertEqual(
+            self.run_cli(["init", "--no-input", "--allow-model-data"])[0], 0
+        )
+        ui = UI(stdin=_TTYBuffer(), stdout=_TTYBuffer())
+        with patch.dict(os.environ, self.env), db.connect(write=True) as conn:
+            conn.execute(
+                "INSERT INTO wechat_configs(project_id,test_script,test_dist,test_appid,updated_at) "
+                "VALUES('P0001','build','dist','wx1111111111111111','same-time')"
+            )
+        for change in ("placeholder", "script", "repos"):
+
+            def choose(_title, options, **kwargs):
+                self.assertIn("wechat_auto", [opt.value for opt in options])
+                if change == "placeholder":
+                    mode.return_value = False
+                elif change == "script":
+                    with db.connect(write=True) as conn:
+                        conn.execute("UPDATE wechat_configs SET test_script='changed'")
+                else:
+                    with db.connect(write=True) as conn:
+                        conn.execute(
+                            "UPDATE projects SET repos=json_set(repos,'$[0].branch','other')"
+                        )
+                return ["wechat_auto", "auto_merge"]
+
+            with (
+                self.subTest(change=change),
+                patch.dict(os.environ, self.env),
+                patch.object(wechat, "placeholder", return_value=True) as mode,
+                patch.object(wechat, "resolve_node", return_value=(None, None, "24")),
+                patch.object(
+                    wechat, "tool_status", return_value=type("Tool", (), {"ok": True})()
+                ),
+                patch.object(wechat, "key_ok", return_value=True),
+                patch.object(ui, "multiselect", side_effect=choose),
+                patch.object(ui, "confirm", return_value=True),
+            ):
+                info = _init_step_switches("P0001", ui, explicit_auto_merge=None)
+                self.assertFalse(
+                    info.wechat.enabled or info.wechat.auto_preview or info.auto_merge
+                )
+                self.assertIn("已变化", ui.stdout.getvalue())
+
     def test_guided_init_one_stop_flutter_binds_android_and_ios_and_enables_automation(
         self,
     ):
@@ -1237,7 +1614,7 @@ class CLIEnhancedFlowTest(unittest.TestCase):
         dbg_digest = "33" * 32
         ios_digest = "44" * 32
 
-        # UI.select 调用顺序（全部取默认首项，证明新初始化 Flutter 项目一路回车即可完成）：
+        # 明确选择验证命令、两个平台和相应的自动化授权。
         # 1. 选择本项目访问范围 -> "lan"
         # 2. 确认项目的自动化测试/检查命令 -> "flutter pub get && flutter analyze && flutter test"
         # 3. Android 包名 -> "com.example.flutter_starter"
@@ -1254,16 +1631,23 @@ class CLIEnhancedFlowTest(unittest.TestCase):
         def pick_first_select(self_ui, title, options, **kwargs):
             if title == "下一步操作":
                 return "exit"
+            if "验证命令" in title or "自动构建配方" in title:
+                return options[0].value
             return options[kwargs.get("default", 0)].value
 
-        def pick_default_multiselect(self_ui, title, options, **kwargs):
-            defaults = set(kwargs.get("defaults", ()))
-            return [opt.value for opt in options if opt.value in defaults]
+        def grant_platforms_and_automation(self_ui, title, options, **kwargs):
+            self.assertFalse(kwargs.get("defaults"), title)
+            grants = {"android", "ios", "android_auto", "ios_auto", "auto_merge"}
+            return [opt.value for opt in options if opt.value in grants]
 
         with (
             patch.object(UI, "select", pick_first_select),
-            patch.object(UI, "multiselect", pick_default_multiselect),
-            patch.object(UI, "confirm", return_value=True),
+            patch.object(UI, "multiselect", grant_platforms_and_automation),
+            patch.object(
+                UI,
+                "confirm",
+                side_effect=lambda q, **_: "别名" not in q and "邀请码" not in q,
+            ),
             patch.object(cli_ui, "copy_to_clipboard", return_value=True),
             patch.object(
                 android,
@@ -1526,7 +1910,9 @@ class CLIEnhancedFlowTest(unittest.TestCase):
         inputs = iter(["site", "."])
         with (
             patch.object(UI, "text_input", side_effect=lambda *a, **kw: next(inputs)),
-            patch.object(UI, "confirm", return_value=False),
+            patch.object(
+                UI, "confirm", side_effect=lambda q, **_: "启用" in q or "保存" in q
+            ),
         ):
             code, out, err = self.run_cli(
                 ["static-preview", "set", "--project", "P0001"],
@@ -1536,6 +1922,20 @@ class CLIEnhancedFlowTest(unittest.TestCase):
             )
         self.assertEqual(code, 0, out + err)
         self.assertIn("已登记并启用网页静态预览", strip_ansi(out))
+        with patch.object(UI, "confirm", return_value=False):
+            self.assertEqual(
+                self.run_cli(["static-preview", "set"], tty_mode=True)[0], 0
+            )
+        for flags in ([], ["--mode", "direct", "--dir", "site"]):
+            code, data, err = self.run_cli(
+                ["static-preview", "set", "--json", *flags], tty_mode=True
+            )
+            self.assertEqual(code, 0, err)
+            saved = json.loads(data)
+            self.assertTrue(saved["enabled"])
+            self.assertFalse(saved["auto_preview"])
+            self.assertEqual(saved["access"], "lan")
+            self.assertEqual(saved["dir"], "site")
 
     def test_agents_refresh_styled_tty_handles_success_and_error_without_ui_crash(self):
         # Success path uses ui.note (previously crashed on ui.info)
@@ -1615,6 +2015,61 @@ class CLIEnhancedFlowTest(unittest.TestCase):
             row = conn.execute("SELECT * FROM projects WHERE id='P0001'").fetchone()
             self.assertEqual(row["main_branch"], "replacement")
 
+    def test_sandbox_requires_command_and_network_permissions_on_every_attempt(self):
+        from bugpilot import guides
+        from bugpilot.__main__ import _run_sandbox_verify_loop
+
+        for replies in ("\n", "y\n\n", "y\nn\n"):
+            with (
+                self.subTest(replies=replies),
+                patch.object(guides, "verify_in_sandbox") as run,
+            ):
+                ui = UI(stdin=_TTYBuffer(replies), stdout=_TTYBuffer())
+                self.assertEqual(
+                    _run_sandbox_verify_loop("P", "npm test", ui), ("npm test", False)
+                )
+                run.assert_not_called()
+                if replies.startswith("y"):
+                    self.assertIn("下载依赖", ui.stdout.getvalue())
+
+    def test_verify_does_not_display_or_run_commands_containing_credentials(self):
+        from bugpilot import guides
+        from bugpilot.__main__ import _run_sandbox_verify_loop
+
+        self.run_cli(["init", "--no-input", "--allow-model-data"])
+        secret = "test-only-value-299889"
+        with (
+            patch.object(guides, "verify_in_sandbox") as execute,
+            patch.object(UI, "confirm") as confirm,
+            patch.object(UI, "spinner") as spinner,
+        ):
+            for command in (
+                f"CI=1 API_KEY={secret} npm test",
+                f"run --token {secret}",
+                f"curl -H 'Authorization: Bearer {secret}' https://example.invalid",
+                f"curl https://name:{secret}@example.invalid",
+            ):
+                with self.subTest(command=command):
+                    for flags in (["--json"], []):
+                        code, out, err = self.run_cli(
+                            ["guide", "verify", "--command", command, *flags],
+                            tty_mode=True,
+                            raw_tty=True,
+                        )
+                        self.assertEqual(code, 1, out + err)
+                        self.assertNotIn(secret, out + err)
+                        if flags:
+                            self.assertIn("凭据", json.loads(out)["error"])
+                    ui = UI(stdin=_TTYBuffer(), stdout=_TTYBuffer())
+                    with self.assertRaisesRegex(ValueError, "凭据"):
+                        _run_sandbox_verify_loop("P0001", command, ui)
+                    self.assertNotIn(secret, ui.stdout.getvalue())
+            confirm.assert_not_called()
+            spinner.assert_not_called()
+            execute.assert_not_called()
+        checked = "CI=1 NODE_ENV=test python -m unittest"
+        self.assertEqual(guides.validate_verify_command(checked), checked)
+
     def test_init_only_counts_successful_sandbox_runs_for_auto_merge(self):
         from bugpilot import guides
         from bugpilot.__main__ import _init_step_guides_and_verify
@@ -1656,7 +2111,7 @@ class CLIEnhancedFlowTest(unittest.TestCase):
                         side_effect=(["first"] if source == "none" else []) + actions,
                     ),
                     patch.object(
-                        UI, "text_input", return_value="retry" if expected else None
+                        UI, "text_input", return_value="retry" if expected else ""
                     ),
                 ):
                     self.assertEqual(
@@ -1667,6 +2122,9 @@ class CLIEnhancedFlowTest(unittest.TestCase):
                             "retry" if expected else "first",
                             save.call_args.kwargs["content"],
                         )
+                        content = save.call_args.kwargs["content"]
+                        self.assertEqual("标准自动化验证命令" in content, expected)
+                        self.assertEqual("未验证通过" in content, not expected)
                     else:
                         save.assert_not_called()
 
