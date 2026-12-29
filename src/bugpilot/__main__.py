@@ -482,6 +482,12 @@ def parser(*, json_errors=False) -> argparse.ArgumentParser:
     ):
         sub = cmds.add_parser(name, help=help_text)
         _add_global_flags(sub)
+        if name in {"start", "restart"}:
+            sub.add_argument(
+                "--alias",
+                default="",
+                help="可选将当前路由器（按网关 MAC 指纹）绑定为自有域名别名（如 office、home）后再同步重启",
+            )
         if name == "doctor":
             sub.add_argument(
                 "-v", "--verbose", action="store_true", help="显示完整 PATH 等详细信息"
@@ -785,11 +791,65 @@ def parser(*, json_errors=False) -> argparse.ArgumentParser:
     _add_global_flags(domain_set)
     domain_set.add_argument("--provider", choices=("aliyun", "cloudflare"))
     domain_set.add_argument(
-        "--hostname", help="局域网域名（如 bugpilotlan.example.com）"
+        "--hostname", help="局域网基准域名（如 bugpilot.example.com）"
+    )
+    domain_set.add_argument(
+        "--wildcard",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="签发通配符真证书（*.<域名> + <域名>，默认开启，用于网段别名与零缓存递增代号）",
+    )
+    domain_set.add_argument(
+        "--alias",
+        default="",
+        help="可选为当前网段（或 --cidr）绑定子域别名（例如 office、home）",
+    )
+    domain_set.add_argument(
+        "--cidr",
+        default="",
+        help="配合 --alias 指定私有网段或 IP（默认当前局域网 /24）",
+    )
+    domain_set.add_argument(
+        "--fallback-prefix",
+        default=domain.DEFAULT_FALLBACK_PREFIX,
+        help="零缓存递增代号前缀（默认 lan，产出 lan1、lan2…）",
     )
     domain_set.add_argument("--email", default="", help="可选 Let's Encrypt 通知邮箱")
     domain_set.add_argument("--ip", default="", help="可选指定本机私有 IPv4")
     domain_set.add_argument("--json", dest="as_json", action="store_true")
+
+    domain_alias = domain_sub.add_parser(
+        "alias",
+        help="管理按局域网网段绑定的子域别名（如公司 office、家里 home），切网互不覆盖",
+    )
+    _add_global_flags(domain_alias)
+    domain_alias.add_argument("--json", dest="as_json", action="store_true")
+    domain_alias_sub = domain_alias.add_subparsers(dest="alias_action")
+    domain_alias_list = domain_alias_sub.add_parser(
+        "list", help="列出已绑定的网段别名映射"
+    )
+    _add_global_flags(domain_alias_list)
+    domain_alias_list.add_argument("--json", dest="as_json", action="store_true")
+    domain_alias_set = domain_alias_sub.add_parser(
+        "set",
+        help="将当前路由器（默认按网关 MAC 精确识别，或 --cidr 指定网段）绑定到子域别名",
+    )
+    _add_global_flags(domain_alias_set)
+    domain_alias_set.add_argument("alias", help="子域别名（如 office、home）")
+    domain_alias_set.add_argument(
+        "--cidr",
+        default="",
+        help="可选按私有网段或路由器网关 MAC（gw:xx:...）绑定；省略则自动绑定当前路由器网关 MAC",
+    )
+    domain_alias_set.add_argument("--json", dest="as_json", action="store_true")
+    domain_alias_remove = domain_alias_sub.add_parser(
+        "remove", help="移除指定别名或网段映射"
+    )
+    _add_global_flags(domain_alias_remove)
+    domain_alias_remove.add_argument(
+        "target", help="要移除的别名（如 home）、完整子域名或网段"
+    )
+    domain_alias_remove.add_argument("--json", dest="as_json", action="store_true")
 
     domain_renew = domain_sub.add_parser(
         "renew", help="立即续期局域网自有域名证书并重载 Caddy"
@@ -6126,6 +6186,14 @@ def _doctor_plain(report):
             os.getenv("BUGPILOT_LAN_IP", ""),
             "已不在本机网卡上；联网后一分钟内自动重绑，或运行 bugpilot restart 立即重绑。",
         )
+    dom_info = lan.get("domain") or {}
+    dom_dns = dom_info.get("dns") if isinstance(dom_info, dict) else None
+    if isinstance(dom_dns, dict) and not dom_dns.get("ok"):
+        print(
+            "局域网域名解析异常：", dom_dns.get("detail") or "解析与本机私网 IP 不一致"
+        )
+    if isinstance(dom_info, dict) and dom_info.get("last_error"):
+        print("局域网域名最近错误：", dom_info["last_error"])
     print(*wechat.doctor(), sep="\n")
     print(*android.doctor(), sep="\n")
     print(*ios.doctor(), sep="\n")
@@ -6236,6 +6304,23 @@ def _doctor_report() -> dict:
     from . import guides
 
     loopback = db.lan_url().startswith("https://127.0.0.1:")
+    domain_info = domain.status_summary()
+    current_lan_ip = db.lan_ip()
+    if (
+        not loopback
+        and not stale
+        and current_lan_ip
+        and domain_info.get("configured")
+        and domain_info.get("cert_ready")
+    ):
+        active_host = str(
+            domain_info.get("active_hostname") or domain_info.get("hostname") or ""
+        ).strip()
+        if active_host:
+            dns_diag = domain.diagnose_dns(active_host, current_lan_ip)
+            domain_info["dns"] = dns_diag
+            if not dns_diag.get("ok"):
+                ok = False
     return {
         "version": __version__,
         "data_home": str(db.home()),
@@ -6253,7 +6338,7 @@ def _doctor_report() -> dict:
             "binding_stale": stale,
             "loopback_only": loopback,
             "hint": _LOOPBACK_HINT if loopback else "",
-            "domain": domain.status_summary(),
+            "domain": domain_info,
         },
         "external": {
             "configured": bool(cloud),
@@ -6613,8 +6698,11 @@ def doctor(
     dom_info = report["lan"].get("domain") or {}
     if dom_info.get("configured") and dom_info.get("cert_ready"):
         days_left = int(dom_info.get("days_left") or 0)
+        cert_kind = (
+            "通配符公共受信任证书" if dom_info.get("wildcard") else "公共受信任证书"
+        )
         cert_text = ui.green(
-            f"公共受信任证书（{dom_info.get('provider')} · 剩余 {days_left} 天）"
+            f"{cert_kind}（{dom_info.get('provider')} · 剩余 {days_left} 天）"
         )
         lan_status = "ok"
     elif dom_info.get("configured"):
@@ -6631,6 +6719,34 @@ def doctor(
         status=lan_status,
         label_width=12,
     )
+    dom_dns = dom_info.get("dns") if isinstance(dom_info, dict) else None
+    if isinstance(dom_dns, dict):
+        if dom_dns.get("ok"):
+            ui.kv(
+                "域名解析",
+                ui.green(str(dom_dns.get("detail") or "正常")),
+                status="ok",
+                label_width=12,
+            )
+        else:
+            issues += 1
+            ui.kv(
+                "域名解析",
+                ui.red(str(dom_dns.get("detail") or "解析与当前私网 IP 不一致")),
+                status="err",
+                label_width=12,
+            )
+            if dom_dns.get("status") == "local_cache_stale":
+                ui.note(
+                    "可清理本机或代理 DNS 缓存后重试，或运行 bugpilot domain sync-dns 切换到零缓存递增代号。"
+                )
+    if isinstance(dom_info, dict) and dom_info.get("last_error"):
+        ui.kv(
+            "域名同步告警",
+            ui.yellow(str(dom_info["last_error"])),
+            status="warn",
+            label_width=12,
+        )
     if report["lan"]["hint"]:
         ui.note(report["lan"]["hint"])
     if stale_binding:
@@ -6747,7 +6863,103 @@ def change(pid: str, args: argparse.Namespace) -> Project:
         return db.project(conn, projects.find(conn, pid))
 
 
-def service_command(cmd: str) -> int:
+def _maybe_bind_network_alias_on_restart(
+    ui: UI | None, *, explicit_alias: str = ""
+) -> None:
+    """On `start`/`restart`, bind an unrecognized router (by gateway MAC) to a friendly alias."""
+    try:
+        cfg = domain.load_config()
+    except domain.DomainError:
+        return
+    if cfg is None or not cfg.wildcard:
+        return
+    cert_info = domain.inspect_cert()
+    if cert_info is None or not cert_info.valid or not cert_info.wildcard:
+        return
+    ident = domain.detect_live_network()
+    if ident is None or not ident.ip:
+        return
+
+    chosen_alias = explicit_alias.strip()
+    if chosen_alias:
+        key, fqdn, _ = domain.set_alias(
+            chosen_alias,
+            gateway_mac=ident.gateway_mac or None,
+            cidr=None if ident.gateway_mac else ident.ip,
+            sync_now=False,
+        )
+        msg = f"已将当前网络（{key}）绑定为 {fqdn}"
+        if ui is not None:
+            ui.ok(msg)
+        else:
+            print(msg)
+        return
+
+    if ui is None or not ui.interactive or not ident.gateway_mac:
+        return
+    if domain.match_alias(cfg, ident.ip, gateway_mac=ident.gateway_mac) is not None:
+        return
+
+    used_labels = {label for _key, label in cfg.aliases}
+    prefix = cfg.fallback_prefix
+    options: list[Option] = []
+    if "office" not in used_labels:
+        options.append(
+            Option(
+                "office",
+                f"office.{cfg.hostname}",
+                "绑定为公司路由器（记住硬件网关 MAC，同网段也能精准区分）",
+            )
+        )
+    if "home" not in used_labels:
+        options.append(
+            Option(
+                "home",
+                f"home.{cfg.hostname}",
+                "绑定为家庭路由器（记住硬件网关 MAC，同网段也能精准区分）",
+            )
+        )
+    options.append(
+        Option(
+            "ephemeral",
+            f"临时网络（使用零缓存 {prefix}1/{prefix}2…）",
+            "不绑定固定别名，适合咖啡馆/酒店/出差",
+        )
+    )
+    options.append(
+        Option(
+            "custom",
+            "自定义其他别名…",
+            f"输入自定义名称（如 studio → studio.{cfg.hostname}）",
+        )
+    )
+    short_gw = ident.gateway_mac.removeprefix("gw:")
+    choice = ui.select(
+        f"检测到新局域网路由器（本机 {ident.ip} · 网关 {short_gw}），选择对应域名",
+        options,
+        allow_cancel=True,
+    )
+    if not choice or choice == "ephemeral":
+        return
+    if choice == "custom":
+        raw = ui.text_input(
+            "输入子域别名（小写字母/数字/连字符，例如 studio）："
+        ).strip()
+        if not raw:
+            return
+        choice = raw
+    try:
+        key, fqdn, _ = domain.set_alias(
+            choice, gateway_mac=ident.gateway_mac, sync_now=False
+        )
+        ui.ok(f"已记住当前路由器（{key}）→ {fqdn}，后续重启将自动切换")
+    except domain.DomainError as exc:
+        ui.warn(f"别名绑定未生效（本次将继续按零缓存代号同步）：{exc}")
+
+
+def service_command(cmd: str, *, ui: UI | None = None, alias: str = "") -> int:
+    if cmd in {"start", "restart"}:
+        _maybe_bind_network_alias_on_restart(ui, explicit_alias=alias)
     installer = Path(__file__).resolve().parents[2] / "scripts/install.py"
     if not installer.is_file():
         raise RuntimeError(f"缺少安装器，无法管理服务：{installer}")
@@ -7161,10 +7373,17 @@ def _render_domain_status(
     )
     cert_ready = bool(summary.get("cert_ready"))
     days = int(summary.get("days_left") or 0)
+    is_wild = bool(summary.get("wildcard"))
+    base_host = str(summary.get("hostname") or "")
+    active_host = str(summary.get("active_hostname") or base_host)
+    aliases = summary.get("aliases") if isinstance(summary.get("aliases"), list) else []
+    pending_alias = str(summary.get("pending_alias") or "")
+    prefix = str(summary.get("fallback_prefix") or domain.DEFAULT_FALLBACK_PREFIX)
     if ui.styled:
-        ui.section("局域网自有域名真证书", str(summary.get("hostname") or ""))
+        scope_label = f"*.{base_host} + {base_host}" if is_wild else base_host
+        ui.section("局域网自有域名真证书", scope_label)
         ui.kv(
-            "访问地址",
+            "当前生效入口",
             ui.cyan(str(summary.get("url") or "")),
             status="ok" if cert_ready else "warn",
             label_width=12,
@@ -7175,14 +7394,56 @@ def _render_domain_status(
             label_width=12,
         )
         ui.kv(
-            "指向私网 IP",
-            str(summary.get("last_ip") or summary.get("lan_ip") or "—"),
+            "当前私网 IP",
+            str(summary.get("lan_ip") or summary.get("last_ip") or "—"),
             label_width=12,
         )
+        if aliases:
+            alias_lines = []
+            for item in aliases:
+                if not isinstance(item, dict):
+                    continue
+                raw_key = str(item.get("key") or item.get("cidr") or "")
+                key_label = (
+                    f"路由器 {raw_key.removeprefix('gw:')}"
+                    if raw_key.startswith("gw:")
+                    else raw_key
+                )
+                tail = f"（{item['last_ip']}）" if item.get("last_ip") else ""
+                alias_lines.append(f"{key_label} → {item['hostname']}{tail}")
+            ui.kv(
+                "网络别名",
+                "  |  ".join(alias_lines),
+                label_width=12,
+            )
+        elif is_wild:
+            ui.kv(
+                "网络别名",
+                ui.dim(
+                    "未设置（切换 Wi-Fi 后运行 bugpilot restart 可一键绑定 office / home）"
+                ),
+                label_width=12,
+            )
+        if is_wild:
+            seq = int(summary.get("lan_seq") or 0)
+            ui.kv(
+                "递增零缓存代号",
+                f"{prefix}1、{prefix}2…（当前计数 {seq}）",
+                label_width=12,
+            )
+        if pending_alias and pending_alias != active_host:
+            ui.kv(
+                "缓存过渡中",
+                ui.yellow(
+                    f"临时使用零缓存入口 {active_host}，待 {pending_alias} 缓存过期后自动切回"
+                ),
+                status="warn",
+                label_width=12,
+            )
         ui.kv(
             "证书状态",
             ui.green(
-                f"有效 · 剩余 {days} 天（到期 {str(summary.get('not_after') or '')[:10]}）"
+                f"{'通配符' if is_wild else '单域名'}有效 · 剩余 {days} 天（到期 {str(summary.get('not_after') or '')[:10]}）"
             )
             if cert_ready
             else ui.red("无效或缺失，请运行 bugpilot domain renew"),
@@ -7199,9 +7460,20 @@ def _render_domain_status(
                 label_width=12,
             )
     else:
-        print(f"局域网自有域名：{summary.get('hostname')}（{provider_label}）")
-        print(f"访问地址：{summary.get('url')}")
-        print(f"私网 IP：{summary.get('last_ip') or summary.get('lan_ip') or '—'}")
+        print(
+            f"局域网自有域名：{base_host}{'（含通配符 *.' + base_host + '）' if is_wild else ''}（{provider_label}）"
+        )
+        print(f"当前访问地址：{summary.get('url')}")
+        print(f"私网 IP：{summary.get('lan_ip') or summary.get('last_ip') or '—'}")
+        if aliases:
+            for item in aliases:
+                if isinstance(item, dict):
+                    tail = f" -> {item['last_ip']}" if item.get("last_ip") else ""
+                    print(f"网段别名：{item['cidr']} => {item['hostname']}{tail}")
+        if pending_alias and pending_alias != active_host:
+            print(
+                f"缓存过渡：当前使用 {active_host}，待 {pending_alias} 缓存过期后自动切回"
+            )
         print(
             f"证书状态：{'有效' if cert_ready else '无效'}（剩余 {days} 天，到期 {summary.get('not_after') or '—'}）"
         )
@@ -7216,11 +7488,21 @@ def _domain_set_wizard(
     hostname: str | None = None,
     email: str = "",
     lan_ip: str = "",
+    wildcard: bool = True,
+    alias: str = "",
+    cidr: str = "",
+    fallback_prefix: str = domain.DEFAULT_FALLBACK_PREFIX,
 ) -> domain.CertInfo:
+    existing_cfg: domain.DomainConfig | None = None
+    try:
+        existing_cfg = domain.load_config()
+    except domain.DomainError:
+        existing_cfg = None
+
     if ui.styled and ui.raw_tty:
         ui.section(
             "配置局域网自有域名真证书",
-            "自动维护私网 A 记录 + Let's Encrypt ACME DNS-01 证书（免装根证书）",
+            "自动维护私网 A 记录 + Let's Encrypt ACME DNS-01 通配符真证书（免装根证书）",
         )
     chosen_provider = provider
     if not chosen_provider:
@@ -7243,6 +7525,8 @@ def _domain_set_wizard(
             )
             if not chosen_provider:
                 raise KeyboardInterrupt
+        elif existing_cfg is not None:
+            chosen_provider = existing_cfg.provider
         else:
             raise domain.DomainError("非交互模式下请指定 --provider aliyun|cloudflare")
 
@@ -7250,31 +7534,62 @@ def _domain_set_wizard(
     if not target_host:
         if not ui.interactive:
             raise domain.DomainError("非交互模式下请指定 --hostname <域名>")
-        target_host = ui.text_input("局域网域名（例如 bugpilotlan.example.com）：")
+        target_host = ui.text_input("局域网基准域名（例如 bugpilot.example.com）：")
     clean_host = domain.normalize_hostname(target_host)
 
+    reuse_existing = (
+        existing_cfg is not None and existing_cfg.provider == chosen_provider
+    )
     access_key_id = ""
     access_key_secret = ""
     api_token = ""
     if chosen_provider == "aliyun":
-        ui.note(
-            "请使用仅授权该单域名 alidns 记录读写的 RAM 子账号 AccessKey（勿用主账号密钥）。"
-        )
         access_key_id = os.getenv("BUGPILOT_ALIYUN_ACCESS_KEY_ID", "").strip()
         access_key_secret = os.getenv("BUGPILOT_ALIYUN_ACCESS_KEY_SECRET", "").strip()
-        if not access_key_id:
-            access_key_id = ui.text_input("阿里云 RAM AccessKey ID：").strip()
-        if not access_key_secret:
-            access_key_secret = _prompt_secret(
-                "阿里云 RAM AccessKey Secret（隐藏输入）："
+        if (
+            not access_key_id
+            and not access_key_secret
+            and reuse_existing
+            and existing_cfg
+        ):
+            access_key_id = existing_cfg.access_key_id
+            access_key_secret = existing_cfg.access_key_secret
+        else:
+            ui.note(
+                "请使用仅授权该单域名 alidns 记录读写的 RAM 子账号 AccessKey（勿用主账号密钥）。"
             )
+            if not access_key_id:
+                access_key_id = ui.text_input("阿里云 RAM AccessKey ID：").strip()
+            if not access_key_secret:
+                access_key_secret = _prompt_secret(
+                    "阿里云 RAM AccessKey Secret（隐藏输入）："
+                )
     else:
-        ui.note(
-            "请使用仅授予目标域名 Zone → DNS → Edit 单一权限的 Cloudflare API Token。"
-        )
         api_token = os.getenv("BUGPILOT_CF_DNS_TOKEN", "").strip()
-        if not api_token:
-            api_token = _prompt_secret("Cloudflare DNS API Token（隐藏输入）：")
+        if not api_token and reuse_existing and existing_cfg:
+            api_token = existing_cfg.api_token
+        else:
+            ui.note(
+                "请使用仅授予目标域名 Zone → DNS → Edit 单一权限的 Cloudflare API Token。"
+            )
+            if not api_token:
+                api_token = _prompt_secret("Cloudflare DNS API Token（隐藏输入）：")
+
+    clean_prefix = domain.normalize_fallback_prefix(fallback_prefix)
+    merged_aliases: dict[str, str] = (
+        dict(existing_cfg.aliases) if (existing_cfg is not None and wildcard) else {}
+    )
+    if alias.strip():
+        if not wildcard:
+            raise domain.DomainError(
+                "使用 --alias 子域别名时须启用通配符证书（不能传 --no-wildcard）"
+            )
+        target_cidr = domain.normalize_cidr(cidr or lan_ip or db.lan_ip())
+        alias_label = domain.normalize_alias(alias, fallback_prefix=clean_prefix)
+        for old_cidr, old_label in list(merged_aliases.items()):
+            if old_label == alias_label and old_cidr != target_cidr:
+                del merged_aliases[old_cidr]
+        merged_aliases[target_cidr] = alias_label
 
     cfg = domain.DomainConfig(
         provider=chosen_provider,  # type: ignore[arg-type]
@@ -7282,26 +7597,27 @@ def _domain_set_wizard(
         access_key_id=access_key_id,
         access_key_secret=access_key_secret,
         api_token=api_token,
-        acme_email=email.strip(),
+        acme_email=email.strip() or (existing_cfg.acme_email if existing_cfg else ""),
+        wildcard=bool(wildcard),
+        aliases=tuple(sorted(merged_aliases.items())),
+        fallback_prefix=clean_prefix,
     )
+    cert_label = f"{clean_host} + *.{clean_host}" if wildcard else clean_host
     with ui.spinner(
-        f"正在更新 {clean_host} DNS 解析并通过 Let's Encrypt DNS-01 签发证书…"
+        f"正在通过 Let's Encrypt DNS-01 签发 {cert_label} 证书并同步局域网解析…"
     ):
         cert_info = domain.setup_domain(cfg, lan_ip=lan_ip or None, reload_caddy=True)
     refresh_qr_codes()
     ip = lan_ip or db.lan_ip()
-    resolved_ok, resolved_ips = domain.verify_dns_resolution(clean_host, ip)
+    active_host = domain.active_hostname() or clean_host
+    dns_diag = domain.diagnose_dns(active_host, ip)
     ui.ok(
-        f"真证书已就绪：https://{clean_host}:{db.lan_port()}（剩余 {cert_info.days_left} 天，自动续期已启用）"
+        f"真证书已就绪：https://{active_host}:{db.lan_port()}（{'通配符' if cert_info.wildcard else '单域名'} · 剩余 {cert_info.days_left} 天，自动续期已启用）"
     )
-    if resolved_ok:
-        ui.ok(f"本机 DNS 解析自检通过：{clean_host} → {ip}")
+    if dns_diag.get("ok"):
+        ui.ok(f"本机 DNS 解析自检通过：{active_host} → {ip}")
     else:
-        seen = "、".join(resolved_ips) if resolved_ips else "暂无解析结果"
-        ui.warn(
-            f"本机当前尚未解析到私网 IP {ip}（当前：{seen}）。"
-            "请等待 1 分钟 DNS 传播后重试；如长时间解析不到，请检查路由器是否开启了「DNS 重绑定保护（DNS Rebind Protection）」。"
-        )
+        ui.warn(str(dns_diag.get("detail") or f"本机当前尚未解析到私网 IP {ip}"))
     return cert_info
 
 
@@ -7319,11 +7635,101 @@ def _run_domain_cli(args: argparse.Namespace, ui: UI) -> int:
                 hostname=getattr(args, "hostname", None),
                 email=str(getattr(args, "email", "") or ""),
                 lan_ip=str(getattr(args, "ip", "") or ""),
+                wildcard=bool(getattr(args, "wildcard", True)),
+                alias=str(getattr(args, "alias", "") or ""),
+                cidr=str(getattr(args, "cidr", "") or ""),
+                fallback_prefix=str(
+                    getattr(args, "fallback_prefix", domain.DEFAULT_FALLBACK_PREFIX)
+                    or domain.DEFAULT_FALLBACK_PREFIX
+                ),
             )
             if as_json:
                 print(json.dumps(domain.status_summary(), ensure_ascii=False, indent=2))
             else:
                 del cert_info
+            return 0
+        if action == "alias":
+            sub = getattr(args, "alias_action", None) or "list"
+            if sub == "list":
+                summary = domain.status_summary()
+                aliases = (
+                    summary.get("aliases")
+                    if isinstance(summary.get("aliases"), list)
+                    else []
+                )
+                if as_json:
+                    print(
+                        json.dumps(
+                            {
+                                "hostname": summary.get("hostname", ""),
+                                "wildcard": bool(summary.get("wildcard", False)),
+                                "aliases": aliases,
+                            },
+                            ensure_ascii=False,
+                            indent=2,
+                        )
+                    )
+                elif not summary.get("configured"):
+                    ui.note("尚未配置局域网自有域名，请先运行 bugpilot domain set。")
+                elif not aliases:
+                    ui.note(
+                        "尚未配置网段别名。示例：bugpilot domain alias set home（或加 --cidr 192.168.202.0/24）。"
+                    )
+                else:
+                    for item in aliases:
+                        if isinstance(item, dict):
+                            last = (
+                                f"（最近 IP {item['last_ip']}）"
+                                if item.get("last_ip")
+                                else ""
+                            )
+                            ui.write(f"{item['cidr']}  →  {item['hostname']}{last}")
+                return 0
+            if sub == "set":
+                cidr_val, fqdn, sync_res = domain.set_alias(
+                    str(getattr(args, "alias", "") or ""),
+                    str(getattr(args, "cidr", "") or "") or None,
+                )
+                if sync_res is not None:
+                    refresh_qr_codes()
+                payload = {
+                    "cidr": cidr_val,
+                    "hostname": fqdn,
+                    "synced": sync_res is not None,
+                    "active_hostname": sync_res.active_hostname
+                    if sync_res is not None
+                    else domain.active_hostname(),
+                }
+                if as_json:
+                    print(json.dumps(payload, ensure_ascii=False, indent=2))
+                else:
+                    ui.ok(f"已绑定网段别名：{cidr_val} → {fqdn}")
+                    if sync_res is not None:
+                        ui.ok(
+                            f"当前生效入口：https://{sync_res.active_hostname}:{db.lan_port()}（{sync_res.ip}）"
+                        )
+                return 0
+            if sub == "remove":
+                removed_pair = domain.remove_alias(
+                    str(getattr(args, "target", "") or "")
+                )
+                if as_json:
+                    print(
+                        json.dumps(
+                            {
+                                "removed": removed_pair is not None,
+                                "cidr": removed_pair[0] if removed_pair else "",
+                                "alias": removed_pair[1] if removed_pair else "",
+                            },
+                            ensure_ascii=False,
+                            indent=2,
+                        )
+                    )
+                elif removed_pair is not None:
+                    ui.ok(f"已移除网段别名：{removed_pair[0]}（{removed_pair[1]}）")
+                else:
+                    ui.note("未找到匹配的网段别名。")
+                return 0
             return 0
         if action == "renew":
             with ui.spinner("正在通过 ACME DNS-01 续期局域网域名证书…"):
@@ -7331,7 +7737,9 @@ def _run_domain_cli(args: argparse.Namespace, ui: UI) -> int:
             if as_json:
                 print(json.dumps(domain.status_summary(), ensure_ascii=False, indent=2))
             else:
-                ui.ok(f"证书续期成功：{info.hostname}（剩余 {info.days_left} 天）")
+                ui.ok(
+                    f"证书续期成功：{info.hostname}（{'通配符' if info.wildcard else '单域名'} · 剩余 {info.days_left} 天）"
+                )
             return 0
         if action == "sync-dns":
             quiet = bool(getattr(args, "quiet", False))
@@ -7345,11 +7753,30 @@ def _run_domain_cli(args: argparse.Namespace, ui: UI) -> int:
                         )
                     )
                 return 0
-            target_ip = domain.sync_dns(getattr(args, "ip", "") or None)
+            res = domain.sync_dns_detail(getattr(args, "ip", "") or None)
             if as_json:
-                print(json.dumps({"synced": True, "ip": target_ip}, ensure_ascii=False))
+                print(
+                    json.dumps(
+                        {
+                            "synced": True,
+                            "ip": res.ip,
+                            "active_hostname": res.active_hostname,
+                            "alias_hostname": res.alias_hostname,
+                            "ephemeral_hostname": res.ephemeral_hostname,
+                            "used_ephemeral": res.used_ephemeral,
+                            "cleaned_hosts": list(res.cleaned_hosts),
+                        },
+                        ensure_ascii=False,
+                    )
+                )
             elif not quiet:
-                ui.ok(f"已同步局域网域名 A 记录 → {target_ip}")
+                url = f"https://{res.active_hostname}:{db.lan_port()}"
+                if res.used_ephemeral and res.alias_hostname:
+                    ui.ok(
+                        f"已同步 {res.alias_hostname} → {res.ip}，同时启用零缓存入口 {url}（缓存过期后自动切回别名）"
+                    )
+                else:
+                    ui.ok(f"已同步局域网域名 {url} → {res.ip}")
             return 0
         if action == "remove":
             if not getattr(args, "yes", False) and not confirm(
@@ -8994,7 +9421,11 @@ def main(argv: list[str] | None = None) -> int:
         if args.cmd == "inspect":
             return _run_inspect_command(args, ui)
         if args.cmd in {"start", "restart", "stop"}:
-            return service_command(args.cmd)
+            return service_command(
+                args.cmd,
+                ui=ui,
+                alias=str(getattr(args, "alias", "") or ""),
+            )
         db.setup()
         if args.cmd == "init":
             init_project(args, ui=ui)

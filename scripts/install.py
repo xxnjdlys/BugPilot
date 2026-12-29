@@ -340,7 +340,8 @@ def managed_domain_cert(root):
         )
     ):
         return None
-    return hostname, cert_file.resolve(), key_file.resolve()
+    wildcard = bool(data.get("wildcard", False)) if isinstance(data, dict) else False
+    return hostname, cert_file.resolve(), key_file.resolve(), wildcard
 
 
 def caddy_config(
@@ -359,11 +360,20 @@ def caddy_config(
     blocks = []
     domain_host = None
     if domain_cert is not None:
-        domain_host, cert_path, key_path = domain_cert
+        if len(domain_cert) == 4:
+            domain_host, cert_path, key_path, wildcard = domain_cert
+        else:
+            domain_host, cert_path, key_path = domain_cert
+            wildcard = False
         safe_cert = str(cert_path).replace('"', "")
         safe_key = str(key_path).replace('"', "")
+        domain_sites = (
+            f"https://{domain_host}:{lan_port}, https://*.{domain_host}:{lan_port}"
+            if wildcard
+            else f"https://{domain_host}:{lan_port}"
+        )
         blocks.append(
-            f"https://{domain_host}:{lan_port} {{\n\tbind {binds}\n"
+            f"{domain_sites} {{\n\tbind {binds}\n"
             f'\ttls "{safe_cert}" "{safe_key}"\n'
             "\t@lan remote_ip private_ranges 127.0.0.0/8 ::1\n"
             f"\thandle @lan {{\n\t\treverse_proxy 127.0.0.1:{api_port}\n\t}}\n"
@@ -1357,18 +1367,25 @@ def sync_caddy_config(
         candidate.unlink(missing_ok=True)
 
 
-def sync_domain_dns(root, wrapper, new_ip):
-    """Best-effort: notify configured custom LAN domain provider when private IP moves."""
+def sync_domain_dns(root, wrapper, new_ip, *, quiet=True):
+    """Best-effort: notify configured custom LAN domain provider when private IP moves or restarts."""
     if not (Path(root) / "domain.toml").is_file():
-        return
+        return False
+    cmd = [wrapper, "domain", "sync-dns", "--ip", new_ip]
+    if quiet:
+        cmd.append("--quiet")
     try:
-        checked(
-            [wrapper, "domain", "sync-dns", "--ip", new_ip, "--quiet"],
+        out = checked(
+            cmd,
             "Could not sync custom LAN domain DNS",
             timeout=30,
         )
+        if not quiet and out and out.strip():
+            print(out.strip())
+        return True
     except InstallError as exc:
         print(f"{exc} Run `bugpilot domain sync-dns` later.", file=sys.stderr)
+        return False
 
 
 # Mirrors `src/bugpilot/preview.py::_BIND_LAN_IP_RE` (kept stdlib-only here).
@@ -1758,7 +1775,9 @@ def main(argv=None):
                 if moved:
                     snapshots = owned_files(release, targets)
                     print(f"LAN binding moved to https://{moved}:{lan_port}.")
-                    sync_domain_dns(root, wrapper, moved)
+                    sync_domain_dns(
+                        root, wrapper, moved, quiet=(args.action == "rebind")
+                    )
                     refresh_qr(wrapper)
                 elif args.action == "restart":
                     sync_caddy_config(
@@ -1784,6 +1803,11 @@ def main(argv=None):
                         f"LAN address {bound} left this Mac and no private IPv4 is "
                         "available yet; BugPilot retries on each start and scheduled run."
                     )
+                elif args.action in ("start", "restart") and bound:
+                    # Even if the scheduled job already moved the local binding, always
+                    # reconcile cloud DNS on explicit start/restart so drift never lingers.
+                    if sync_domain_dns(root, wrapper, bound, quiet=False):
+                        refresh_qr(wrapper)
             agents = LaunchAgents(plists)
             loaded = agents.loaded(snapshots)
             if starting:

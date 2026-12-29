@@ -23,7 +23,7 @@ from cryptography.hazmat.primitives.asymmetric import ec
 from cryptography.x509.oid import NameOID
 import httpx
 
-from bugpilot import db, domain, preview
+from bugpilot import db, domain, preview, security
 from bugpilot.previews import static as static_preview
 
 
@@ -73,8 +73,8 @@ class _MockAcmeServer:
         self.nonces: set[str] = set()
         self.nonce_seq = 0
         self.challenge_token = "tok-dns01-0123456789abcdef"
-        self.authz_status = "pending"
-        self.order_host = ""
+        self.authz_statuses: dict[str, str] = {}
+        self.order_hosts: list[str] = []
         self.issued_cert_pem = b""
         self.requests: list[tuple[str, str]] = []
 
@@ -134,34 +134,47 @@ class _MockAcmeServer:
             return httpx.Response(201, headers=headers, json={"status": "valid"})
         if path == "/new-order":
             data = json.loads(payload)
-            self.order_host = data["identifiers"][0]["value"]
+            self.order_hosts = [item["value"] for item in data["identifiers"]]
+            self.authz_statuses = {
+                str(idx + 1): "pending" for idx in range(len(self.order_hosts))
+            }
             headers["Location"] = f"{self.base}/order/1"
             return httpx.Response(
                 201,
                 headers=headers,
                 json={
                     "status": "pending",
-                    "authorizations": [f"{self.base}/authz/1"],
+                    "authorizations": [
+                        f"{self.base}/authz/{idx + 1}"
+                        for idx in range(len(self.order_hosts))
+                    ],
                     "finalize": f"{self.base}/order/1/finalize",
                 },
             )
-        if path == "/authz/1":
+        if path.startswith("/authz/"):
+            aid = path.rsplit("/", 1)[-1]
+            idx = int(aid) - 1
+            ident_val = (
+                self.order_hosts[idx] if 0 <= idx < len(self.order_hosts) else ""
+            )
             return httpx.Response(
                 200,
                 headers=headers,
                 json={
-                    "status": self.authz_status,
+                    "status": self.authz_statuses.get(aid, "pending"),
+                    "identifier": {"type": "dns", "value": ident_val},
                     "challenges": [
                         {
                             "type": "dns-01",
-                            "token": self.challenge_token,
-                            "url": f"{self.base}/chall/1",
+                            "token": f"{self.challenge_token}-{aid}",
+                            "url": f"{self.base}/chall/{aid}",
                         }
                     ],
                 },
             )
-        if path == "/chall/1":
-            self.authz_status = "valid"
+        if path.startswith("/chall/"):
+            aid = path.rsplit("/", 1)[-1]
+            self.authz_statuses[aid] = "valid"
             return httpx.Response(200, headers=headers, json={"status": "valid"})
         if path == "/order/1/finalize":
             data = json.loads(payload)
@@ -182,7 +195,9 @@ class _MockAcmeServer:
                 .not_valid_before(now - timedelta(minutes=5))
                 .not_valid_after(now + timedelta(days=self.cert_days))
                 .add_extension(
-                    x509.SubjectAlternativeName([x509.DNSName(self.order_host)]),
+                    x509.SubjectAlternativeName(
+                        [x509.DNSName(h) for h in self.order_hosts]
+                    ),
                     critical=False,
                 )
                 .sign(self.ca_key, hashes.SHA256())
@@ -208,6 +223,7 @@ class _RecordingDnsProvider(domain.DnsProvider):
     def __init__(self, zone_name: str = "example.com"):
         self.zone_name = zone_name
         self.a_records: dict[str, str] = {}
+        self.deleted_a: list[str] = []
         self.txt_records: dict[str, tuple[str, str]] = {}
         self.created_txt: list[tuple[str, str]] = []
         self.deleted_txt: list[str] = []
@@ -218,8 +234,15 @@ class _RecordingDnsProvider(domain.DnsProvider):
 
     def upsert_a_record(
         self, zone_name: str, zone_id: str, hostname: str, ip: str
-    ) -> None:
+    ) -> str:
+        prev = self.a_records.get(hostname, "")
         self.a_records[hostname] = ip
+        return prev
+
+    def delete_a_record(self, zone_name: str, zone_id: str, hostname: str) -> None:
+        if hostname in self.a_records:
+            del self.a_records[hostname]
+            self.deleted_a.append(hostname)
 
     def create_txt_record(
         self, zone_name: str, zone_id: str, fqdn: str, value: str
@@ -533,6 +556,398 @@ class DomainTests(unittest.TestCase):
             preview._is_lan_preview_url("https://bugpilotlan.example.com:28443")
         )
         self.assertFalse(preview._is_lan_preview_url("https://evil.example.com:28443"))
+
+    def test_wildcard_aliases_ephemeral_lan_rotation_and_cleanup(self) -> None:
+        acme_srv = _MockAcmeServer(cert_days=90, inject_bad_nonce_once=False)
+        dns = _RecordingDnsProvider("example.com")
+        mock_http = httpx.Client(transport=httpx.MockTransport(acme_srv.handle))
+        real_acme_cls = domain.AcmeClient
+
+        def make_acme(
+            account_key, *, directory_url=domain.LETSENCRYPT_DIRECTORY, client=None
+        ):
+            return real_acme_cls(
+                account_key,
+                directory_url=f"{acme_srv.base}/directory",
+                client=mock_http,
+            )
+
+        cfg = domain.DomainConfig(
+            provider="aliyun",
+            hostname="bugpilot.example.com",
+            access_key_id="AKIDTEST1234",
+            access_key_secret="SECRETKEY123456",
+            wildcard=True,
+            aliases=(
+                ("192.168.202.0/24", "office"),
+                ("192.168.31.0/24", "home"),
+            ),
+            fallback_prefix="lan",
+        )
+        with (
+            patch.object(domain, "AcmeClient", side_effect=make_acme),
+            patch.object(domain, "verify_dns_resolution") as mock_verify,
+        ):
+            info = domain.setup_domain(
+                cfg,
+                lan_ip="192.168.31.202",
+                home=self.home,
+                provider=dns,
+                wait_dns=lambda _fqdn, _val: True,
+                reload_caddy=False,
+            )
+        mock_verify.assert_not_called()
+
+        self.assertTrue(info.valid)
+        self.assertTrue(info.wildcard)
+        # Apex + wildcard authz each create a TXT under _acme-challenge.bugpilot.example.com and clean up.
+        self.assertEqual(len(dns.created_txt), 2)
+        self.assertEqual(len(dns.deleted_txt), 2)
+        self.assertEqual(dns.txt_records, {})
+        self.assertEqual(
+            dns.a_records.get("home.bugpilot.example.com"), "192.168.31.202"
+        )
+        self.assertNotIn("office.bugpilot.example.com", dns.a_records)
+        self.assertEqual(domain.active_hostname(self.home), "home.bugpilot.example.com")
+
+        # Security boundary: allow base + single-level subdomains, reject multi-level and foreign hosts.
+        self.assertTrue(security.lan_hostname("bugpilot.example.com"))
+        self.assertTrue(security.lan_hostname("home.bugpilot.example.com"))
+        self.assertTrue(security.lan_hostname("office.bugpilot.example.com"))
+        self.assertTrue(security.lan_hostname("lan1.bugpilot.example.com"))
+        self.assertFalse(security.lan_hostname("a.b.bugpilot.example.com"))
+        self.assertFalse(security.lan_hostname("evil.example.com"))
+
+        # Switch to office Wi-Fi: updates office only, never touches home!
+        with patch.object(domain, "verify_dns_resolution", return_value=(False, [])):
+            res_office = domain.sync_dns_detail(
+                "192.168.202.79", home=self.home, provider=dns
+            )
+        self.assertEqual(res_office.active_hostname, "office.bugpilot.example.com")
+        self.assertFalse(res_office.used_ephemeral)
+        self.assertEqual(dns.a_records["office.bugpilot.example.com"], "192.168.202.79")
+        self.assertEqual(dns.a_records["home.bugpilot.example.com"], "192.168.31.202")
+
+        # Same office Wi-Fi changes DHCP IP -> updates office AND allocates zero-cache lan1!
+        with patch.object(
+            domain,
+            "verify_dns_resolution",
+            return_value=(False, ["192.168.202.79"]),
+        ):
+            res_drift = domain.sync_dns_detail(
+                "192.168.202.88", home=self.home, provider=dns
+            )
+        self.assertTrue(res_drift.used_ephemeral)
+        self.assertEqual(res_drift.alias_hostname, "office.bugpilot.example.com")
+        self.assertEqual(res_drift.active_hostname, "lan1.bugpilot.example.com")
+        self.assertEqual(dns.a_records["office.bugpilot.example.com"], "192.168.202.88")
+        self.assertEqual(dns.a_records["lan1.bugpilot.example.com"], "192.168.202.88")
+        self.assertEqual(domain.active_hostname(self.home), "lan1.bugpilot.example.com")
+
+        # Once office TTL expires locally, maintain_if_needed promotes active_hostname back to office.
+        with (
+            patch.dict(os.environ, {"BUGPILOT_LAN_IP": "192.168.202.88"}),
+            patch.object(
+                domain,
+                "verify_dns_resolution",
+                return_value=(True, ["192.168.202.88"]),
+            ),
+        ):
+            domain.maintain_if_needed(home=self.home, provider=dns, reload_caddy=False)
+        self.assertEqual(
+            domain.active_hostname(self.home), "office.bugpilot.example.com"
+        )
+
+        # Unknown 3rd Wi-Fi allocates lan2 without touching office or home; re-sync reuses lan2.
+        res_cafe = domain.sync_dns_detail("10.0.8.23", home=self.home, provider=dns)
+        self.assertEqual(res_cafe.active_hostname, "lan2.bugpilot.example.com")
+        self.assertEqual(dns.a_records["office.bugpilot.example.com"], "192.168.202.88")
+        self.assertEqual(dns.a_records["home.bugpilot.example.com"], "192.168.31.202")
+        res_cafe_again = domain.sync_dns_detail(
+            "10.0.8.23", home=self.home, provider=dns
+        )
+        self.assertEqual(res_cafe_again.active_hostname, "lan2.bugpilot.example.com")
+
+        # Exceeding EPHEMERAL_KEEP_COUNT cleans up oldest stale lanN A records.
+        for ip in ("10.0.9.10", "10.0.10.10", "10.0.11.10"):
+            domain.sync_dns_detail(ip, home=self.home, provider=dns)
+        self.assertIn("lan1.bugpilot.example.com", dns.deleted_a)
+        self.assertNotIn("lan1.bugpilot.example.com", dns.a_records)
+
+        # Wildcard Caddyfile validates with real caddy binary if available.
+        install_mod = _load_install_module()
+        found = install_mod.managed_domain_cert(self.home)
+        self.assertIsNotNone(found)
+        self.assertEqual(found[0], "bugpilot.example.com")
+        self.assertTrue(found[3])
+        cfg_text = install_mod.caddy_config(
+            "mac.local",
+            "192.168.31.202",
+            lan_port=8443,
+            api_port=18761,
+            domain_cert=found,
+        )
+        self.assertIn(
+            "https://bugpilot.example.com:8443, https://*.bugpilot.example.com:8443 {",
+            cfg_text,
+        )
+        caddy_bin = shutil.which("caddy")
+        if caddy_bin:
+            cf = self.home / "wildcard.Caddyfile"
+            cf.write_text(cfg_text)
+            done = subprocess.run(
+                [caddy_bin, "validate", "--config", str(cf), "--adapter", "caddyfile"],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(done.returncode, 0, done.stderr)
+
+    def test_diagnose_dns_distinguishes_local_cache_vs_remote_stale(self) -> None:
+        with (
+            patch.object(
+                domain,
+                "verify_dns_resolution",
+                return_value=(False, ["192.168.31.174"]),
+            ),
+            patch.object(
+                domain,
+                "query_doh_a_records",
+                return_value=(["192.168.31.202"], 600),
+            ),
+        ):
+            diag = domain.diagnose_dns("home.bugpilot.example.com", "192.168.31.202")
+        self.assertFalse(diag["ok"])
+        self.assertEqual(diag["status"], "local_cache_stale")
+
+        with (
+            patch.object(
+                domain,
+                "verify_dns_resolution",
+                return_value=(False, ["192.168.31.174"]),
+            ),
+            patch.object(
+                domain,
+                "query_doh_a_records",
+                return_value=(["192.168.31.174"], 240),
+            ),
+        ):
+            diag2 = domain.diagnose_dns("home.bugpilot.example.com", "192.168.31.202")
+        self.assertFalse(diag2["ok"])
+        self.assertEqual(diag2["status"], "remote_stale")
+        self.assertIn("240", str(diag2["detail"]))
+
+        with (
+            patch.object(
+                domain,
+                "verify_dns_resolution",
+                return_value=(True, ["192.168.31.202"]),
+            ),
+            patch.object(domain, "query_doh_a_records") as mock_doh,
+        ):
+            diag3 = domain.diagnose_dns("home.bugpilot.example.com", "192.168.31.202")
+        self.assertTrue(diag3["ok"])
+        self.assertEqual(diag3["status"], "ok")
+        mock_doh.assert_not_called()
+
+    def test_set_and_remove_alias_rejects_reserved_lan_prefix(self) -> None:
+        cert_pem, key_pem = _self_signed_cert("bugpilot.example.com", days=60)
+        # Re-sign with wildcard SAN
+        key = ec.generate_private_key(ec.SECP256R1())
+        now = datetime.now(UTC)
+        wcert = (
+            x509.CertificateBuilder()
+            .subject_name(
+                x509.Name(
+                    [x509.NameAttribute(NameOID.COMMON_NAME, "bugpilot.example.com")]
+                )
+            )
+            .issuer_name(
+                x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "Mock LE")])
+            )
+            .public_key(key.public_key())
+            .serial_number(x509.random_serial_number())
+            .not_valid_before(now - timedelta(hours=1))
+            .not_valid_after(now + timedelta(days=60))
+            .add_extension(
+                x509.SubjectAlternativeName(
+                    [
+                        x509.DNSName("bugpilot.example.com"),
+                        x509.DNSName("*.bugpilot.example.com"),
+                    ]
+                ),
+                critical=False,
+            )
+            .sign(key, hashes.SHA256())
+        )
+        del cert_pem, key_pem
+        domain.cert_dir(self.home).mkdir(mode=0o700, parents=True, exist_ok=True)
+        domain.fullchain_path(self.home).write_bytes(
+            wcert.public_bytes(serialization.Encoding.PEM)
+        )
+        domain.privkey_path(self.home).write_bytes(
+            key.private_bytes(
+                serialization.Encoding.PEM,
+                serialization.PrivateFormat.PKCS8,
+                serialization.NoEncryption(),
+            )
+        )
+        domain.save_config(
+            domain.DomainConfig(
+                provider="aliyun",
+                hostname="bugpilot.example.com",
+                zone_name="example.com",
+                access_key_id="AKIDTEST1234",
+                access_key_secret="SECRETKEY123456",
+                wildcard=True,
+                fallback_prefix="lan",
+            ),
+            self.home,
+        )
+        domain.save_state(
+            {"hostname": "bugpilot.example.com", "wildcard": True}, self.home
+        )
+
+        dns = _RecordingDnsProvider("example.com")
+        with self.assertRaises(domain.DomainError):
+            domain.set_alias("lan1", "192.168.31.0/24", home=self.home, provider=dns)
+
+        cidr, fqdn, sync_res = domain.set_alias(
+            "home", "192.168.31.202", home=self.home, provider=dns, sync_now=False
+        )
+        self.assertEqual(cidr, "192.168.31.0/24")
+        self.assertEqual(fqdn, "home.bugpilot.example.com")
+        self.assertIsNone(sync_res)
+        loaded = domain.load_config(self.home)
+        assert loaded is not None
+        self.assertEqual(loaded.alias_map(), {"192.168.31.0/24": "home"})
+        removed = domain.remove_alias("home", home=self.home)
+        self.assertEqual(removed, ("192.168.31.0/24", "home"))
+        loaded2 = domain.load_config(self.home)
+        assert loaded2 is not None
+        self.assertEqual(loaded2.alias_map(), {})
+
+    def test_gateway_mac_distinguishes_same_subnet_routers_and_restart_wizard(
+        self,
+    ) -> None:
+        from bugpilot import __main__ as cli_main
+
+        # Provision a wildcard cert + config with two routers sharing 192.168.31.0/24.
+        key = ec.generate_private_key(ec.SECP256R1())
+        now = datetime.now(UTC)
+        wcert = (
+            x509.CertificateBuilder()
+            .subject_name(
+                x509.Name(
+                    [x509.NameAttribute(NameOID.COMMON_NAME, "bugpilot.example.com")]
+                )
+            )
+            .issuer_name(
+                x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "Mock LE")])
+            )
+            .public_key(key.public_key())
+            .serial_number(x509.random_serial_number())
+            .not_valid_before(now - timedelta(hours=1))
+            .not_valid_after(now + timedelta(days=60))
+            .add_extension(
+                x509.SubjectAlternativeName(
+                    [
+                        x509.DNSName("bugpilot.example.com"),
+                        x509.DNSName("*.bugpilot.example.com"),
+                    ]
+                ),
+                critical=False,
+            )
+            .sign(key, hashes.SHA256())
+        )
+        domain.cert_dir(self.home).mkdir(mode=0o700, parents=True, exist_ok=True)
+        domain.fullchain_path(self.home).write_bytes(
+            wcert.public_bytes(serialization.Encoding.PEM)
+        )
+        domain.privkey_path(self.home).write_bytes(
+            key.private_bytes(
+                serialization.Encoding.PEM,
+                serialization.PrivateFormat.PKCS8,
+                serialization.NoEncryption(),
+            )
+        )
+        home_gw = "gw:a4:39:b3:bd:4c:25"
+        office_gw = "gw:08:55:31:0a:bc:de"
+        domain.save_config(
+            domain.DomainConfig(
+                provider="aliyun",
+                hostname="bugpilot.example.com",
+                zone_name="example.com",
+                access_key_id="AKIDTEST1234",
+                access_key_secret="SECRETKEY123456",
+                wildcard=True,
+                aliases=((home_gw, "home"),),
+                fallback_prefix="lan",
+            ),
+            self.home,
+        )
+        domain.save_state(
+            {"hostname": "bugpilot.example.com", "wildcard": True}, self.home
+        )
+
+        # Normalization pads single-digit octets from macOS `arp -n` output (e.g. `8:55:31:a:bc:de`).
+        self.assertEqual(
+            domain.normalize_gateway_mac("8:55:31:a:bc:de"),
+            office_gw,
+        )
+
+        # Restart on an unknown Xiaomi router in the SAME 192.168.31.* subnet prompts and binds `office`.
+        class _StubUI:
+            interactive = True
+
+            def __init__(self, picked: str):
+                self.picked = picked
+                self.select_calls = 0
+                self.messages: list[str] = []
+
+            def select(self, _title, _opts, **_kw):
+                self.select_calls += 1
+                return self.picked
+
+            def ok(self, msg: str) -> None:
+                self.messages.append(msg)
+
+            def warn(self, msg: str) -> None:
+                self.messages.append(msg)
+
+        office_ident = domain.NetworkIdentity(
+            ip="192.168.31.202",
+            interface="en0",
+            gateway_ip="192.168.31.1",
+            gateway_mac=office_gw,
+        )
+        ui = _StubUI("office")
+        with patch.object(domain, "detect_live_network", return_value=office_ident):
+            cli_main._maybe_bind_network_alias_on_restart(ui)
+        self.assertEqual(ui.select_calls, 1)
+        loaded = domain.load_config(self.home)
+        assert loaded is not None
+        self.assertEqual(loaded.alias_map()[office_gw], "office")
+        self.assertEqual(loaded.alias_map()[home_gw], "home")
+
+        # Subsequent restart on the now-known office router does NOT prompt again.
+        ui2 = _StubUI("ephemeral")
+        with patch.object(domain, "detect_live_network", return_value=office_ident):
+            cli_main._maybe_bind_network_alias_on_restart(ui2)
+        self.assertEqual(ui2.select_calls, 0)
+
+        # Both routers assign the EXACT SAME IP 192.168.31.202 -> still routes cleanly to home vs office!
+        dns = _RecordingDnsProvider("example.com")
+        res_home = domain.sync_dns_detail(
+            "192.168.31.202", gateway_mac=home_gw, home=self.home, provider=dns
+        )
+        self.assertEqual(res_home.active_hostname, "home.bugpilot.example.com")
+        res_office = domain.sync_dns_detail(
+            "192.168.31.202", gateway_mac=office_gw, home=self.home, provider=dns
+        )
+        self.assertEqual(res_office.active_hostname, "office.bugpilot.example.com")
+        self.assertEqual(dns.a_records["home.bugpilot.example.com"], "192.168.31.202")
+        self.assertEqual(dns.a_records["office.bugpilot.example.com"], "192.168.31.202")
 
 
 if __name__ == "__main__":

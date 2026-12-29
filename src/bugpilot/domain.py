@@ -46,8 +46,14 @@ RETRY_BACKOFF_SECONDS = 6 * 3600
 ALIYUN_DEFAULT_TTL = 600
 CLOUDFLARE_DEFAULT_TTL = 60
 MAX_CERT_BYTES = 128 * 1024
+EPHEMERAL_KEEP_COUNT = 3
+EPHEMERAL_MAX_AGE_SECONDS = 7 * 86400
+DEFAULT_FALLBACK_PREFIX = "lan"
 
 _LABEL_RE = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$")
+_PREFIX_RE = re.compile(r"^[a-z][a-z0-9-]{0,15}$")
+_MAC_RE = re.compile(r"^[0-9a-fA-F]{1,2}(?:[:-][0-9a-fA-F]{1,2}){5}$")
+_ARP_MAC_RE = re.compile(r"\bat\s+([0-9a-fA-F]{1,2}(?::[0-9a-fA-F]{1,2}){5})\b")
 _SAFE_TOKEN_RE = re.compile(r"^[!-~]{8,256}$")
 _ZONE_ID_RE = re.compile(r"^[a-fA-F0-9]{32}$")
 _EMAIL_RE = re.compile(r"^[\w.+-]+@[\w-]+(?:\.[\w-]+)+$")
@@ -70,6 +76,18 @@ class DomainConfig:
     access_key_secret: str = ""
     api_token: str = ""
     acme_email: str = ""
+    wildcard: bool = False
+    aliases: tuple[tuple[str, str], ...] = ()
+    fallback_prefix: str = DEFAULT_FALLBACK_PREFIX
+
+    def __post_init__(self) -> None:
+        raw_aliases = self.aliases
+        if isinstance(raw_aliases, dict):
+            normalized = tuple(sorted((str(k), str(v)) for k, v in raw_aliases.items()))
+            object.__setattr__(self, "aliases", normalized)
+
+    def alias_map(self) -> dict[str, str]:
+        return dict(self.aliases)
 
 
 @dataclass(frozen=True)
@@ -82,6 +100,28 @@ class CertInfo:
     not_after: str
     days_left: int
     valid: bool
+    wildcard: bool = False
+
+
+@dataclass(frozen=True)
+class SyncResult:
+    ip: str
+    active_hostname: str
+    base_hostname: str
+    alias_hostname: str = ""
+    ephemeral_hostname: str = ""
+    used_ephemeral: bool = False
+    alias_changed: bool = False
+    cleaned_hosts: tuple[str, ...] = ()
+    gateway_mac: str = ""
+
+
+@dataclass(frozen=True)
+class NetworkIdentity:
+    ip: str
+    interface: str = ""
+    gateway_ip: str = ""
+    gateway_mac: str = ""
 
 
 def config_path(home: Path | None = None) -> Path:
@@ -132,6 +172,216 @@ def normalize_hostname(raw: str) -> str:
     if len(parts) < 2 or not all(_LABEL_RE.fullmatch(part) for part in parts):
         raise DomainError("域名格式无效，仅允许小写字母、数字、连字符和点号")
     return value
+
+
+def normalize_fallback_prefix(raw: str) -> str:
+    value = (raw or DEFAULT_FALLBACK_PREFIX).strip().lower()
+    if not _PREFIX_RE.fullmatch(value):
+        raise DomainError(
+            "递增代号前缀无效（须为小写字母开头、1-16 位字母/数字/连字符，例如 lan）"
+        )
+    return value
+
+
+def normalize_cidr(raw: str) -> str:
+    text = raw.strip()
+    if not text:
+        raise DomainError("请提供私有 IPv4 或网段（例如 192.168.31.0/24）")
+    try:
+        if "/" in text:
+            net = ipaddress.IPv4Network(text, strict=False)
+        else:
+            addr = ipaddress.IPv4Address(text)
+            net = ipaddress.IPv4Network(f"{addr}/24", strict=False)
+    except ValueError:
+        raise DomainError(f"无效的 IPv4 网段：{raw}（示例：192.168.31.0/24）") from None
+    if net.prefixlen < 8 or not any(
+        net.subnet_of(private) for private in db.PRIVATE_LAN
+    ):
+        raise DomainError(f"网段必须属于 RFC 1918 私有局域网范围：{raw}")
+    return str(net)
+
+
+def normalize_alias(raw: str, *, fallback_prefix: str = DEFAULT_FALLBACK_PREFIX) -> str:
+    value = raw.strip().lower().strip(".")
+    if not value or not _LABEL_RE.fullmatch(value):
+        raise DomainError(
+            "别名仅允许单级子域标签（小写字母、数字和连字符，例如 office、home）"
+        )
+    prefix = normalize_fallback_prefix(fallback_prefix)
+    if re.fullmatch(rf"{re.escape(prefix)}\d+", value):
+        raise DomainError(
+            f"别名 {value} 与自动递增代号（{prefix}1、{prefix}2…）冲突，请改用其他名称"
+        )
+    return value
+
+
+def normalize_gateway_mac(raw: str) -> str:
+    """Normalize a router gateway MAC (with or without `gw:` prefix) to `gw:xx:xx:xx:xx:xx:xx`."""
+    text = raw.strip().lower()
+    if text.startswith("gw:"):
+        text = text[3:].strip()
+    if not _MAC_RE.fullmatch(text):
+        raise DomainError(f"无效的路由器网关 MAC：{raw}")
+    sep = ":" if ":" in text else "-"
+    octets = [f"{int(part, 16):02x}" for part in text.split(sep)]
+    return "gw:" + ":".join(octets)
+
+
+def is_gateway_key(raw: str) -> bool:
+    text = raw.strip().lower()
+    if text.startswith("gw:"):
+        return bool(_MAC_RE.fullmatch(text[3:].strip()))
+    return bool(_MAC_RE.fullmatch(text))
+
+
+def normalize_alias_key(raw: str) -> str:
+    """Normalize either a gateway MAC fingerprint (`gw:aa:bb:...`) or a private IPv4 CIDR."""
+    if is_gateway_key(raw):
+        return normalize_gateway_mac(raw)
+    return normalize_cidr(raw)
+
+
+def _is_private_ipv4(raw: str) -> bool:
+    try:
+        addr = ipaddress.IPv4Address(raw.strip())
+    except ValueError:
+        return False
+    return any(addr in net for net in db.PRIVATE_LAN)
+
+
+def _run_probe(cmd: list[str], *, timeout: float = 2.0) -> str:
+    try:
+        res = subprocess.run(
+            cmd,
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return ""
+    return res.stdout.strip() if res.returncode == 0 else ""
+
+
+def _arp_gateway_mac(gateway_ip: str) -> str:
+    if not _is_private_ipv4(gateway_ip):
+        return ""
+    out = _run_probe(["/usr/sbin/arp", "-n", gateway_ip])
+    if not out or "incomplete" in out.lower():
+        return ""
+    match = _ARP_MAC_RE.search(out)
+    if not match:
+        return ""
+    try:
+        return normalize_gateway_mac(match.group(1))
+    except DomainError:
+        return ""
+
+
+def detect_live_network(target_ip: str = "") -> NetworkIdentity | None:
+    """Detect current physical LAN IPv4, router gateway IP and gateway MAC on macOS.
+
+    Works even when a VPN/TUN proxy hijacks the global default route or two routers share
+    the same private subnet (e.g. two Xiaomi routers both using 192.168.31.0/24).
+    """
+    want_ip = target_ip.strip()
+    if sys.platform != "darwin":
+        ip = want_ip or db.lan_ip()
+        return NetworkIdentity(ip=ip) if _is_private_ipv4(ip) else None
+
+    route_out = _run_probe(["/sbin/route", "-n", "get", "default"])
+    default_iface = ""
+    default_gw = ""
+    for line in route_out.splitlines():
+        key, _, val = line.partition(":")
+        k = key.strip().lower()
+        v = val.strip()
+        if k == "interface":
+            default_iface = v
+        elif k == "gateway":
+            default_gw = v
+
+    candidates: list[str] = []
+    if default_iface and not default_iface.startswith(
+        ("utun", "ppp", "lo", "awdl", "llw")
+    ):
+        candidates.append(default_iface)
+    iface_list = _run_probe(["/sbin/ifconfig", "-l"]).split()
+    for name in iface_list:
+        if name.startswith("en") and name not in candidates:
+            candidates.append(name)
+
+    matched_fallback: NetworkIdentity | None = None
+    for iface in candidates:
+        iface_ip = _run_probe(["/usr/sbin/ipconfig", "getifaddr", iface])
+        if not _is_private_ipv4(iface_ip):
+            continue
+        if want_ip and iface_ip != want_ip:
+            continue
+        gw_ip = (
+            default_gw
+            if iface == default_iface and _is_private_ipv4(default_gw)
+            else ""
+        )
+        if not gw_ip:
+            opt_gw = _run_probe(["/usr/sbin/ipconfig", "getoption", iface, "router"])
+            if _is_private_ipv4(opt_gw):
+                gw_ip = opt_gw
+        gw_mac = _arp_gateway_mac(gw_ip) if gw_ip else ""
+        ident = NetworkIdentity(
+            ip=iface_ip,
+            interface=iface,
+            gateway_ip=gw_ip,
+            gateway_mac=gw_mac,
+        )
+        if gw_mac:
+            return ident
+        if matched_fallback is None:
+            matched_fallback = ident
+
+    if matched_fallback is not None:
+        return matched_fallback
+    fallback_ip = want_ip or db.lan_ip()
+    if _is_private_ipv4(fallback_ip):
+        return NetworkIdentity(ip=fallback_ip)
+    return None
+
+
+def match_alias(
+    cfg: DomainConfig, ip: str, *, gateway_mac: str = ""
+) -> tuple[str, str] | None:
+    """Match an alias by exact router gateway MAC first, then most specific private CIDR."""
+    norm_gw = ""
+    if gateway_mac:
+        try:
+            norm_gw = normalize_gateway_mac(gateway_mac)
+        except DomainError:
+            norm_gw = ""
+    if norm_gw:
+        for raw_key, raw_label in cfg.aliases:
+            if is_gateway_key(raw_key):
+                try:
+                    if normalize_gateway_mac(raw_key) == norm_gw:
+                        return norm_gw, raw_label
+                except DomainError:
+                    continue
+    try:
+        addr = ipaddress.IPv4Address(ip.strip())
+    except ValueError:
+        return None
+    best: tuple[int, str, str] | None = None
+    for raw_key, raw_label in cfg.aliases:
+        if is_gateway_key(raw_key):
+            continue
+        try:
+            net = ipaddress.IPv4Network(raw_key, strict=False)
+        except ValueError:
+            continue
+        if addr in net:
+            if best is None or net.prefixlen > best[0]:
+                best = (net.prefixlen, str(net), raw_label)
+    return (best[1], best[2]) if best is not None else None
 
 
 def _require_private_file(path: Path) -> None:
@@ -189,6 +439,12 @@ def save_config(cfg: DomainConfig, home: Path | None = None) -> Path:
     else:
         if not _SAFE_TOKEN_RE.fullmatch(cfg.api_token):
             raise DomainError("Cloudflare API Token 格式无效")
+    prefix = normalize_fallback_prefix(cfg.fallback_prefix)
+    clean_aliases: dict[str, str] = {}
+    for raw_key, raw_alias in cfg.aliases:
+        norm_key = normalize_alias_key(raw_key)
+        label = normalize_alias(raw_alias, fallback_prefix=prefix)
+        clean_aliases[norm_key] = label
     lines = [
         "# Managed by BugPilot custom LAN domain (0600, DNS-only least privilege).",
         f"provider = {_toml_str(cfg.provider)}",
@@ -199,8 +455,15 @@ def save_config(cfg: DomainConfig, home: Path | None = None) -> Path:
         f"access_key_secret = {_toml_str(cfg.access_key_secret)}",
         f"api_token = {_toml_str(cfg.api_token)}",
         f"acme_email = {_toml_str(cfg.acme_email.strip())}",
-        "",
+        f"wildcard = {'true' if cfg.wildcard else 'false'}",
+        f"fallback_prefix = {_toml_str(prefix)}",
     ]
+    if clean_aliases:
+        lines.append("")
+        lines.append("[aliases]")
+        for cidr, label in sorted(clean_aliases.items()):
+            lines.append(f"{_toml_str(cidr)} = {_toml_str(label)}")
+    lines.append("")
     target = config_path(home)
     _atomic_write(target, "\n".join(lines).encode("utf-8"), 0o600)
     return target
@@ -221,6 +484,28 @@ def load_config(home: Path | None = None) -> DomainConfig | None:
     if provider not in ("aliyun", "cloudflare"):
         raise DomainError("domain.toml 中 provider 无效")
     hostname = normalize_hostname(str(raw.get("hostname", "")))
+    # Existing configs written before wildcard support default to False until renewed/re-set.
+    wildcard_raw = raw.get("wildcard")
+    wildcard = bool(wildcard_raw) if isinstance(wildcard_raw, bool) else False
+    prefix = normalize_fallback_prefix(
+        str(
+            raw.get("fallback_prefix", DEFAULT_FALLBACK_PREFIX)
+            or DEFAULT_FALLBACK_PREFIX
+        )
+    )
+    raw_aliases = raw.get("aliases")
+    parsed_aliases: list[tuple[str, str]] = []
+    if isinstance(raw_aliases, dict):
+        for k, v in sorted(raw_aliases.items()):
+            try:
+                parsed_aliases.append(
+                    (
+                        normalize_alias_key(str(k)),
+                        normalize_alias(str(v), fallback_prefix=prefix),
+                    )
+                )
+            except DomainError:
+                continue
     return DomainConfig(
         provider=provider,
         hostname=hostname,
@@ -230,6 +515,9 @@ def load_config(home: Path | None = None) -> DomainConfig | None:
         access_key_secret=str(raw.get("access_key_secret", "")).strip(),
         api_token=str(raw.get("api_token", "")).strip(),
         acme_email=str(raw.get("acme_email", "")).strip(),
+        wildcard=wildcard,
+        aliases=tuple(parsed_aliases),
+        fallback_prefix=prefix,
     )
 
 
@@ -301,9 +589,10 @@ def inspect_cert(home: Path | None = None) -> CertInfo | None:
         sans = [name.lower() for name in ext.value.get_values_for_type(x509.DNSName)]
     except x509.ExtensionNotFound:
         pass
-    hostname = expected_host or (sans[0] if sans else "")
+    hostname = expected_host or next((s for s in sans if not s.startswith("*.")), "")
     if not hostname:
         return None
+    has_wildcard = f"*.{hostname}" in sans
     now = datetime.now(UTC)
     not_before = cert_obj.not_valid_before_utc
     not_after = cert_obj.not_valid_after_utc
@@ -327,21 +616,60 @@ def inspect_cert(home: Path | None = None) -> CertInfo | None:
         not_after=not_after.isoformat(timespec="seconds"),
         days_left=days_left,
         valid=valid,
+        wildcard=has_wildcard,
     )
 
 
 def ready_cert(home: Path | None = None) -> tuple[str, Path, Path] | None:
-    """Return `(hostname, fullchain_path, privkey_path)` only when a valid cert is ready."""
+    """Return `(base_hostname, fullchain_path, privkey_path)` only when a valid cert is ready."""
     info = inspect_cert(home)
     if info is None or not info.valid:
         return None
     return info.hostname, info.cert_path, info.key_path
 
 
+def _host_covered_by_cert(host: str, info: CertInfo) -> bool:
+    clean = host.strip().lower().rstrip(".")
+    if not clean:
+        return False
+    if clean == info.hostname:
+        return True
+    if not info.wildcard:
+        return False
+    suffix = "." + info.hostname
+    if not clean.endswith(suffix):
+        return False
+    sub = clean[: -len(suffix)]
+    return "." not in sub and bool(_LABEL_RE.fullmatch(sub))
+
+
+def is_trusted_host(host: str, home: Path | None = None) -> bool:
+    """Return True if `host` is covered by the active managed real certificate."""
+    info = inspect_cert(home)
+    if info is None or not info.valid:
+        return False
+    return _host_covered_by_cert(host, info)
+
+
+def base_hostname(home: Path | None = None) -> str:
+    """Return the configured base hostname if a valid cert is ready."""
+    info = inspect_cert(home)
+    if info is None or not info.valid:
+        return ""
+    return info.hostname
+
+
 def active_hostname(home: Path | None = None) -> str:
-    """Fast, safe check returning the active custom LAN domain if its certificate is ready."""
-    ready = ready_cert(home)
-    return ready[0] if ready else ""
+    """Fast, safe check returning the currently active custom LAN domain (alias, lanN, or base)."""
+    base = home or db.home()
+    info = inspect_cert(base)
+    if info is None or not info.valid:
+        return ""
+    state = load_state(base)
+    recorded = str(state.get("active_hostname", "")).strip().lower()
+    if recorded and _host_covered_by_cert(recorded, info):
+        return recorded
+    return info.hostname
 
 
 def needs_renewal(
@@ -413,8 +741,11 @@ class DnsProvider:
 
     def upsert_a_record(
         self, zone_name: str, zone_id: str, hostname: str, ip: str
-    ) -> None:
+    ) -> str | None:
         raise NotImplementedError
+
+    def delete_a_record(self, zone_name: str, zone_id: str, hostname: str) -> None:
+        del zone_name, zone_id, hostname
 
     def create_txt_record(
         self, zone_name: str, zone_id: str, fqdn: str, value: str
@@ -521,7 +852,7 @@ class AliyunDnsProvider(DnsProvider):
 
     def upsert_a_record(
         self, zone_name: str, zone_id: str, hostname: str, ip: str
-    ) -> None:
+    ) -> str:
         del zone_id
         rr = self._rr_for(hostname, zone_name)
         existing = self._list_records(zone_name, rr)
@@ -535,8 +866,9 @@ class AliyunDnsProvider(DnsProvider):
         ]
         if a_records:
             first = a_records[0]
-            if str(first.get("Value", "")).strip() == ip:
-                return
+            prev_ip = str(first.get("Value", "")).strip()
+            if prev_ip == ip:
+                return prev_ip
             self._call(
                 "UpdateDomainRecord",
                 {
@@ -547,7 +879,7 @@ class AliyunDnsProvider(DnsProvider):
                     "TTL": str(ALIYUN_DEFAULT_TTL),
                 },
             )
-            return
+            return prev_ip
         self._call(
             "AddDomainRecord",
             {
@@ -558,6 +890,17 @@ class AliyunDnsProvider(DnsProvider):
                 "TTL": str(ALIYUN_DEFAULT_TTL),
             },
         )
+        return ""
+
+    def delete_a_record(self, zone_name: str, zone_id: str, hostname: str) -> None:
+        del zone_id
+        rr = self._rr_for(hostname, zone_name)
+        existing = self._list_records(zone_name, rr)
+        for item in existing:
+            if str(item.get("Type", "")).upper() == "A":
+                rid = str(item.get("RecordId", "")).strip()
+                if rid:
+                    self._call("DeleteDomainRecord", {"RecordId": rid})
 
     def create_txt_record(
         self, zone_name: str, zone_id: str, fqdn: str, value: str
@@ -662,7 +1005,7 @@ class CloudflareDnsProvider(DnsProvider):
 
     def upsert_a_record(
         self, zone_name: str, zone_id: str, hostname: str, ip: str
-    ) -> None:
+    ) -> str:
         del zone_name
         records = self._call(
             "GET", f"zones/{zone_id}/dns_records", params={"name": hostname}
@@ -686,14 +1029,25 @@ class CloudflareDnsProvider(DnsProvider):
         }
         if a_records:
             first = a_records[0]
-            if (
-                str(first.get("content", "")).strip() == ip
-                and first.get("proxied") is False
-            ):
-                return
+            prev_ip = str(first.get("content", "")).strip()
+            if prev_ip == ip and first.get("proxied") is False:
+                return prev_ip
             self._call("PUT", f"zones/{zone_id}/dns_records/{first['id']}", body=body)
-            return
+            return prev_ip
         self._call("POST", f"zones/{zone_id}/dns_records", body=body)
+        return ""
+
+    def delete_a_record(self, zone_name: str, zone_id: str, hostname: str) -> None:
+        del zone_name
+        records = self._call(
+            "GET",
+            f"zones/{zone_id}/dns_records",
+            params={"name": hostname, "type": "A"},
+        )
+        for item in records if isinstance(records, list) else []:
+            rid = str(item.get("id", "")).strip()
+            if rid:
+                self._call("DELETE", f"zones/{zone_id}/dns_records/{rid}")
 
     def create_txt_record(
         self, zone_name: str, zone_id: str, fqdn: str, value: str
@@ -956,15 +1310,21 @@ class AcmeClient:
         zone_name: str,
         zone_id: str,
         email: str = "",
+        wildcard: bool = False,
         wait_dns: Callable[[str, str], bool] = wait_txt_propagation,
         poll_interval: float = 2.0,
         poll_timeout: int = 120,
     ) -> tuple[bytes, bytes]:
         """Run full ACME v2 DNS-01 order and return `(fullchain_pem, privkey_pem)`."""
         self.register(email)
+        requested_names = [hostname, f"*.{hostname}"] if wildcard else [hostname]
         order_resp = self._post(
             self.directory()["newOrder"],
-            {"identifiers": [{"type": "dns", "value": hostname}]},
+            {
+                "identifiers": [
+                    {"type": "dns", "value": name} for name in requested_names
+                ]
+            },
         )
         if order_resp.status_code not in (200, 201):
             raise DomainError(
@@ -974,6 +1334,8 @@ class AcmeClient:
         order = order_resp.json()
         thumbprint = _jwk_thumbprint(_ec_jwk(self.account_key))
 
+        # Collect all pending DNS-01 challenges first so apex + wildcard share one TXT batch.
+        pending_challenges: list[tuple[str, str, str, str]] = []
         for authz_url in order.get("authorizations") or []:
             authz_resp = self._post(authz_url, None)
             if not authz_resp.is_success:
@@ -997,12 +1359,24 @@ class AcmeClient:
             challenge_url = str(challenge.get("url", ""))
             if not token or not challenge_url:
                 raise DomainError("ACME dns-01 挑战参数不完整")
+            ident_val = (
+                str((authz.get("identifier") or {}).get("value", "")).strip().lower()
+                or hostname
+            )
+            base_val = ident_val[2:] if ident_val.startswith("*.") else ident_val
+            fqdn = f"_acme-challenge.{base_val}"
             key_auth = f"{token}.{thumbprint}"
             txt_value = _b64u(hashlib.sha256(key_auth.encode("ascii")).digest())
-            fqdn = f"_acme-challenge.{hostname}"
-            record_id = dns.create_txt_record(zone_name, zone_id, fqdn, txt_value)
-            try:
+            pending_challenges.append((authz_url, challenge_url, fqdn, txt_value))
+
+        created_records: list[str] = []
+        try:
+            for _authz_url, _chall_url, fqdn, txt_value in pending_challenges:
+                record_id = dns.create_txt_record(zone_name, zone_id, fqdn, txt_value)
+                created_records.append(record_id)
+            for _authz_url, _chall_url, fqdn, txt_value in pending_challenges:
                 wait_dns(fqdn, txt_value)
+            for authz_url, challenge_url, _fqdn, _txt_value in pending_challenges:
                 trig = self._post(challenge_url, {})
                 if not trig.is_success:
                     raise DomainError(
@@ -1031,7 +1405,8 @@ class AcmeClient:
                     time.sleep(poll_interval)
                 else:
                     raise DomainError("等待 ACME DNS-01 域名验证超时")
-            finally:
+        finally:
+            for record_id in created_records:
                 try:
                     dns.delete_txt_record(zone_name, zone_id, record_id)
                 except DomainError:
@@ -1044,7 +1419,9 @@ class AcmeClient:
                 x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, hostname)])
             )
             .add_extension(
-                x509.SubjectAlternativeName([x509.DNSName(hostname)]),
+                x509.SubjectAlternativeName(
+                    [x509.DNSName(name) for name in requested_names]
+                ),
                 critical=False,
             )
             .sign(domain_key, hashes.SHA256())
@@ -1093,10 +1470,12 @@ class AcmeClient:
         ]
         if hostname not in sans:
             raise DomainError("签发返回的证书未包含目标域名")
+        if wildcard and f"*.{hostname}" not in sans:
+            raise DomainError(f"签发返回的证书未包含通配符域名 *.{hostname}")
         return fullchain_pem, privkey_pem
 
 
-# ---- High-level workflows (setup / renew / sync-dns / remove / maintain) ------------------------------
+# ---- High-level workflows (setup / renew / sync-dns / alias / remove / maintain) -----------------------
 
 
 def verify_dns_resolution(hostname: str, expected_ip: str) -> tuple[bool, list[str]]:
@@ -1107,6 +1486,134 @@ def verify_dns_resolution(hostname: str, expected_ip: str) -> tuple[bool, list[s
         return False, []
     ips = sorted({str(info[4][0]) for info in infos})
     return (expected_ip in ips), ips
+
+
+def query_doh_a_records(
+    hostname: str,
+    *,
+    timeout: float = 3.0,
+    doh_endpoints: tuple[str, ...] = (
+        "https://dns.alidns.com/resolve",
+        "https://cloudflare-dns.com/dns-query",
+    ),
+) -> tuple[list[str], int | None]:
+    """Query public DoH for A records and remaining TTL (best-effort, short timeout)."""
+    ips: list[str] = []
+    min_ttl: int | None = None
+    with httpx.Client(
+        trust_env=False, timeout=timeout, follow_redirects=False
+    ) as client:
+        for endpoint in doh_endpoints:
+            try:
+                resp = client.get(
+                    endpoint,
+                    params={"name": hostname, "type": "1"},
+                    headers={"Accept": "application/dns-json"},
+                )
+                if not resp.is_success:
+                    continue
+                data = resp.json()
+                answers = data.get("Answer") or []
+                found: list[str] = []
+                ttl_val: int | None = None
+                for ans in answers:
+                    if not isinstance(ans, dict) or int(ans.get("type", 0)) != 1:
+                        continue
+                    addr_str = str(ans.get("data", "")).strip()
+                    try:
+                        ipaddress.IPv4Address(addr_str)
+                    except ValueError:
+                        continue
+                    if addr_str not in found:
+                        found.append(addr_str)
+                    raw_ttl = ans.get("TTL")
+                    if isinstance(raw_ttl, int) and raw_ttl >= 0:
+                        ttl_val = raw_ttl if ttl_val is None else min(ttl_val, raw_ttl)
+                if found:
+                    ips = sorted(found)
+                    min_ttl = ttl_val
+                    return ips, min_ttl
+            except (httpx.HTTPError, ValueError, TypeError):
+                continue
+    return ips, min_ttl
+
+
+def wait_a_propagation(
+    hostname: str,
+    expected_ip: str,
+    *,
+    timeout: float = 15.0,
+    interval: float = 1.5,
+) -> bool:
+    """Poll public DoH (without touching local DNS cache) until A record resolves to `expected_ip`."""
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        ips, _ttl = query_doh_a_records(hostname, timeout=3.0)
+        if expected_ip in ips:
+            return True
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            break
+        time.sleep(min(interval, remaining))
+    return False
+
+
+def diagnose_dns(
+    hostname: str,
+    expected_ip: str,
+    *,
+    query_doh: bool = True,
+) -> dict[str, object]:
+    """Check whether local DNS resolves `hostname` to `expected_ip` and diagnose cache vs remote lag."""
+    local_ok, local_ips = verify_dns_resolution(hostname, expected_ip)
+    if local_ok:
+        return {
+            "ok": True,
+            "status": "ok",
+            "hostname": hostname,
+            "expected_ip": expected_ip,
+            "local_ips": local_ips,
+            "doh_ips": [],
+            "doh_ttl": None,
+            "detail": f"{hostname} → {expected_ip}",
+        }
+    doh_ips: list[str] = []
+    doh_ttl: int | None = None
+    if query_doh:
+        doh_ips, doh_ttl = query_doh_a_records(hostname)
+    if expected_ip in doh_ips:
+        status = "local_cache_stale"
+        seen = "、".join(local_ips) if local_ips else "无"
+        detail = (
+            f"云端 DNS 已更新为 {expected_ip}，但本机仍解析到旧 IP（{seen}）；"
+            "多为路由器/系统或代理 DNS 缓存未过期，可刷新缓存或稍候"
+        )
+    elif doh_ips:
+        status = "remote_stale"
+        seen = "、".join(local_ips or doh_ips)
+        ttl_hint = (
+            f"（公共 DNS 缓存剩余约 {doh_ttl} 秒）" if doh_ttl is not None else ""
+        )
+        detail = (
+            f"{hostname} 当前解析为 {seen}，与本机 {expected_ip} 不一致{ttl_hint}；"
+            "请运行 bugpilot domain sync-dns 同步并等待缓存过期"
+        )
+    else:
+        status = "unresolved"
+        detail = (
+            f"{hostname} 暂未解析到 {expected_ip}；"
+            "请确认已完成同步，如持续无解析请检查路由器是否开启「DNS 重绑定保护」"
+        )
+    return {
+        "ok": False,
+        "status": status,
+        "hostname": hostname,
+        "expected_ip": expected_ip,
+        "local_ips": local_ips,
+        "doh_ips": doh_ips,
+        "doh_ttl": doh_ttl,
+        "detail": detail,
+    }
 
 
 def _reload_managed_caddy(home: Path) -> bool:
@@ -1135,17 +1642,260 @@ def _persist_domain_setting(hostname: str) -> None:
         pass
 
 
+def _load_ephemeral_records(state: dict) -> list[dict[str, object]]:
+    raw = state.get("ephemeral_records")
+    if not isinstance(raw, list):
+        return []
+    out: list[dict[str, object]] = []
+    for item in raw:
+        if not isinstance(item, dict):
+            continue
+        host = str(item.get("host", "")).strip().lower()
+        ip = str(item.get("ip", "")).strip()
+        if not host or not ip:
+            continue
+        out.append(
+            {
+                "host": host,
+                "ip": ip,
+                "seq": int(item.get("seq") or 0),
+                "created_at": int(item.get("created_at") or 0),
+                "last_used_at": int(item.get("last_used_at") or 0),
+            }
+        )
+    return out
+
+
+def _allocate_ephemeral_host(
+    cfg: DomainConfig,
+    target_ip: str,
+    state: dict,
+    *,
+    force_new: bool = False,
+) -> tuple[str, int, list[dict[str, object]]]:
+    """Reuse an existing ephemeral `lanN.<base>` for `target_ip` unless `force_new`, else bump seq."""
+    now_ts = int(time.time())
+    records = _load_ephemeral_records(state)
+    seq = int(state.get("lan_seq") or 0)
+    prefix = normalize_fallback_prefix(cfg.fallback_prefix)
+    suffix = f".{cfg.hostname}"
+    if not force_new:
+        for item in reversed(records):
+            if item["ip"] == target_ip and str(item["host"]).endswith(suffix):
+                item["last_used_at"] = now_ts
+                return str(item["host"]), seq, records
+    seq += 1
+    host = f"{prefix}{seq}.{cfg.hostname}"
+    records.append(
+        {
+            "host": host,
+            "ip": target_ip,
+            "seq": seq,
+            "created_at": now_ts,
+            "last_used_at": now_ts,
+        }
+    )
+    return host, seq, records
+
+
+def _cleanup_ephemeral_records(
+    dns: DnsProvider,
+    zone_name: str,
+    zone_id: str,
+    records: list[dict[str, object]],
+    *,
+    keep_host: str,
+) -> tuple[list[dict[str, object]], list[str]]:
+    """Keep the active host plus recent ephemeral hosts and delete stale ones from DNS."""
+    now_ts = int(time.time())
+    records_sorted = sorted(
+        records,
+        key=lambda item: (
+            item["host"] == keep_host,
+            int(item.get("last_used_at") or 0),
+            int(item.get("seq") or 0),
+        ),
+        reverse=True,
+    )
+    kept: list[dict[str, object]] = []
+    removed: list[str] = []
+    for item in records_sorted:
+        host = str(item["host"])
+        age = now_ts - int(item.get("last_used_at") or item.get("created_at") or now_ts)
+        if host == keep_host or (
+            len(kept) < EPHEMERAL_KEEP_COUNT and age <= EPHEMERAL_MAX_AGE_SECONDS
+        ):
+            kept.append(item)
+            continue
+        try:
+            dns.delete_a_record(zone_name, zone_id, host)
+            removed.append(host)
+        except Exception:
+            # Keep track so a future tick can retry cleanup if provider failed transiently.
+            kept.append(item)
+    return kept, removed
+
+
+def _sync_records_locked(
+    cfg: DomainConfig,
+    dns: DnsProvider,
+    zone_name: str,
+    zone_id: str,
+    target_ip: str,
+    *,
+    base: Path,
+    use_wildcard: bool,
+    gateway_mac: str = "",
+    check_local_cache: bool = True,
+    wait_a: Callable[[str, str], bool] | None = None,
+) -> SyncResult:
+    """Sync alias / ephemeral A records according to `cfg` while holding `domain.lock`."""
+    state = load_state(base)
+    raw_alias_ips = state.get("alias_ips")
+    alias_ips: dict[str, str] = (
+        {str(k): str(v) for k, v in raw_alias_ips.items()}
+        if isinstance(raw_alias_ips, dict)
+        else {}
+    )
+    records = _load_ephemeral_records(state)
+    lan_seq = int(state.get("lan_seq") or 0)
+    matched = (
+        match_alias(cfg, target_ip, gateway_mac=gateway_mac) if use_wildcard else None
+    )
+
+    alias_hostname = ""
+    ephemeral_hostname = ""
+    used_ephemeral = False
+    alias_changed = False
+    pending_alias = ""
+
+    if not use_wildcard:
+        prev_remote = dns.upsert_a_record(zone_name, zone_id, cfg.hostname, target_ip)
+        active = cfg.hostname
+        if wait_a is not None and prev_remote != target_ip:
+            wait_a(active, target_ip)
+    elif matched is not None:
+        _cidr, alias_label = matched
+        alias_hostname = f"{alias_label}.{cfg.hostname}"
+        prev_remote = dns.upsert_a_record(zone_name, zone_id, alias_hostname, target_ip)
+        prev_recorded = alias_ips.get(alias_label, "")
+        newly_created = prev_remote == "" and not prev_recorded
+        alias_changed = bool(
+            (prev_recorded and prev_recorded != target_ip)
+            or (prev_remote and prev_remote != target_ip)
+        )
+        local_stale = False
+        if newly_created:
+            # Never query local system DNS immediately after creating a brand-new record,
+            # or we would poison the local/proxy resolver with a 600s NXDOMAIN negative cache.
+            if wait_a is not None:
+                wait_a(alias_hostname, target_ip)
+        elif check_local_cache and not alias_changed:
+            local_ok, _local_ips = verify_dns_resolution(alias_hostname, target_ip)
+            local_stale = not local_ok
+        if alias_changed or local_stale:
+            ephemeral_hostname, lan_seq, records = _allocate_ephemeral_host(
+                cfg, target_ip, state, force_new=alias_changed
+            )
+            prev_eph = dns.upsert_a_record(
+                zone_name, zone_id, ephemeral_hostname, target_ip
+            )
+            if wait_a is not None and prev_eph != target_ip:
+                wait_a(ephemeral_hostname, target_ip)
+            active = ephemeral_hostname
+            used_ephemeral = True
+            pending_alias = alias_hostname
+        else:
+            active = alias_hostname
+        alias_ips[alias_label] = target_ip
+    elif cfg.aliases:
+        # Unknown Wi-Fi while aliases are configured: never overwrite office/home aliases.
+        ephemeral_hostname, lan_seq, records = _allocate_ephemeral_host(
+            cfg, target_ip, state, force_new=False
+        )
+        prev_eph = dns.upsert_a_record(
+            zone_name, zone_id, ephemeral_hostname, target_ip
+        )
+        if wait_a is not None and prev_eph != target_ip:
+            wait_a(ephemeral_hostname, target_ip)
+        active = ephemeral_hostname
+        used_ephemeral = True
+    else:
+        # Wildcard enabled with no explicit aliases: sync base host and use lanN on IP change/stale cache.
+        prev_remote = dns.upsert_a_record(zone_name, zone_id, cfg.hostname, target_ip)
+        prev_recorded = str(state.get("last_ip", "")).strip()
+        newly_created = prev_remote == "" and not prev_recorded
+        alias_changed = bool(
+            (prev_recorded and prev_recorded != target_ip)
+            or (prev_remote and prev_remote != target_ip)
+        )
+        local_stale = False
+        if newly_created:
+            if wait_a is not None:
+                wait_a(cfg.hostname, target_ip)
+        elif check_local_cache and not alias_changed:
+            local_ok, _local_ips = verify_dns_resolution(cfg.hostname, target_ip)
+            local_stale = not local_ok
+        if alias_changed or local_stale:
+            ephemeral_hostname, lan_seq, records = _allocate_ephemeral_host(
+                cfg, target_ip, state, force_new=alias_changed
+            )
+            prev_eph = dns.upsert_a_record(
+                zone_name, zone_id, ephemeral_hostname, target_ip
+            )
+            if wait_a is not None and prev_eph != target_ip:
+                wait_a(ephemeral_hostname, target_ip)
+            active = ephemeral_hostname
+            used_ephemeral = True
+            pending_alias = cfg.hostname
+        else:
+            active = cfg.hostname
+
+    kept_records, cleaned = _cleanup_ephemeral_records(
+        dns, zone_name, zone_id, records, keep_host=ephemeral_hostname
+    )
+    save_state(
+        {
+            "hostname": cfg.hostname,
+            "wildcard": use_wildcard,
+            "active_hostname": active,
+            "pending_alias": pending_alias,
+            "alias_ips": alias_ips,
+            "lan_seq": lan_seq,
+            "ephemeral_records": kept_records,
+            "last_ip": target_ip,
+            "last_gateway_mac": gateway_mac,
+            "last_error": "",
+        },
+        base,
+    )
+    _persist_domain_setting(active)
+    return SyncResult(
+        ip=target_ip,
+        active_hostname=active,
+        base_hostname=cfg.hostname,
+        alias_hostname=alias_hostname,
+        ephemeral_hostname=ephemeral_hostname,
+        used_ephemeral=used_ephemeral,
+        alias_changed=alias_changed,
+        cleaned_hosts=tuple(cleaned),
+        gateway_mac=gateway_mac,
+    )
+
+
 def setup_domain(
     cfg: DomainConfig,
     *,
     lan_ip: str | None = None,
+    gateway_mac: str | None = None,
     home: Path | None = None,
     provider: DnsProvider | None = None,
     directory_url: str = LETSENCRYPT_DIRECTORY,
     wait_dns: Callable[[str, str], bool] = wait_txt_propagation,
     reload_caddy: bool = True,
+    check_local_cache: bool = True,
 ) -> CertInfo:
-    """Validate DNS provider, upsert A record to private LAN IP, issue cert via ACME DNS-01."""
+    """Validate DNS provider, issue cert via ACME DNS-01 (wildcard-capable), and sync LAN A records."""
     base = home or db.home()
     hostname = normalize_hostname(cfg.hostname)
     ip = (lan_ip or db.lan_ip()).strip()
@@ -1183,8 +1933,10 @@ def setup_domain(
             access_key_secret=cfg.access_key_secret,
             api_token=cfg.api_token,
             acme_email=cfg.acme_email,
+            wildcard=cfg.wildcard,
+            aliases=cfg.aliases,
+            fallback_prefix=normalize_fallback_prefix(cfg.fallback_prefix),
         )
-        dns.upsert_a_record(zone_name, zone_id, hostname, ip)
         acct_key = _load_or_create_account_key(account_key_path(base))
         with AcmeClient(acct_key, directory_url=directory_url) as acme:
             fullchain_pem, privkey_pem = acme.issue_dns01(
@@ -1193,24 +1945,51 @@ def setup_domain(
                 zone_name=zone_name,
                 zone_id=zone_id,
                 email=final_cfg.acme_email,
+                wildcard=final_cfg.wildcard,
                 wait_dns=wait_dns,
             )
         save_config(final_cfg, base)
         _atomic_write(privkey_path(base), privkey_pem, 0o600)
         _atomic_write(fullchain_path(base), fullchain_pem, 0o644)
-        save_state(
-            {
-                "hostname": hostname,
-                "provider": final_cfg.provider,
-                "zone_name": zone_name,
-                "last_ip": ip,
-                "last_renew_at": db.now(),
-                "last_attempt_at": int(time.time()),
-                "last_error": "",
-            },
-            base,
+        # Reset base metadata when base hostname changes so stale aliases/ephemerals from another domain are cleared.
+        prev_state = load_state(base)
+        reset_patch: dict[str, object] = {
+            "hostname": hostname,
+            "provider": final_cfg.provider,
+            "zone_name": zone_name,
+            "wildcard": final_cfg.wildcard,
+            "last_renew_at": db.now(),
+            "last_attempt_at": int(time.time()),
+            "last_error": "",
+        }
+        if str(prev_state.get("hostname", "")).strip().lower() != hostname:
+            reset_patch.update(
+                {
+                    "active_hostname": hostname,
+                    "pending_alias": "",
+                    "alias_ips": {},
+                    "lan_seq": 0,
+                    "ephemeral_records": [],
+                    "last_ip": "",
+                }
+            )
+        save_state(reset_patch, base)
+        resolved_gw_mac = gateway_mac or ""
+        if gateway_mac is None and provider is None:
+            ident = detect_live_network(ip)
+            resolved_gw_mac = ident.gateway_mac if ident else ""
+        _sync_records_locked(
+            final_cfg,
+            dns,
+            zone_name,
+            zone_id,
+            ip,
+            base=base,
+            use_wildcard=final_cfg.wildcard,
+            gateway_mac=resolved_gw_mac,
+            check_local_cache=check_local_cache,
+            wait_a=wait_a_propagation if provider is None else None,
         )
-        _persist_domain_setting(hostname)
     info = inspect_cert(base)
     if info is None or not info.valid:
         raise DomainError("新签发的证书未通过本地完整性校验")
@@ -1249,6 +2028,7 @@ def renew_domain(
                     zone_name=zone_name,
                     zone_id=zone_id,
                     email=cfg.acme_email,
+                    wildcard=cfg.wildcard,
                     wait_dns=wait_dns,
                 )
         except Exception as exc:
@@ -1261,6 +2041,7 @@ def renew_domain(
                 "hostname": cfg.hostname,
                 "provider": cfg.provider,
                 "zone_name": zone_name,
+                "wildcard": cfg.wildcard,
                 "last_renew_at": db.now(),
                 "last_attempt_at": int(time.time()),
                 "last_error": "",
@@ -1275,13 +2056,15 @@ def renew_domain(
     return info
 
 
-def sync_dns(
+def sync_dns_detail(
     ip: str | None = None,
     *,
+    gateway_mac: str | None = None,
     home: Path | None = None,
     provider: DnsProvider | None = None,
-) -> str:
-    """Update the configured LAN domain A record to `ip` (or current private LAN IPv4)."""
+    check_local_cache: bool = True,
+) -> SyncResult:
+    """Update the configured LAN domain (alias / ephemeral lanN / base) A record for `ip`."""
     base = home or db.home()
     cfg = load_config(base)
     if cfg is None:
@@ -1292,6 +2075,12 @@ def sync_dns(
     addr = ipaddress.ip_address(target_ip)
     if addr.version != 4 or not any(addr in net for net in db.PRIVATE_LAN):
         raise DomainError(f"无效的私有 IPv4：{target_ip}")
+    info = inspect_cert(base)
+    use_wildcard = bool(cfg.wildcard and (info is None or info.wildcard))
+    resolved_gw_mac = gateway_mac or ""
+    if gateway_mac is None and provider is None:
+        ident = detect_live_network(target_ip)
+        resolved_gw_mac = ident.gateway_mac if ident else ""
     dns = provider or provider_for(cfg)
     with _lock_path(base).open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
@@ -1299,9 +2088,152 @@ def sync_dns(
         zone_id = cfg.zone_id
         if not zone_name or (cfg.provider == "cloudflare" and not zone_id):
             zone_name, zone_id = dns.resolve_zone(cfg.hostname)
-        dns.upsert_a_record(zone_name, zone_id, cfg.hostname, target_ip)
-        save_state({"last_ip": target_ip, "last_error": ""}, base)
-    return target_ip
+        return _sync_records_locked(
+            cfg,
+            dns,
+            zone_name,
+            zone_id,
+            target_ip,
+            base=base,
+            use_wildcard=use_wildcard,
+            gateway_mac=resolved_gw_mac,
+            check_local_cache=check_local_cache,
+            wait_a=wait_a_propagation if provider is None else None,
+        )
+
+
+def sync_dns(
+    ip: str | None = None,
+    *,
+    gateway_mac: str | None = None,
+    home: Path | None = None,
+    provider: DnsProvider | None = None,
+) -> str:
+    """Update the configured LAN domain A record to `ip` (or current private LAN IPv4)."""
+    return sync_dns_detail(ip, gateway_mac=gateway_mac, home=home, provider=provider).ip
+
+
+def set_alias(
+    alias: str,
+    cidr: str | None = None,
+    *,
+    gateway_mac: str | None = None,
+    home: Path | None = None,
+    provider: DnsProvider | None = None,
+    sync_now: bool = True,
+) -> tuple[str, str, SyncResult | None]:
+    """Bind current router gateway MAC (preferred) or a private CIDR to a subdomain alias."""
+    base = home or db.home()
+    cfg = load_config(base)
+    if cfg is None:
+        raise DomainError("尚未配置局域网自有域名，请先运行 bugpilot domain set")
+    info = inspect_cert(base)
+    if not cfg.wildcard or (info is not None and not info.wildcard):
+        raise DomainError(
+            "当前证书不是通配符证书，无法使用子域别名；请先重新运行 bugpilot domain set 签发通配符证书"
+        )
+    live_ident = (
+        detect_live_network(db.lan_ip())
+        if (cidr is None and gateway_mac is None and provider is None)
+        else None
+    )
+    if gateway_mac:
+        target_key = normalize_gateway_mac(gateway_mac)
+    elif cidr:
+        target_key = normalize_alias_key(cidr)
+    elif live_ident and live_ident.gateway_mac:
+        target_key = live_ident.gateway_mac
+    else:
+        target_key = normalize_cidr(db.lan_ip())
+    label = normalize_alias(alias, fallback_prefix=cfg.fallback_prefix)
+    updated = dict(cfg.aliases)
+    # One alias label maps to one network key to avoid two routers overwriting the same subdomain.
+    for existing_key, existing_label in list(updated.items()):
+        if existing_label == label and existing_key != target_key:
+            del updated[existing_key]
+    updated[target_key] = label
+    new_cfg = DomainConfig(
+        provider=cfg.provider,
+        hostname=cfg.hostname,
+        zone_name=cfg.zone_name,
+        zone_id=cfg.zone_id,
+        access_key_id=cfg.access_key_id,
+        access_key_secret=cfg.access_key_secret,
+        api_token=cfg.api_token,
+        acme_email=cfg.acme_email,
+        wildcard=cfg.wildcard,
+        aliases=tuple(sorted(updated.items())),
+        fallback_prefix=cfg.fallback_prefix,
+    )
+    with _lock_path(base).open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        save_config(new_cfg, base)
+    sync_res: SyncResult | None = None
+    active_ip = (live_ident.ip if live_ident else "") or db.lan_ip()
+    active_gw = (
+        normalize_gateway_mac(gateway_mac)
+        if gateway_mac
+        else (live_ident.gateway_mac if live_ident else "")
+    )
+    if sync_now and active_ip:
+        matched = match_alias(new_cfg, active_ip, gateway_mac=active_gw)
+        if matched and matched[0] == target_key:
+            sync_res = sync_dns_detail(
+                active_ip,
+                gateway_mac=active_gw,
+                home=base,
+                provider=provider,
+            )
+    return target_key, f"{label}.{cfg.hostname}", sync_res
+
+
+def remove_alias(
+    target: str,
+    *,
+    home: Path | None = None,
+) -> tuple[str, str] | None:
+    """Remove an alias mapping by alias label (e.g. `home`), gateway MAC, or CIDR."""
+    base = home or db.home()
+    cfg = load_config(base)
+    if cfg is None:
+        raise DomainError("尚未配置局域网自有域名")
+    clean = target.strip().lower().strip(".")
+    clean_gw = ""
+    if is_gateway_key(clean):
+        try:
+            clean_gw = normalize_gateway_mac(clean)
+        except DomainError:
+            clean_gw = ""
+    updated = dict(cfg.aliases)
+    removed_pair: tuple[str, str] | None = None
+    for existing_key, existing_label in list(updated.items()):
+        fqdn = f"{existing_label}.{cfg.hostname}"
+        candidates = {existing_label, fqdn, existing_key.lower()}
+        if clean_gw:
+            candidates.add(clean_gw)
+        if clean in candidates or (clean_gw and existing_key.lower() == clean_gw):
+            removed_pair = (existing_key, existing_label)
+            del updated[existing_key]
+            break
+    if removed_pair is None:
+        return None
+    new_cfg = DomainConfig(
+        provider=cfg.provider,
+        hostname=cfg.hostname,
+        zone_name=cfg.zone_name,
+        zone_id=cfg.zone_id,
+        access_key_id=cfg.access_key_id,
+        access_key_secret=cfg.access_key_secret,
+        api_token=cfg.api_token,
+        acme_email=cfg.acme_email,
+        wildcard=cfg.wildcard,
+        aliases=tuple(sorted(updated.items())),
+        fallback_prefix=cfg.fallback_prefix,
+    )
+    with _lock_path(base).open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        save_config(new_cfg, base)
+    return removed_pair
 
 
 def remove_domain(*, home: Path | None = None, reload_caddy: bool = True) -> bool:
@@ -1333,7 +2265,7 @@ def maintain_if_needed(
     wait_dns: Callable[[str, str], bool] = wait_txt_propagation,
     reload_caddy: bool = True,
 ) -> dict[str, bool]:
-    """Scheduled lightweight tick: renew cert if <=30 days left (with 6h backoff) & sync drifted LAN IP."""
+    """Scheduled lightweight tick: renew cert if <=30 days left (with 6h backoff), sync IP & promote pending alias."""
     base = home or db.home()
     if not os.path.lexists(config_path(base)):
         return {"renewed": False, "dns_synced": False}
@@ -1349,12 +2281,39 @@ def maintain_if_needed(
     renewed = False
 
     current_ip = db.lan_ip()
-    if current_ip and state.get("last_ip") != current_ip:
+    current_gw = ""
+    if current_ip and provider is None:
+        ident = detect_live_network(current_ip)
+        current_gw = ident.gateway_mac if ident else ""
+    router_changed = bool(
+        current_gw and current_gw != str(state.get("last_gateway_mac", "")).strip()
+    )
+    if current_ip and (state.get("last_ip") != current_ip or router_changed):
         try:
-            sync_dns(current_ip, home=base, provider=provider)
+            sync_dns_detail(
+                current_ip,
+                gateway_mac=current_gw if provider is None else None,
+                home=base,
+                provider=provider,
+            )
             dns_synced = True
+            state = load_state(base)
         except Exception as exc:
             save_state({"last_error": f"同步 DNS 失败：{exc}"[:300]}, base)
+    elif current_ip:
+        # If we temporarily switched to a zero-cache lanN while an alias's old TTL expired,
+        # promote back to the friendly alias once local resolution confirms the new IP.
+        pending_alias = str(state.get("pending_alias", "")).strip().lower()
+        if pending_alias:
+            ok_now, _ = verify_dns_resolution(pending_alias, current_ip)
+            if ok_now:
+                with _lock_path(base).open("a") as lock:
+                    fcntl.flock(lock, fcntl.LOCK_EX)
+                    save_state(
+                        {"active_hostname": pending_alias, "pending_alias": ""},
+                        base,
+                    )
+                    _persist_domain_setting(pending_alias)
 
     if needs_renewal(base):
         last_attempt = int(state.get("last_attempt_at") or 0)
@@ -1387,14 +2346,41 @@ def status_summary(home: Path | None = None) -> dict[str, object]:
     info = inspect_cert(base)
     state = load_state(base)
     ip = db.lan_ip()
+    active = active_hostname(base) or cfg.hostname
+    live_gw = str(state.get("last_gateway_mac", "")).strip()
+    matched = match_alias(cfg, ip, gateway_mac=live_gw) if ip else None
+    ephemeral_records = _load_ephemeral_records(state)
     return {
         "configured": True,
         "provider": cfg.provider,
         "hostname": cfg.hostname,
+        "active_hostname": active,
+        "wildcard": bool(info.wildcard if info else cfg.wildcard),
         "zone_name": cfg.zone_name,
-        "url": f"https://{cfg.hostname}:{db.lan_port()}",
+        "url": f"https://{active}:{db.lan_port()}",
         "lan_ip": ip,
         "last_ip": state.get("last_ip", ""),
+        "gateway_mac": live_gw,
+        "aliases": [
+            {
+                "key": key,
+                "kind": "gateway" if is_gateway_key(key) else "cidr",
+                "cidr": key,
+                "alias": label,
+                "hostname": f"{label}.{cfg.hostname}",
+                "last_ip": (
+                    (state.get("alias_ips") or {}).get(label, "")
+                    if isinstance(state.get("alias_ips"), dict)
+                    else ""
+                ),
+            }
+            for key, label in cfg.aliases
+        ],
+        "matched_alias": f"{matched[1]}.{cfg.hostname}" if matched else "",
+        "pending_alias": str(state.get("pending_alias", "")).strip().lower(),
+        "fallback_prefix": cfg.fallback_prefix,
+        "lan_seq": int(state.get("lan_seq") or 0),
+        "ephemeral_hosts": [str(item["host"]) for item in ephemeral_records],
         "cert_ready": bool(info and info.valid),
         "issuer": info.issuer if info else "",
         "not_before": info.not_before if info else "",
@@ -1414,8 +2400,9 @@ def add_caddy_domain_block(
     lan_ip: str,
     cert_file: Path,
     key_file: Path,
+    wildcard: bool = False,
 ) -> str:
-    """Append a trusted-cert site block for `https://{domain_host}:{port}` mirroring the LAN block."""
+    """Append a trusted-cert site block for `https://{domain_host}:{port}` (and `*.` when wildcard)."""
     # Extract the body of the existing `https://{lan_ip}:{port}, https://127.0.0.1:{port} { ... }` block.
     marker = f"https://{lan_ip}:{port}, https://127.0.0.1:{port} {{\n"
     idx = base_caddyfile.find(marker)
@@ -1429,4 +2416,9 @@ def add_caddy_domain_block(
     domain_tail = tail.replace(
         "\ttls internal\n", f'\ttls "{safe_cert}" "{safe_key}"\n', 1
     )
-    return base_caddyfile + f"https://{domain_host}:{port} {{\n" + domain_tail
+    sites = (
+        f"https://{domain_host}:{port}, https://*.{domain_host}:{port}"
+        if wildcard
+        else f"https://{domain_host}:{port}"
+    )
+    return base_caddyfile + f"{sites} {{\n" + domain_tail

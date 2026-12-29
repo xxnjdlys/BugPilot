@@ -147,13 +147,22 @@ security add-trusted-cert -r trustRoot -p ssl -k "$HOME/Library/Keychains/login.
 
 ### 可选：自有局域网域名真证书
 
-如果团队拥有托管在 **阿里云 DNS（Alidns）** 或 **Cloudflare DNS** 的自有域名，可以让 BugPilot 通过 ACME **DNS-01** 自动签发 **Let's Encrypt** 公共受信任 HTTPS 证书，并将该域名 A 记录指向这台 Mac 的私有局域网 IPv4（例如 `bugpilotlan.example.com → 192.168.1.20`）。配置后，同一局域网内的 iPhone、Android、电脑与微信扫一扫均**无需安装任何自签根证书**即可免告警访问与无线直装。
+如果团队拥有托管在 **阿里云 DNS（Alidns）** 或 **Cloudflare DNS** 的自有域名，可以让 BugPilot 通过 ACME **DNS-01** 自动签发 **Let's Encrypt** 公共受信任通配符 HTTPS 证书（同时覆盖 `<域名>` 与 `*.<域名>`），并按局域网网段自动维护独立别名（如公司 `office.<域名>`、家里 `home.<域名>`）与零缓存递增代号（`lan1.<域名>`、`lan2.<域名>`…）。配置后，同一局域网内的 iPhone、Android、电脑与微信扫一扫均**无需安装任何自签根证书**即可免告警访问与无线直装，且公司与家庭 Wi-Fi 来回切换互不污染缓存。
 
 ```sh
-# 交互向导配置（隐藏输入最小权限 DNS 凭据，自动签发证书、重载 Caddy 并自检解析）
+# 交互向导配置（隐藏输入最小权限 DNS 凭据，默认签发通配符真证书、重载 Caddy 并自检解析）
 bugpilot domain set
 
-# 查看证书状态与剩余有效期 / 手动续期 / 手动同步 A 记录 / 移除并切回自签根证书
+# 切换新 Wi-Fi 后直接运行 restart：首次遇到新路由器自动弹窗一键绑定 office / home 或临时 lanN（按路由器网关 MAC 精确识别，两地同网段如 192.168.31.* 也能区分）
+bugpilot restart
+bugpilot restart --alias office
+
+# 也可手动查看或增删路由器/网段别名映射
+bugpilot domain alias list
+bugpilot domain alias set home
+bugpilot domain alias remove home
+
+# 查看证书状态与生效入口 / 手动续期 / 手动同步 A 记录 / 移除并切回自签根证书
 bugpilot domain show
 bugpilot domain renew
 bugpilot domain sync-dns
@@ -163,7 +172,10 @@ bugpilot domain remove
 - **最小权限凭据**（仅保存在本机 0600 权限的 `domain.toml`，绝不写入业务仓库）：
   - **阿里云 DNS**：使用仅授予该单域名 `alidns` 记录读写权限的 RAM 子账号 AccessKey（勿用主账号密钥）。
   - **Cloudflare DNS**：使用仅授予目标域名 `Zone → DNS → Edit` 单一权限的 API Token（自动设灰云 DNS-Only）。
-- **自动维护**：证书到期前 30 天内由后台定时任务静默续期并重载 Caddy；Mac 切换 Wi-Fi 或 DHCP 换址触发局域网自动重绑时，会自动执行 `bugpilot domain sync-dns` 同步新的私有 IPv4（解析生效受对应 DNS 服务商的记录 TTL 与客户端本地缓存影响）。
+- **防 DNS 缓存与自动维护**：
+  - 证书到期前 30 天内由后台定时任务静默续期并重载 Caddy；
+  - `bugpilot start`、`bugpilot restart` 与局域网自动重绑都会对齐云端 A 记录，且 `bugpilot doctor` 会真实核对本机 DNS 解析结果与当前私网 IP；
+  - 同一常用网段下若 DHCP 换了新 IP 或命中旧 DNS 缓存，BugPilot 在同步别名的同时会自动递增一个全新零缓存入口（`lan1`、`lan2`…）供二维码、通知与本机立即使用，待旧缓存过期后自动切回常用别名并清理过期代号；同基域各子域之间共享局域网登录态，切换无需重新输邀请码。
 - **路由器 DNS 重绑定保护**：若签发成功但局域网内设备长时间解析不到私有 IP，通常是路由器开启了「DNS 重绑定保护（DNS Rebind Protection）」，请在路由器白名单中放行该域名或调整为局域网 DNS 解析。
 
 ### 局域网连通性排查

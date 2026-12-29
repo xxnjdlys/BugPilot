@@ -12,7 +12,7 @@ from collections.abc import Iterator
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Annotated
-from urllib.parse import quote
+from urllib.parse import quote, urlparse
 
 from fastapi import (
     APIRouter,
@@ -185,6 +185,7 @@ def login(data: Login, request: Request, response: Response) -> User:
             "INSERT INTO sessions VALUES(?,?,?,?)",
             (db.digest(token), user.id, entry, int(time.time()) + lifetime),
         )
+    cookie_domain = security.session_cookie_domain(request)
     response.set_cookie(
         security.session_cookie(),
         token,
@@ -193,6 +194,7 @@ def login(data: Login, request: Request, response: Response) -> User:
         samesite="lax",
         secure=entry == "external"
         or request.url.hostname not in {"localhost", "127.0.0.1", "::1"},
+        domain=cookie_domain,
     )
     return user
 
@@ -206,6 +208,9 @@ def logout(request: Request, response: Response) -> None:
             (db.digest(request.cookies.get(name, "")),),
         )
     response.delete_cookie(name)
+    cookie_domain = security.session_cookie_domain(request)
+    if cookie_domain:
+        response.delete_cookie(name, domain=cookie_domain)
 
 
 def _is_loopback_request(request: Request) -> bool:
@@ -2292,7 +2297,9 @@ def _lan_install_base(request: Request) -> tuple[str, bool]:
             and hostname not in {"", "127.0.0.1", "localhost", "::1"}
             and re.fullmatch(r"[A-Za-z0-9.-]+(?::\d{1,5})?", netloc)
         ):
-            return f"https://{netloc}", bool(custom and hostname == custom.lower())
+            from . import domain
+
+            return f"https://{netloc}", domain.is_trusted_host(hostname)
     raise HTTPException(409, "当前服务仅绑定本机回环地址，暂不支持局域网手机扫码直装")
 
 
@@ -2709,15 +2716,11 @@ def create_app(entry: str = "lan", *, warm_agents: bool = False) -> FastAPI:
             https_base = _ota_https_base(request)
         except HTTPException:
             https_base = db.lan_url()
-        custom = db.active_lan_domain().lower()
+        from . import domain
+
         req_host = (request.url.hostname or "").lower()
-        trusted = bool(
-            custom
-            and (
-                req_host == custom
-                or https_base.lower().startswith(f"https://{custom}:")
-            )
-        )
+        base_host = (urlparse(https_base).hostname or "").lower()
+        trusted = domain.is_trusted_host(req_host) or domain.is_trusted_host(base_host)
         return Response(
             install_page.render_install_html(
                 pkg,

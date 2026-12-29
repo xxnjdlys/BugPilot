@@ -45,6 +45,8 @@ def access_email(config: Cloudflare, token: str) -> str:
 
 
 def lan_hostname(host: str) -> bool:
+    from . import domain
+
     allowed = {"localhost", db.lan_host().lower()}
     env_host = os.getenv("BUGPILOT_LAN_HOST", "").strip().lower()
     if env_host:
@@ -52,12 +54,29 @@ def lan_hostname(host: str) -> bool:
     custom = db.active_lan_domain().lower()
     if custom:
         allowed.add(custom)
-    if host.lower() in allowed:
+    if host.lower() in allowed or domain.is_trusted_host(host):
         return True
     try:
         return ipaddress.ip_address(host).is_private
     except ValueError:
         return False
+
+
+def session_cookie_domain(request: Request) -> str | None:
+    """Share LAN login session across sibling aliases/lanN under a wildcard custom domain."""
+    if request.app.state.external:
+        return None
+    host = (request.url.hostname or "").strip().lower()
+    if not host:
+        return None
+    from . import domain
+
+    info = domain.inspect_cert()
+    if info is None or not info.valid or not info.wildcard:
+        return None
+    if domain.is_trusted_host(host):
+        return f".{info.hostname}"
+    return None
 
 
 def require_identity(request: Request, email: str, admin: bool) -> None:

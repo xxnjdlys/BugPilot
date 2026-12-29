@@ -182,7 +182,7 @@ def _current_domain_cert() -> tuple[str, int]:
         mtime = int(ready[1].stat().st_mtime_ns)
     except OSError:
         mtime = 0
-    return ready[0], mtime
+    return domain.active_hostname() or ready[0], mtime
 
 
 def _state_lan_ip(value: dict, root: Path | None = None) -> str:
@@ -691,8 +691,14 @@ def _is_lan_preview_url(url: object) -> bool:
         return False
     if re.fullmatch(r"https://[0-9.]+:\d{1,5}", url):
         return True
-    custom = db.active_lan_domain()
-    return bool(custom and re.fullmatch(rf"https://{re.escape(custom)}:\d{{1,5}}", url))
+    parsed = urlparse(url)
+    if parsed.scheme != "https" or not parsed.hostname or not parsed.port:
+        return False
+    if parsed.path not in {"", "/"} or parsed.query or parsed.fragment:
+        return False
+    from . import domain
+
+    return domain.is_trusted_host(parsed.hostname)
 
 
 def caddy_config(ip: str, public_port: int, backend_port: int) -> str:
@@ -1783,23 +1789,24 @@ class Supervisor:
                 spa=spa,
                 csp_mode=csp_mode,
             )
-            ready_domain = domain.ready_cert()
+            cert_info = domain.inspect_cert()
             domain_cert_mtime = 0
-            if ready_domain is not None:
-                d_host, d_cert, d_key = ready_domain
+            if cert_info is not None and cert_info.valid:
                 try:
-                    domain_cert_mtime = int(d_cert.stat().st_mtime_ns)
+                    domain_cert_mtime = int(cert_info.cert_path.stat().st_mtime_ns)
                 except OSError:
                     domain_cert_mtime = 0
                 cfg_text = domain.add_caddy_domain_block(
                     cfg_text,
-                    domain_host=d_host,
+                    domain_host=cert_info.hostname,
                     port=port,
                     lan_ip=ip,
-                    cert_file=d_cert,
-                    key_file=d_key,
+                    cert_file=cert_info.cert_path,
+                    key_file=cert_info.key_path,
+                    wildcard=cert_info.wildcard,
                 )
-                url = f"https://{d_host}:{port}"
+                active_host = domain.active_hostname() or cert_info.hostname
+                url = f"https://{active_host}:{port}"
             else:
                 url = f"https://{ip}:{port}"
             config_path.write_text(cfg_text)
@@ -2008,23 +2015,24 @@ class Supervisor:
             backend = _free_port()
             public = _free_port(ip)
             config = caddy_config(ip, public, backend)
-            ready_domain = domain.ready_cert()
+            cert_info = domain.inspect_cert()
             domain_cert_mtime = 0
-            if ready_domain is not None:
-                d_host, d_cert, d_key = ready_domain
+            if cert_info is not None and cert_info.valid:
                 try:
-                    domain_cert_mtime = int(d_cert.stat().st_mtime_ns)
+                    domain_cert_mtime = int(cert_info.cert_path.stat().st_mtime_ns)
                 except OSError:
                     domain_cert_mtime = 0
                 config = domain.add_caddy_domain_block(
                     config,
-                    domain_host=d_host,
+                    domain_host=cert_info.hostname,
                     port=public,
                     lan_ip=ip,
-                    cert_file=d_cert,
-                    key_file=d_key,
+                    cert_file=cert_info.cert_path,
+                    key_file=cert_info.key_path,
+                    wildcard=cert_info.wildcard,
                 )
-                url = f"https://{d_host}:{public}"
+                active_host = domain.active_hostname() or cert_info.hostname
+                url = f"https://{active_host}:{public}"
             else:
                 url = f"https://{ip}:{public}"
             (self.root / "control/Caddyfile").write_text(config)
