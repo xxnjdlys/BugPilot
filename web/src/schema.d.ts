@@ -54,6 +54,23 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/bugs": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Bug Page */
+        get: operations["bug_page_api_bugs_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/lan-cert": {
         parameters: {
             query?: never;
@@ -937,6 +954,23 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/runs/page": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Run Page */
+        get: operations["run_page_api_runs_page_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/scan-schedule": {
         parameters: {
             query?: never;
@@ -1323,6 +1357,24 @@ export interface components {
             updated_at: string;
             /** Version */
             version: string;
+        };
+        /** BugPage */
+        BugPage: {
+            /** Available */
+            available: number;
+            /** Bugs */
+            bugs: components["schemas"]["Bug"][];
+            /**
+             * Next Cursor
+             * @default
+             */
+            next_cursor?: string;
+            /** Reporters */
+            reporters: {
+                [key: string]: string;
+            };
+            /** Total */
+            total: number;
         };
         /**
          * BuildPreview
@@ -2234,6 +2286,17 @@ export interface components {
             /** Tests */
             tests: string[];
         };
+        /** RunPage */
+        RunPage: {
+            /** Next Before */
+            next_before: number | null;
+            /** Running Count */
+            running_count: number;
+            /** Runs */
+            runs: components["schemas"]["Run"][];
+            /** Total */
+            total: number;
+        };
         /** ScanSchedule */
         ScanSchedule: {
             /** Next Scan At */
@@ -2960,6 +3023,43 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content?: never;
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    bug_page_api_bugs_get: {
+        parameters: {
+            query?: {
+                project_id?: string | null;
+                status?: "" | "open" | "pending" | "fixing" | "modified" | "retest" | "closed" | "more" | "manual";
+                priority?: number | null;
+                reporter_id?: number | null;
+                q?: string;
+                limit?: number;
+                cursor?: string;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["BugPage"];
+                };
             };
             /** @description Validation Error */
             422: {
@@ -4680,6 +4780,39 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["Run"][];
+                };
+            };
+        };
+    };
+    run_page_api_runs_page_get: {
+        parameters: {
+            query?: {
+                project_id?: string | null;
+                limit?: number;
+                before?: number | null;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["RunPage"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
                 };
             };
         };

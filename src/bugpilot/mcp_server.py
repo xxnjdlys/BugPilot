@@ -44,17 +44,18 @@ from . import (
     __version__,
     attachments,
     db,
+    lists,
     operations,
     project_views,
     security,
     worker,
 )
 from .models import (
-    Bug,
     Comment,
     InstallLinkRequest,
     Platform,
     ProjectPlatform,
+    StatusFilter,
     Submission,
     Transition,
     WechatTarget,
@@ -85,22 +86,17 @@ class ListBugsArgs(_ToolInput):
         max_length=32,
         description="项目编号（如 P0001）；留空则跨当前身份可见的全部项目查询",
     )
-    status: Literal[
-        "",
-        "open",
-        "pending",
-        "fixing",
-        "modified",
-        "retest",
-        "closed",
-        "more",
-        "manual",
-    ] = Field(
+    status: StatusFilter = Field(
         default="",
         description="可选按状态筛选：open 未关闭（排除已关闭）、pending 待处理、fixing 修复中、modified 已修改、retest 待复测、closed 已关闭、more 待补充、manual 待人工确认",
     )
     limit: Annotated[int, Field(ge=1, le=100)] = Field(
         default=20, description="最多返回条数（1–100，默认 20）"
+    )
+    cursor: str = Field(
+        default="",
+        max_length=512,
+        description="续查时保持项目和状态不变，传入上一页的 next_cursor",
     )
 
 
@@ -323,7 +319,7 @@ TOOL_DEFINITIONS: tuple[tuple[str, str, type[_ToolInput]], ...] = (
     ),
     (
         "bugpilot_list_bugs",
-        "查询指定项目或跨可见项目的问题（Bug）列表，支持按状态筛选。",
+        "查询指定项目或跨可见项目的问题（Bug）列表，支持按状态筛选。有 next_cursor 时可传给 cursor 继续查询。",
         ListBugsArgs,
     ),
     (
@@ -550,32 +546,21 @@ def _execute_tool(
                 )
 
             if isinstance(parsed, ListBugsArgs):
-                if parsed.project_id:
-                    ctx.require(parsed.project_id)
-                    pids = [parsed.project_id]
-                else:
-                    pids = [r["id"] for r in ctx.visible()]
-                if not pids:
-                    return _tool_output({"total": 0, "bugs": []})
-                placeholders = ",".join("?" for _ in pids)
-                params: list[Any] = list(pids)
-                where = f"project_id IN ({placeholders})"
-                if parsed.status == "open":
-                    where += " AND status!=?"
-                    params.append("closed")
-                elif parsed.status:
-                    where += " AND status=?"
-                    params.append(parsed.status)
-                total = conn.execute(
-                    f"SELECT count(*) FROM bugs WHERE {where}", params
-                ).fetchone()[0]
-                rows = conn.execute(
-                    f"SELECT * FROM bugs WHERE {where} "
-                    "ORDER BY updated_at DESC, number DESC LIMIT ?",
-                    [*params, parsed.limit],
-                ).fetchall()
-                bugs = [Bug.model_validate(dict(r)).model_dump() for r in rows]
-                return _tool_output({"total": total, "bugs": bugs})
+                page = lists.bugs(
+                    ctx,
+                    project_id=parsed.project_id or None,
+                    status=parsed.status,
+                    limit=parsed.limit,
+                    cursor=parsed.cursor,
+                    include_reporters=False,
+                )
+                payload = {
+                    "total": page.total,
+                    "bugs": [bug.model_dump() for bug in page.bugs],
+                }
+                if page.next_cursor:
+                    payload["next_cursor"] = page.next_cursor
+                return _tool_output(payload)
 
             if isinstance(parsed, GetBugArgs):
                 return _tool_output(

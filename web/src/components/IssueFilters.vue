@@ -43,6 +43,7 @@ function clear() {
             v-model="search"
             class="input"
             type="search"
+            maxlength="12000"
             aria-label="搜索问题"
             :placeholder="
               resultCount === undefined ? '搜索编号、描述或提报人' : '搜索编号、描述、项目或成员'

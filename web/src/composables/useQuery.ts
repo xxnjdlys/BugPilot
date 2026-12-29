@@ -1,6 +1,6 @@
 import { shallowRef, toValue, watch } from 'vue'
 import type { MaybeRefOrGetter } from 'vue'
-import { errorText } from '../api'
+import { accessLost, errorText } from '../api'
 
 export function useQuery<K, T>(
   key: MaybeRefOrGetter<K>,
@@ -35,7 +35,11 @@ export function useQuery<K, T>(
         const result = await fetcher(value, controller.signal)
         if (current) data.value = result
       } catch (cause) {
-        if (current) error.value = errorText(cause)
+        if (current) {
+          // 重试会先清空错误。身份或资源已失效时，不能让上一轮的数据重新出现。
+          if (accessLost(cause)) data.value = undefined
+          error.value = errorText(cause)
+        }
       } finally {
         window.clearTimeout(timer)
         if (current) {

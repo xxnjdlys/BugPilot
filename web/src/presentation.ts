@@ -37,43 +37,14 @@ export interface MemberFilterOption {
 }
 
 export function memberFilterOptions(
-  issues: readonly Bug[],
+  reporters: Readonly<Record<string, string>>,
   currentUser?: User | null,
 ): MemberFilterOption[] {
-  const latest = new Map<
-    number,
-    { name: string; fallbackName: string; updatedAt: string; number: number }
-  >()
-  for (const bug of issues) {
-    const name = bug.reporter.trim()
-    const existing = latest.get(bug.reporter_id)
-    if (!existing) {
-      latest.set(bug.reporter_id, {
-        name,
-        fallbackName: name,
-        updatedAt: bug.updated_at,
-        number: bug.number,
-      })
-      continue
-    }
-    const isNewer =
-      bug.updated_at.localeCompare(existing.updatedAt) > 0 ||
-      (bug.updated_at === existing.updatedAt && bug.number > existing.number)
-    if (isNewer) {
-      latest.set(bug.reporter_id, {
-        name,
-        fallbackName: name || existing.fallbackName,
-        updatedAt: bug.updated_at,
-        number: bug.number,
-      })
-    } else if (!existing.fallbackName && name) {
-      existing.fallbackName = name
-    }
-  }
-  const entries = [...latest.entries()].map(([id, info]) => {
+  const entries = Object.entries(reporters).map(([key, name]) => {
+    const id = Number(key)
     const isCurrent = Boolean(currentUser && id === currentUser.id)
     const currentName = isCurrent ? (currentUser?.name.trim() ?? '') : ''
-    const baseName = currentName || info.name || info.fallbackName || `成员 #${id}`
+    const baseName = currentName || name.trim() || `成员 #${id}`
     return { id, baseName, isCurrent }
   })
   const nameCounts = new Map<string, number>()

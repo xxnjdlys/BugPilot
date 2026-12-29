@@ -24,11 +24,11 @@ import { useWorkspace } from '../stores/workspace'
 const workspace = useWorkspace()
 const router = useRouter()
 const { message, show } = useToast()
-const runs = useQuery(null, (_, signal) => checked(api.GET('/api/runs', { signal })))
-const latest = computed(() => [...(runs.data.value ?? [])].sort((a, b) => b.id - a.id).slice(0, 4))
-const runningCount = computed(
-  () => runs.data.value?.filter((run) => run.result === 'running').length ?? 0,
+const runs = useQuery(null, (_, signal) =>
+  checked(api.GET('/api/runs/page', { params: { query: { limit: 4 } }, signal })),
 )
+const latest = computed(() => runs.data.value?.runs ?? [])
+const runningCount = computed(() => runs.data.value?.running_count ?? 0)
 function refreshProjects(silent = false) {
   if (!workspace.projectsFetching) void workspace.loadProjects({ silent })
 }

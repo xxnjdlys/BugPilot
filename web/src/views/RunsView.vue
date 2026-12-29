@@ -1,26 +1,34 @@
 <script setup lang="ts">
 import { History, RefreshCw } from 'lucide-vue-next'
-import { computed, shallowRef } from 'vue'
+import { computed, shallowRef, watch } from 'vue'
 import { api, checked } from '../api'
 import type { Project } from '../api'
 import AsyncState from '../components/AsyncState.vue'
+import ListPager from '../components/ListPager.vue'
 import RunRecord from '../components/RunRecord.vue'
+import { useCursor } from '../composables/useCursor'
 import { useQuery } from '../composables/useQuery'
 import { useWorkspace } from '../stores/workspace'
 
 const props = defineProps<{ project?: Project }>()
 const workspace = useWorkspace()
 const filter = shallowRef('')
-const runs = useQuery(null, (_, signal) => checked(api.GET('/api/runs', { signal })))
 const projects = computed(
   () => new Map(workspace.projects.map((project) => [project.id, project.name])),
 )
 const selected = computed(() => props.project?.id || filter.value)
-const visible = computed(() =>
-  [...(runs.data.value ?? [])]
-    .filter((run) => !selected.value || run.project_id === selected.value)
-    .sort((a, b) => b.id - a.id),
+const { cursor, page, first, previous, next } = useCursor<number>(selected)
+const runs = useQuery(
+  computed(() => ({
+    ...(selected.value && { project_id: selected.value }),
+    ...(cursor.value && { before: cursor.value }),
+  })),
+  (query, signal) => checked(api.GET('/api/runs/page', { params: { query }, signal })),
 )
+const visible = computed(() => runs.data.value?.runs ?? [])
+watch(runs.data, (result) => {
+  if (cursor.value && result && !result.runs.length) first()
+})
 function projectName(id: string) {
   return props.project?.id === id ? props.project.name : (projects.value.get(id) ?? id)
 }
@@ -40,7 +48,7 @@ function projectName(id: string) {
         <div>
           <h2 id="run-history-title">{{ project ? '项目运行记录' : '全部运行' }}</h2>
           <p v-if="runs.data.value" class="quiet small" role="status">
-            {{ visible.length }} 条记录
+            {{ runs.data.value.total }} 条记录
           </p>
         </div>
         <div class="toolbar">
@@ -87,6 +95,13 @@ function projectName(id: string) {
             查看所有项目
           </button>
         </div>
+        <ListPager
+          :page="page"
+          :has-next="Boolean(runs.data.value?.next_before)"
+          :pending="runs.pending.value"
+          @previous="previous"
+          @next="next(runs.data.value?.next_before)"
+        />
       </AsyncState>
     </section>
   </div>

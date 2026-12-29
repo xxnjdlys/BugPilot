@@ -68,6 +68,14 @@ export class ApiError extends Error {
   }
 }
 
+/** 身份或资源已失效，此时不能继续展示上次请求的数据。 */
+export function accessLost(cause: unknown) {
+  return (
+    (cause instanceof ApiError || cause instanceof Response) &&
+    [401, 403, 404].includes(cause.status)
+  )
+}
+
 function detailMessage(error: unknown) {
   if (!error || typeof error !== 'object' || !('detail' in error)) return ''
   if (typeof error.detail === 'string') return error.detail

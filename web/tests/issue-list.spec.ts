@@ -3,13 +3,23 @@ import { createPinia } from 'pinia'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { createMemoryHistory, createRouter } from 'vue-router'
 import { api } from '../src/api'
-import type { Project } from '../src/api'
+import type { Bug, Project } from '../src/api'
 import FlowRail from '../src/components/FlowRail.vue'
 import { useWorkspace } from '../src/stores/workspace'
 import IssuesView from '../src/views/IssuesView.vue'
 import { admin, bug, project, reporter } from './fixtures'
 
 const otherProject = { ...project, id: 'service', name: '消息服务' }
+
+function page(bugs: Bug[]) {
+  return {
+    bugs,
+    available: bugs.length,
+    total: bugs.length,
+    reporters: Object.fromEntries(bugs.map(({ reporter_id, reporter }) => [reporter_id, reporter])),
+    next_cursor: '',
+  }
+}
 
 async function listContext(path: string) {
   const pinia = createPinia()
@@ -43,7 +53,7 @@ describe('问题列表', () => {
   it('同时按编号、状态、优先级与成员筛选，并能重置', async () => {
     vi.spyOn(api, 'GET').mockResolvedValue({
       response: new Response(),
-      data: [
+      data: page([
         { ...bug, reporter_id: admin.id, reporter: admin.name, module: '设置' },
         {
           ...bug,
@@ -55,7 +65,7 @@ describe('问题列表', () => {
           module: '登录',
           description: '加载失败',
         },
-      ],
+      ]),
     })
     const { mountList } = await listContext(`/p/${project.id}`)
     const view = mountList(project)
@@ -78,7 +88,7 @@ describe('问题列表', () => {
   it('状态选择「未关闭」排除已关闭问题，并与成员筛选组合生效', async () => {
     vi.spyOn(api, 'GET').mockResolvedValue({
       response: new Response(),
-      data: [
+      data: page([
         {
           ...bug,
           number: 1,
@@ -103,7 +113,7 @@ describe('问题列表', () => {
           reporter: reporter.name,
           description: '人工确认问题',
         },
-      ],
+      ]),
     })
     const { workspace, mountList } = await listContext(`/p/${project.id}`)
     workspace.user = admin
@@ -131,7 +141,7 @@ describe('问题列表', () => {
 
   it('只在正式管理员的无问题空状态提供预览入口', async () => {
     vi.spyOn(api, 'GET').mockImplementation(() =>
-      Promise.resolve({ response: new Response(), data: [] }),
+      Promise.resolve({ response: new Response(), data: page([]) }),
     )
     const { mountList, workspace } = await listContext(`/p/${project.id}`)
     workspace.user = admin
@@ -151,7 +161,7 @@ describe('问题列表', () => {
   it('错误不是空列表，重试成功后才显示初始空态', async () => {
     vi.spyOn(api, 'GET')
       .mockRejectedValueOnce(new Error('offline'))
-      .mockResolvedValueOnce({ response: new Response(), data: [] })
+      .mockResolvedValueOnce({ response: new Response(), data: page([]) })
     const { mountList } = await listContext(`/p/${project.id}`)
     const view = mountList(project)
     await flushPromises()
@@ -192,19 +202,14 @@ describe('工作台状态筛选', () => {
     const { router, workspace, mountList } = await listContext('/issues?status=closed')
     workspace.projectsLoading = true
     workspace.projectsLoaded = false
-    const get = vi
-      .spyOn(api, 'GET')
-      .mockResolvedValueOnce({
-        response: new Response(),
-        data: [
-          { ...bug, status: 'closed' },
-          { ...bug, number: bug.number + 1 },
-        ],
-      })
-      .mockResolvedValueOnce({
-        response: new Response(),
-        data: [{ ...bug, project_id: otherProject.id, status: 'closed' }],
-      })
+    const get = vi.spyOn(api, 'GET').mockResolvedValueOnce({
+      response: new Response(),
+      data: page([
+        { ...bug, status: 'closed' },
+        { ...bug, number: bug.number + 1 },
+        { ...bug, project_id: otherProject.id, status: 'closed' },
+      ]),
+    })
     const view = mountList()
     expect(view.text()).toContain('正在加载问题')
     expect(get).not.toHaveBeenCalled()
@@ -249,7 +254,11 @@ describe('工作台状态筛选', () => {
     await flushPromises()
     expect(router.currentRoute.value.query).toEqual({})
     expect(view.findAll('.issue-row')).toHaveLength(3)
-    expect(get).toHaveBeenCalledTimes(2)
+    expect(get).toHaveBeenCalledTimes(1)
+    expect(get).toHaveBeenCalledWith(
+      '/api/bugs',
+      expect.objectContaining({ params: { query: { limit: 50 } } }),
+    )
   })
 
   it('跨项目列表支持 /issues?status=open 初始筛选及空态文案', async () => {
@@ -258,7 +267,7 @@ describe('工作台状态筛选', () => {
     workspace.projectsLoaded = true
     vi.spyOn(api, 'GET').mockResolvedValue({
       response: new Response(),
-      data: [{ ...bug, status: 'closed' }],
+      data: page([{ ...bug, status: 'closed' }]),
     })
     const view = mountList()
     await flushPromises()
@@ -267,7 +276,7 @@ describe('工作台状态筛选', () => {
     expect(view.get('.empty-state').text()).toContain('当前可见项目里没有未关闭的问题。')
   })
 
-  it('单个项目请求失败时显示错误，重试后仍保持 URL 筛选', async () => {
+  it('跨项目请求失败时显示错误，重试后仍保持 URL 筛选', async () => {
     const { workspace, mountList } = await listContext('/issues?status=closed')
     workspace.user = admin
     workspace.projects = [project, otherProject]
@@ -275,10 +284,8 @@ describe('工作台状态筛选', () => {
     const data = [{ ...bug, status: 'closed' as const }]
     const get = vi
       .spyOn(api, 'GET')
-      .mockResolvedValueOnce({ response: new Response(), data })
       .mockRejectedValueOnce(new Error('offline'))
-      .mockResolvedValueOnce({ response: new Response(), data })
-      .mockResolvedValueOnce({ response: new Response(), data: [] })
+      .mockResolvedValueOnce({ response: new Response(), data: page(data) })
     const view = mountList()
     await flushPromises()
     expect(view.get('[role=alert]').text()).toContain('无法连接')
@@ -287,7 +294,7 @@ describe('工作台状态筛选', () => {
     await flushPromises()
     expect(view.get<HTMLSelectElement>('[aria-label="状态"]').element.value).toBe('closed')
     expect(view.findAll('.issue-row')).toHaveLength(1)
-    expect(get).toHaveBeenCalledTimes(4)
+    expect(get).toHaveBeenCalledTimes(2)
   })
 })
 
@@ -298,11 +305,11 @@ describe('问题列表自动刷新', () => {
       .spyOn(api, 'GET')
       .mockResolvedValueOnce({
         response: new Response(),
-        data: [{ ...bug, description: '页面未更新' }],
+        data: page([{ ...bug, description: '页面未更新' }]),
       })
       .mockResolvedValueOnce({
         response: new Response(),
-        data: [{ ...bug, description: '页面已刷新' }],
+        data: page([{ ...bug, description: '页面已刷新' }]),
       })
     const { mountList } = await listContext(`/p/${project.id}`)
     const view = mountList(project)
@@ -328,40 +335,35 @@ describe('问题列表自动刷新', () => {
     workspace.projectsLoaded = true
     const projectRequests: string[] = []
     const listRequests: string[] = []
-    const rounds = new Map<string, number>()
-    vi.spyOn(api, 'GET').mockImplementation((path, options) => {
+    vi.spyOn(api, 'GET').mockImplementation((path) => {
       if (path === '/api/projects') {
         projectRequests.push(path)
         return Promise.resolve({ response: new Response(), data: [project, otherProject] })
       }
-      const pid =
-        (options as { params?: { path?: { pid?: string } } } | undefined)?.params?.path?.pid ?? ''
-      listRequests.push(pid)
-      const round = (rounds.get(pid) ?? 0) + 1
-      rounds.set(pid, round)
+      listRequests.push(path)
       return Promise.resolve({
         response: new Response(),
-        data: [
-          {
+        data: page(
+          [project, otherProject].map(({ id }) => ({
             ...bug,
-            project_id: pid,
+            project_id: id,
             status: 'closed' as const,
-            description: round === 1 ? '页面未更新' : '页面已刷新',
-          },
-        ],
+            description: listRequests.length === 1 ? '页面未更新' : '页面已刷新',
+          })),
+        ),
       })
     })
     const view = mountList()
     await flushPromises()
     await view.get('[aria-label="搜索问题"]').setValue('#12')
     await view.get('[aria-label="优先级"]').setValue('2')
-    expect(listRequests).toHaveLength(2)
+    expect(listRequests).toEqual(Array(1).fill('/api/bugs'))
     expect(view.findAll('.issue-row')).toHaveLength(2)
     await vi.advanceTimersByTimeAsync(14_000)
-    expect(listRequests).toHaveLength(2)
+    expect(listRequests).toEqual(Array(1).fill('/api/bugs'))
     await vi.advanceTimersByTimeAsync(1_000)
     await flushPromises()
-    expect(listRequests).toHaveLength(4)
+    expect(listRequests).toEqual(Array(2).fill('/api/bugs'))
     expect(router.currentRoute.value.query).toEqual({ status: 'closed' })
     expect(view.get<HTMLInputElement>('[aria-label="搜索问题"]').element.value).toBe('#12')
     expect(view.get<HTMLSelectElement>('[aria-label="优先级"]').element.value).toBe('2')
@@ -370,7 +372,7 @@ describe('问题列表自动刷新', () => {
     if (!refresh) throw new Error('缺少刷新按钮')
     await refresh.trigger('click')
     await flushPromises()
-    expect(listRequests).toHaveLength(6)
+    expect(listRequests).toEqual(Array(3).fill('/api/bugs'))
     expect(projectRequests).toEqual([])
     expect(router.currentRoute.value.query).toEqual({ status: 'closed' })
     expect(view.get<HTMLInputElement>('[aria-label="搜索问题"]').element.value).toBe('#12')
@@ -383,7 +385,7 @@ describe('问题列表自动刷新', () => {
     workspace.user = { ...admin, name: '张总' }
     vi.spyOn(api, 'GET').mockResolvedValue({
       response: new Response(),
-      data: [
+      data: page([
         {
           ...bug,
           number: 1,
@@ -414,7 +416,7 @@ describe('问题列表自动刷新', () => {
           reporter: '林岚',
           description: '林岚9提报',
         },
-      ],
+      ]),
     })
     const view = mountList(project)
     await flushPromises()
@@ -436,5 +438,195 @@ describe('问题列表自动刷新', () => {
     await view.get('.filter-clear').trigger('click')
     expect(memberSelect.element.value).toBe('')
     expect(view.findAll('.issue-row')).toHaveLength(4)
+  })
+})
+
+describe('分页查询', () => {
+  const first = {
+    ...page([bug]),
+    reporters: { [admin.id]: admin.name, [reporter.id]: reporter.name },
+    total: 51,
+    available: 53,
+    next_cursor: 'page-two',
+  }
+  const last = {
+    ...first,
+    bugs: [{ ...bug, number: 1, description: '较早的问题' }],
+    next_cursor: '',
+  }
+  it.each([401, 403, 404])('刷新返回 %i 后重试等待期间不能重新显示旧问题', async (status) => {
+    const { mountList } = await listContext(`/p/${project.id}`)
+    let finish!: (result: { response: Response; data: typeof last }) => void
+    const retry = new Promise<{ response: Response; data: typeof last }>((resolve) => {
+      finish = resolve
+    })
+    vi.spyOn(api, 'GET')
+      .mockResolvedValueOnce({ response: new Response(), data: first })
+      .mockResolvedValueOnce({ response: new Response(null, { status }), error: {} })
+      .mockReturnValueOnce(retry)
+    const view = mountList(project)
+    await flushPromises()
+    expect(view.get('.issue-row').text()).toContain(bug.description)
+    await view.get('.panel-head button').trigger('click')
+    await flushPromises()
+    await view.get('[role=alert] button').trigger('click')
+    await flushPromises()
+    expect(view.find('.issue-row').exists()).toBe(false)
+    expect(view.text()).not.toContain('53 条')
+    finish({ response: new Response(), data: last })
+    await flushPromises()
+    expect(view.get('.issue-row').text()).toContain('较早的问题')
+  })
+  it('大项目按服务端全量成员和计数翻页，翻页与筛选都重新查询', async () => {
+    const { workspace, mountList } = await listContext('/issues?status=open')
+    workspace.projects = [{ ...project, counts: { modified: 51 } }, otherProject]
+    workspace.projectsLoaded = true
+    const get = vi
+      .spyOn(api, 'GET')
+      .mockResolvedValueOnce({ response: new Response(), data: first })
+      .mockResolvedValueOnce({ response: new Response(), data: last })
+      .mockResolvedValueOnce({ response: new Response(), data: first })
+      .mockResolvedValueOnce({ response: new Response(), data: last })
+      .mockResolvedValue({ response: new Response(), data: { ...last, total: 1 } })
+    const view = mountList()
+    await flushPromises()
+    expect(view.text()).toContain('51 条问题')
+    const query = { status: 'open', limit: 50, q: '' }
+    const expectPage = (params: object) =>
+      expect(get).toHaveBeenLastCalledWith(
+        '/api/bugs',
+        expect.objectContaining({ params: { query: params } }),
+      )
+    expectPage(query)
+    expect(view.get('[aria-label="成员"]').text()).toContain(admin.name)
+    expect(view.get('.pager button:first-child').attributes('disabled')).toBeDefined()
+    await view.get('.pager button:last-child').trigger('click')
+    await flushPromises()
+    expectPage({ ...query, cursor: 'page-two' })
+    expect(view.get('.pager').text()).toContain('第 2 页')
+    expect(view.get('.pager button:last-child').attributes('disabled')).toBeDefined()
+    expect(view.get('.issue-row').text()).toContain('较早的问题')
+    await view.get('.pager button:first-child').trigger('click')
+    await flushPromises()
+    expectPage(query)
+    expect(view.get('.pager').text()).toContain('第 1 页')
+    await view.get('.pager button:last-child').trigger('click')
+    await flushPromises()
+    await view.get('[aria-label="成员"]').setValue(String(admin.id))
+    await flushPromises()
+    expectPage({ ...query, reporter_id: admin.id })
+    await view.get('[aria-label="优先级"]').setValue('0')
+    await flushPromises()
+    expectPage({ ...query, reporter_id: admin.id, priority: 0 })
+    expect(view.find('.pager').exists()).toBe(false)
+    expect(get).toHaveBeenCalledTimes(6)
+  })
+
+  it('项目内搜索合并连续输入，过期响应不能覆盖新筛选或重建旧成员选项', async () => {
+    vi.useFakeTimers()
+    const { mountList } = await listContext(`/p/${project.id}`)
+    let finish!: (result: { response: Response; data: typeof first }) => void
+    const outdated = new Promise<{ response: Response; data: typeof first }>((resolve) => {
+      finish = resolve
+    })
+    const get = vi
+      .spyOn(api, 'GET')
+      .mockResolvedValueOnce({ response: new Response(), data: first })
+      .mockReturnValueOnce(outdated)
+      .mockResolvedValueOnce({
+        response: new Response(),
+        data: { ...last, total: 1, reporters: { [reporter.id]: reporter.name } },
+      })
+    const view = mountList(project)
+    await flushPromises()
+    const search = view.get('[aria-label="搜索问题"]')
+    await search.setValue('C')
+    await search.setValue('C++')
+    await vi.advanceTimersByTimeAsync(249)
+    expect(get).toHaveBeenCalledTimes(1)
+    await vi.advanceTimersByTimeAsync(1)
+    expect(get).toHaveBeenCalledTimes(2)
+    expect(view.get('[aria-label="搜索问题"]').element).toBe(search.element)
+    await view.get('[aria-label="状态"]').setValue('modified')
+    await flushPromises()
+    expect(get).toHaveBeenLastCalledWith(
+      '/api/bugs',
+      expect.objectContaining({
+        params: {
+          query: {
+            project_id: project.id,
+            status: 'modified',
+            q: 'c++',
+            limit: 50,
+          },
+        },
+      }),
+    )
+    finish({ response: new Response(), data: first })
+    await flushPromises()
+    expect(view.get('.issue-row').text()).toContain('较早的问题')
+    expect(view.get('[aria-label="成员"]').text()).not.toContain(admin.name)
+    expect(view.text()).toContain('显示 1 / 53 条')
+  })
+
+  it('服务端筛选失败后隐藏旧问题和成员，仍能清空条件重新读取', async () => {
+    const { mountList } = await listContext(`/p/${project.id}`)
+    const get = vi
+      .spyOn(api, 'GET')
+      .mockResolvedValueOnce({ response: new Response(), data: first })
+      .mockResolvedValueOnce({
+        response: new Response(null, { status: 404 }),
+        error: { detail: '项目不存在或未获邀请' },
+      })
+      .mockResolvedValueOnce({ response: new Response(), data: page([bug]) })
+    const view = mountList(project)
+    await flushPromises()
+    await view.get('[aria-label="成员"]').setValue(String(admin.id))
+    await flushPromises()
+    expect(view.get('[role=alert]').text()).toContain('未获邀请')
+    expect(view.find('.issue-row').exists()).toBe(false)
+    expect(view.get('[aria-label="成员"]').text()).not.toContain(admin.name)
+    expect(view.get('[aria-label="搜索问题"]').attributes('maxlength')).toBe('12000')
+    await view.get('.filter-clear').trigger('click')
+    await flushPromises()
+    expect(get).toHaveBeenLastCalledWith(
+      '/api/bugs',
+      expect.objectContaining({ params: { query: { project_id: project.id, limit: 50 } } }),
+    )
+    expect(view.get('.issue-row').text()).toContain(bug.description)
+  })
+
+  it('深页轮询后若本页清空，自动重新读取首屏', async () => {
+    vi.useFakeTimers()
+    const { mountList } = await listContext(`/p/${project.id}`)
+    const get = vi
+      .spyOn(api, 'GET')
+      .mockResolvedValueOnce({ response: new Response(), data: first })
+      .mockResolvedValueOnce({ response: new Response(), data: last })
+      .mockResolvedValueOnce({
+        response: new Response(),
+        data: { ...page([]), available: 1, total: 1 },
+      })
+      .mockResolvedValueOnce({ response: new Response(), data: page([bug]) })
+    const view = mountList(project)
+    await flushPromises()
+    await view.get('.pager button:last-child').trigger('click')
+    await flushPromises()
+    await vi.advanceTimersByTimeAsync(15_000)
+    await flushPromises()
+    expect(get).toHaveBeenCalledTimes(4)
+    expect(get).toHaveBeenNthCalledWith(
+      3,
+      '/api/bugs',
+      expect.objectContaining({
+        params: { query: { project_id: project.id, limit: 50, cursor: 'page-two' } },
+      }),
+    )
+    expect(get).toHaveBeenLastCalledWith(
+      '/api/bugs',
+      expect.objectContaining({ params: { query: { project_id: project.id, limit: 50 } } }),
+    )
+    expect(view.get('.issue-row').text()).toContain(bug.description)
+    expect(view.find('.pager').exists()).toBe(false)
   })
 })

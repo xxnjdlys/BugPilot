@@ -4,6 +4,7 @@ from pydantic import BaseModel, ConfigDict, Field, PrivateAttr, StringConstraint
 
 Access = Literal["lan", "both"]
 Status = Literal["pending", "fixing", "modified", "retest", "closed", "more", "manual"]
+StatusFilter = Literal["", "open", Status]
 # 构建预览的端：微信、Android 与 iOS；项目主分支预览另含网页静态预览（static）
 Platform = Literal["wechat", "android", "ios"]
 ProjectPlatform = Literal["static", "wechat", "android", "ios"]
@@ -391,6 +392,14 @@ class Bug(Submission):
     test_version: str
 
 
+class BugPage(BaseModel):
+    bugs: list[Bug]
+    total: int
+    available: int
+    reporters: dict[int, str]
+    next_cursor: str = ""
+
+
 class Comment(Input):
     text: Text
 
@@ -461,6 +470,13 @@ class Run(BaseModel):
     # 这次发布是否附着安装包
     apk: bool = False
     ipa: bool = False
+
+
+class RunPage(BaseModel):
+    runs: list[Run]
+    total: int
+    running_count: int
+    next_before: int | None
 
 
 class WechatPreview(BaseModel):

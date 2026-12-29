@@ -20,6 +20,7 @@ from fastapi import (
     Depends,
     FastAPI,
     HTTPException,
+    Query,
     Request,
     Response,
     UploadFile,
@@ -35,6 +36,7 @@ from . import (
     cert,
     db,
     detect,
+    lists,
     notify,
     operations,
     preview,
@@ -49,6 +51,7 @@ from .models import (
     AgentUpdate,
     ApkUpload,
     Bug,
+    BugPage,
     Cloudflare,
     Comment,
     Detail,
@@ -74,8 +77,10 @@ from .models import (
     ProjectPreviewAction,
     Repo,
     Run,
+    RunPage,
     ScanSchedule,
     Settings,
+    StatusFilter,
     Submission,
     TeamGrants,
     TeamInvite,
@@ -911,6 +916,29 @@ def team_show_code(uid: int, ctx: Ctx) -> dict[str, str]:
     return {"code": _member_row(ctx.conn, uid)["code"]}
 
 
+@router.get("/bugs")
+def bug_page(
+    ctx: Ctx,
+    project_id: str | None = None,
+    status: StatusFilter = "",
+    priority: Annotated[int | None, Query(ge=0, le=3)] = None,
+    reporter_id: Annotated[int | None, Query(ge=1, le=2**63 - 1)] = None,
+    q: Annotated[str, Query(max_length=12000)] = "",
+    limit: Annotated[int, Query(ge=1, le=100)] = 50,
+    cursor: Annotated[str, Query(max_length=512)] = "",
+) -> BugPage:
+    return lists.bugs(
+        ctx,
+        project_id=project_id,
+        status=status,
+        priority=priority,
+        reporter_id=reporter_id,
+        q=q,
+        limit=limit,
+        cursor=cursor,
+    )
+
+
 @router.get("/projects/{pid}/bugs")
 def list_bugs(pid: str, ctx: Ctx) -> list[Bug]:
     ctx.require(pid)
@@ -1559,19 +1587,17 @@ def lan_cert_qr(request: Request, ctx: ReadCtx) -> Response:
 
 @router.get("/runs")
 def history(ctx: Ctx) -> list[Run]:
-    visible = {r["id"] for r in ctx.visible()}
-    return [
-        db.run_view(r)
-        for r in ctx.conn.execute(
-            "SELECT r.*, b.platform, a.run_id IS NOT NULL AND a.removed_at='' AS apk, "
-            "i.run_id IS NOT NULL AND i.removed_at='' AS ipa "
-            "FROM runs r LEFT JOIN build_runs b ON b.run_id=r.id "
-            "LEFT JOIN apks a ON a.run_id=r.id "
-            "LEFT JOIN ipas i ON i.run_id=r.id "
-            "ORDER BY r.id DESC"
-        )
-        if r["project_id"] in visible
-    ]
+    return lists.history(ctx)
+
+
+@router.get("/runs/page")
+def run_page(
+    ctx: Ctx,
+    project_id: str | None = None,
+    limit: Annotated[int, Query(ge=1, le=100)] = 50,
+    before: Annotated[int | None, Query(ge=1, le=2**63 - 1)] = None,
+) -> RunPage:
+    return lists.runs(ctx, project_id=project_id, limit=limit, before=before)
 
 
 def _agent_plugin_meta(request: Request, conn: sqlite3.Connection) -> AgentPluginInfo:

@@ -1,16 +1,19 @@
 <script setup lang="ts">
 import { Eye, Inbox, Plus, RefreshCw, SearchX } from 'lucide-vue-next'
-import { computed, shallowRef } from 'vue'
+import { computed, shallowRef, watch } from 'vue'
 import { RouterLink, useRoute, useRouter } from 'vue-router'
 import { api, checked } from '../api'
 import type { Project } from '../api'
 import AsyncState from '../components/AsyncState.vue'
 import IssueFilters from '../components/IssueFilters.vue'
 import IssueList from '../components/IssueList.vue'
+import ListPager from '../components/ListPager.vue'
+import { useCursor } from '../composables/useCursor'
 import { useQuery } from '../composables/useQuery'
 import { useVisibleRefresh } from '../composables/useVisibleRefresh'
 import {
   OPEN_STATUS_FILTER,
+  type StatusFilter,
   isStatusFilter,
   memberFilterOptions,
   statusFilterLabel,
@@ -32,14 +35,91 @@ const projectIds = computed((previous: string[] | null | undefined) => {
 const projectNames = computed(() =>
   props.project ? undefined : new Map(workspace.projects.map(({ id, name }) => [id, name])),
 )
-const issues = useQuery(projectIds, async (ids, signal) => {
-  if (!ids) return
-  const lists = await Promise.all(
-    ids.map((pid) =>
-      checked(api.GET('/api/projects/{pid}/bugs', { params: { path: { pid } }, signal })),
-    ),
-  )
-  return lists.flat()
+const search = shallowRef('')
+const projectStatus = shallowRef<StatusFilter>('')
+const status = computed({
+  get() {
+    if (props.project) return projectStatus.value
+    const value = route.query.status
+    return isStatusFilter(value) ? value : ''
+  },
+  set(value: string) {
+    if (props.project) projectStatus.value = isStatusFilter(value) ? value : ''
+    else void router.replace({ query: { ...route.query, status: value || undefined } })
+  },
+})
+const priority = shallowRef('')
+const memberFilter = shallowRef('')
+const detailQuery = computed(() =>
+  props.project ? undefined : { from: 'issues', status: status.value || undefined },
+)
+const query = computed(() => search.value.trim().toLowerCase())
+const active = computed(() =>
+  Boolean(query.value || status.value || priority.value || memberFilter.value),
+)
+// 一页能装下时保留即时筛选。目录计数只用于预判，读完列表以服务端范围为准。
+const pageSize = 50
+const large = shallowRef(false)
+const reporters = shallowRef<Record<string, string>>({})
+watch(
+  projectIds,
+  () => {
+    reporters.value = {}
+    const projects = props.project ? [props.project] : workspace.projects
+    large.value =
+      projects.flatMap((item) => Object.values(item.counts)).reduce((sum, n) => sum + n, 0) >
+      pageSize
+  },
+  { immediate: true },
+)
+const members = computed(() => memberFilterOptions(reporters.value, workspace.user))
+const delayedQuery = shallowRef('')
+watch(query, (text, _, cleanup) => {
+  if (!text || !large.value) {
+    delayedQuery.value = text
+    return
+  }
+  const timer = window.setTimeout(() => {
+    delayedQuery.value = text
+  }, 250)
+  cleanup(() => window.clearTimeout(timer))
+})
+const filters = computed(() => {
+  if (!large.value || !(delayedQuery.value || status.value || priority.value || memberFilter.value))
+    return
+  return {
+    q: delayedQuery.value,
+    status: status.value,
+    ...(priority.value && { priority: Number(priority.value) }),
+    ...(memberFilter.value && { reporter_id: Number(memberFilter.value) }),
+  }
+})
+const scope = computed(() => ({
+  ids: projectIds.value,
+  pid: props.project?.id,
+  filters: filters.value,
+}))
+const { cursor, page, first, previous, next } = useCursor<string>(scope)
+const issues = useQuery(
+  computed(() => ({ ...scope.value, cursor: cursor.value })),
+  async (request, signal) => {
+    if (!request.ids) return
+    const params = {
+      query: {
+        limit: pageSize,
+        ...(request.pid && { project_id: request.pid }),
+        ...request.filters,
+        ...(request.cursor && { cursor: request.cursor }),
+      },
+    }
+    return checked(api.GET('/api/bugs', { params, signal }))
+  },
+)
+watch(issues.data, (result) => {
+  if (!result) return
+  reporters.value = result.reporters
+  large.value = result.available > pageSize
+  if (cursor.value && !result.bugs.length) first()
 })
 const pending = computed(
   () => (!props.project && workspace.projectsFetching) || issues.pending.value,
@@ -48,6 +128,9 @@ const reloading = computed(
   () => (!props.project && workspace.projectsLoading) || issues.reloading.value,
 )
 const error = computed(() => (!props.project && workspace.projectsError) || issues.error.value)
+watch(error, (message) => {
+  if (message) reporters.value = {}
+})
 function refresh() {
   if (pending.value) return
   if (!props.project && workspace.projectsError) void workspace.loadProjects()
@@ -60,55 +143,33 @@ function silentRefresh() {
 }
 useVisibleRefresh(15_000, silentRefresh)
 
-const search = shallowRef('')
-const projectStatus = shallowRef('')
-const status = computed({
-  get() {
-    if (props.project) return projectStatus.value
-    const value = route.query.status
-    return isStatusFilter(value) ? value : ''
-  },
-  set(value: string) {
-    if (props.project) projectStatus.value = value
-    else void router.replace({ query: { ...route.query, status: value || undefined } })
-  },
+const filtered = computed(() => {
+  const bugs = issues.data.value?.bugs ?? []
+  if (large.value) return bugs
+  return bugs.filter((bug) => {
+    const contents = [
+      `#${bug.number}`,
+      bug.description,
+      bug.reporter,
+      bug.module,
+      bug.version,
+      projectNames.value?.get(bug.project_id),
+    ]
+      .join(' ')
+      .toLowerCase()
+    const matchesStatus =
+      !status.value ||
+      (status.value === OPEN_STATUS_FILTER ? bug.status !== 'closed' : bug.status === status.value)
+    return (
+      (!query.value || contents.includes(query.value)) &&
+      matchesStatus &&
+      (!priority.value || String(bug.priority) === priority.value) &&
+      (!memberFilter.value || String(bug.reporter_id) === memberFilter.value)
+    )
+  })
 })
-const priority = shallowRef('')
-const memberFilter = shallowRef('')
-const detailQuery = computed(() =>
-  props.project ? undefined : { from: 'issues', status: status.value || undefined },
-)
-const query = computed(() => search.value.trim().toLocaleLowerCase())
-const active = computed(() =>
-  Boolean(query.value || status.value || priority.value || memberFilter.value),
-)
-const members = computed(() => memberFilterOptions(issues.data.value ?? [], workspace.user))
-const filtered = computed(() =>
-  [...(issues.data.value ?? [])]
-    .filter((bug) => {
-      const contents = [
-        `#${bug.number}`,
-        bug.description,
-        bug.reporter,
-        bug.module,
-        bug.version,
-        projectNames.value?.get(bug.project_id),
-      ]
-        .join(' ')
-        .toLocaleLowerCase()
-      const matchesStatus =
-        !status.value ||
-        (status.value === OPEN_STATUS_FILTER
-          ? bug.status !== 'closed'
-          : bug.status === status.value)
-      return (
-        (!query.value || contents.includes(query.value)) &&
-        matchesStatus &&
-        (!priority.value || String(bug.priority) === priority.value) &&
-        (!memberFilter.value || String(bug.reporter_id) === memberFilter.value)
-      )
-    })
-    .sort((a, b) => b.updated_at.localeCompare(a.updated_at) || b.number - a.number),
+const total = computed(() =>
+  large.value ? (issues.data.value?.total ?? 0) : filtered.value.length,
 )
 const emptyStatus = computed(() => {
   const value = status.value
@@ -123,7 +184,7 @@ const emptyStatus = computed(() => {
 const previewEmpty = computed(
   () =>
     Boolean(props.project && workspace.user?.admin && !workspace.user.preview) &&
-    issues.data.value?.length === 0 &&
+    issues.data.value?.available === 0 &&
     !active.value,
 )
 const emptyTitle = computed(() => {
@@ -159,7 +220,7 @@ function reset() {
         <div>
           <h2 id="issues-title">问题列表</h2>
           <p v-if="issues.data.value" class="quiet small" role="status">
-            显示 {{ filtered.length }} / {{ issues.data.value.length }} 条
+            显示 {{ total }} / {{ issues.data.value.available }} 条
           </p>
         </div>
         <button
@@ -171,6 +232,17 @@ function reset() {
           <RefreshCw :size="15" /> 刷新
         </button>
       </div>
+      <IssueFilters
+        v-if="error ? large && active : issues.data.value || large"
+        v-model:search="search"
+        v-model:status="status"
+        v-model:priority="priority"
+        v-model:member="memberFilter"
+        :members="members"
+        :active="active"
+        :result-count="project ? undefined : total"
+        @reset="reset"
+      />
       <AsyncState
         :pending="pending && !issues.data.value"
         :error="error"
@@ -178,16 +250,6 @@ function reset() {
         @retry="refresh"
       />
       <template v-if="issues.data.value && !error">
-        <IssueFilters
-          v-model:search="search"
-          v-model:status="status"
-          v-model:priority="priority"
-          v-model:member="memberFilter"
-          :members="members"
-          :active="active"
-          :result-count="project ? undefined : filtered.length"
-          @reset="reset"
-        />
         <IssueList
           v-if="filtered.length"
           :issues="filtered"
@@ -232,6 +294,13 @@ function reset() {
             >
           </div>
         </div>
+        <ListPager
+          :page="page"
+          :has-next="Boolean(issues.data.value.next_cursor)"
+          :pending="pending"
+          @previous="previous"
+          @next="next(issues.data.value?.next_cursor)"
+        />
       </template>
     </section>
   </div>

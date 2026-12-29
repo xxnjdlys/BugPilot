@@ -7,10 +7,15 @@ import type { Project, Run } from '../src/api'
 import RunRecord from '../src/components/RunRecord.vue'
 import { useWorkspace } from '../src/stores/workspace'
 import DashboardView from '../src/views/DashboardView.vue'
+import RunsView from '../src/views/RunsView.vue'
 import { admin, project } from './fixtures'
 
 function response<T>(data: T) {
   return { response: new Response(), data }
+}
+
+function historyPage(runs: Run[] = []) {
+  return { runs, total: runs.length, running_count: 0, next_before: null }
 }
 
 function deferred<T>() {
@@ -63,25 +68,32 @@ afterEach(() => {
   vi.restoreAllMocks()
 })
 
+const run: Run = {
+  id: 8,
+  project_id: project.id,
+  number: null,
+  platform: 'android',
+  stage: 'build',
+  result: 'ready',
+  branch: 'develop',
+  started_at: '2026-12-27T01:00:00Z',
+  finished_at: '',
+  analysis: '',
+  commits: [],
+  error: '',
+  summary: '',
+  tests: [],
+}
+
 it('无问题编号的运行在工作台和运行记录中链接到项目预览', async () => {
-  const run: Run = {
-    id: 8,
-    project_id: project.id,
-    number: null,
-    platform: 'android',
-    stage: 'build',
-    result: 'ready',
-    branch: 'develop',
-    started_at: '2026-12-27T01:00:00Z',
-    finished_at: '',
-    analysis: '',
-    commits: [],
-    error: '',
-    summary: '',
-    tests: [],
-  }
   vi.spyOn(api, 'GET').mockImplementation((endpoint) =>
-    Promise.resolve(response(endpoint === '/api/runs' ? [run] : [project])),
+    Promise.resolve(
+      response(
+        endpoint === '/api/runs/page'
+          ? { ...historyPage([run]), total: 8, running_count: 2 }
+          : [project],
+      ),
+    ),
   )
   const dashboard = mountDashboard(await dashboardContext())
   const history = mount(RunRecord, {
@@ -89,6 +101,11 @@ it('无问题编号的运行在工作台和运行记录中链接到项目预览'
     global: { stubs: { RouterLink: RouterLinkStub } },
   })
   await flushPromises()
+  expect(api.GET).toHaveBeenCalledWith(
+    '/api/runs/page',
+    expect.objectContaining({ params: { query: { limit: 4 } } }),
+  )
+  expect(dashboard.text()).toContain('2 项运行中')
   const recent = dashboard
     .findAllComponents(RouterLinkStub)
     .find((link) => link.classes().includes('recent-run'))
@@ -109,70 +126,70 @@ describe('工作台刷新', () => {
     vi.spyOn(api, 'GET').mockImplementation((path) => {
       requests.push(path)
       if (path === '/api/projects') return Promise.resolve(response<Project[]>([project]))
-      if (path === '/api/runs') return Promise.resolve(response<Run[]>([]))
+      if (path === '/api/runs/page') return Promise.resolve(response(historyPage()))
       return Promise.reject(new Error(`unexpected GET ${path}`))
     })
     mountDashboard(await dashboardContext())
     await flushPromises()
     expect(count(requests, '/api/projects')).toBe(1)
-    expect(count(requests, '/api/runs')).toBe(1)
+    expect(count(requests, '/api/runs/page')).toBe(1)
 
     await vi.advanceTimersByTimeAsync(14_000)
     expect(count(requests, '/api/projects')).toBe(1)
-    expect(count(requests, '/api/runs')).toBe(1)
+    expect(count(requests, '/api/runs/page')).toBe(1)
     await vi.advanceTimersByTimeAsync(1_000)
     await flushPromises()
     expect(count(requests, '/api/projects')).toBe(2)
-    expect(count(requests, '/api/runs')).toBe(2)
+    expect(count(requests, '/api/runs/page')).toBe(2)
 
     visibility('hidden')
     document.dispatchEvent(new Event('visibilitychange'))
     await flushPromises()
     expect(count(requests, '/api/projects')).toBe(2)
-    expect(count(requests, '/api/runs')).toBe(2)
+    expect(count(requests, '/api/runs/page')).toBe(2)
     await vi.advanceTimersByTimeAsync(30_000)
     expect(count(requests, '/api/projects')).toBe(2)
-    expect(count(requests, '/api/runs')).toBe(2)
+    expect(count(requests, '/api/runs/page')).toBe(2)
 
     visibility('visible')
     document.dispatchEvent(new Event('visibilitychange'))
     await flushPromises()
     expect(count(requests, '/api/projects')).toBe(3)
-    expect(count(requests, '/api/runs')).toBe(3)
+    expect(count(requests, '/api/runs/page')).toBe(3)
     await vi.advanceTimersByTimeAsync(15_000)
     await flushPromises()
     expect(count(requests, '/api/projects')).toBe(4)
-    expect(count(requests, '/api/runs')).toBe(4)
+    expect(count(requests, '/api/runs/page')).toBe(4)
   })
 
   it('上一次轮询请求未完成时不会重复发起', async () => {
     vi.useFakeTimers()
     const projects = deferred<ReturnType<typeof response<Project[]>>>()
-    const runs = deferred<ReturnType<typeof response<Run[]>>>()
+    const runs = deferred<ReturnType<typeof response<ReturnType<typeof historyPage>>>>()
     const requests: string[] = []
     vi.spyOn(api, 'GET').mockImplementation((path) => {
       requests.push(path)
       if (path === '/api/projects') return projects.promise
-      if (path === '/api/runs') return runs.promise
+      if (path === '/api/runs/page') return runs.promise
       return Promise.reject(new Error(`unexpected GET ${path}`))
     })
     const view = mountDashboard(await dashboardContext())
     await flushPromises()
     expect(count(requests, '/api/projects')).toBe(1)
-    expect(count(requests, '/api/runs')).toBe(1)
+    expect(count(requests, '/api/runs/page')).toBe(1)
 
     await vi.advanceTimersByTimeAsync(30_000)
     expect(count(requests, '/api/projects')).toBe(1)
-    expect(count(requests, '/api/runs')).toBe(1)
+    expect(count(requests, '/api/runs/page')).toBe(1)
 
     projects.resolve(response<Project[]>([project]))
-    runs.resolve(response<Run[]>([]))
+    runs.resolve(response(historyPage()))
     await flushPromises()
     expect(view.text()).toContain('缺陷流转')
     await vi.advanceTimersByTimeAsync(15_000)
     await flushPromises()
     expect(count(requests, '/api/projects')).toBe(2)
-    expect(count(requests, '/api/runs')).toBe(2)
+    expect(count(requests, '/api/runs/page')).toBe(2)
   })
 })
 
@@ -185,7 +202,7 @@ describe('工作台空状态核对', () => {
     let rounds = 0
     vi.spyOn(api, 'GET').mockImplementation((path) => {
       requests.push(path)
-      if (path === '/api/runs') return Promise.resolve(response<Run[]>([]))
+      if (path === '/api/runs/page') return Promise.resolve(response(historyPage()))
       if (path === '/api/projects') {
         rounds++
         return onProjects?.(rounds) ?? Promise.resolve(response<Project[]>(projects))
@@ -257,4 +274,47 @@ describe('工作台空状态核对', () => {
     )
     expect(context.router.currentRoute.value.name).toBe('dashboard')
   })
+})
+
+it('运行记录以 ID 翻页，切换项目清空上一项目游标，查看项目页只查询该项目', async () => {
+  const context = await dashboardContext()
+  const get = vi
+    .spyOn(api, 'GET')
+    .mockResolvedValueOnce({
+      response: new Response(),
+      data: { ...historyPage([{ ...run, id: 90 }]), total: 51, next_before: 90 },
+    })
+    .mockResolvedValueOnce({ response: new Response(), data: { ...historyPage([run]), total: 51 } })
+    .mockResolvedValue({ response: new Response(), data: historyPage() })
+  const options = {
+    global: { plugins: [context.pinia, context.router], stubs: { RouterLink: RouterLinkStub } },
+  }
+  const view = mount(RunsView, options)
+  await flushPromises()
+  expect(view.text()).toContain('51 条记录')
+  await view.get('.pager button:last-child').trigger('click')
+  await flushPromises()
+  expect(get).toHaveBeenNthCalledWith(
+    2,
+    '/api/runs/page',
+    expect.objectContaining({ params: { query: { before: 90 } } }),
+  )
+  expect(view.get('.pager').text()).toContain('第 2 页')
+  expect(view.findAll('.run-record')).toHaveLength(1)
+  expect(view.text()).toContain('运行 #8')
+  await view.get('[aria-label="按项目筛选"]').setValue(project.id)
+  await flushPromises()
+  expect(get).toHaveBeenLastCalledWith(
+    '/api/runs/page',
+    expect.objectContaining({ params: { query: { project_id: project.id } } }),
+  )
+  expect(view.find('.pager').exists()).toBe(false)
+  const single = mount(RunsView, { ...options, props: { project } })
+  await flushPromises()
+  expect(get).toHaveBeenCalledTimes(4)
+  expect(single.find('[aria-label="按项目筛选"]').exists()).toBe(false)
+  expect(get).toHaveBeenLastCalledWith(
+    '/api/runs/page',
+    expect.objectContaining({ params: { query: { project_id: project.id } } }),
+  )
 })
