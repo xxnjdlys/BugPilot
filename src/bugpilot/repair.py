@@ -41,7 +41,7 @@ _SENSITIVE = re.compile(
 )
 # BugPilot repairs itself: in its own repository (recognised by the tracked
 # _SELF_MARK in the human-made baseline) these exact paths are the safety
-# boundary that AGENTS.md lists, so an Agent edit to any of them waits for a
+# boundary referenced by AGENTS.md, so an Agent edit to any of them waits for a
 # human instead of becoming a commit. Kept in code, not in a tracked file, so the
 # Agent cannot widen its own permissions; business repositories that merely
 # share a name such as tests/test_api.py are not affected.
@@ -55,6 +55,14 @@ _PROTECTED = frozenset(
         "docs/INSTALL.md",
         "README.md",
         ".gitignore",
+        "LICENSE",
+        "SECURITY.md",
+        "CONTRIBUTING.md",
+        ".python-version",
+        ".node-version",
+        "requirements.lock",
+        "web/vite.config.ts",
+        "web/public/licenses/LICENSE-NotoSansSC.txt",
         "requirements.txt",
         "web/package.json",
         "web/package-lock.json",
@@ -64,9 +72,18 @@ _PROTECTED = frozenset(
             f"src/bugpilot/{name}"
             for name in (
                 "repair.py",
+                "runlog.py",
                 "host.py",
                 "__main__.py",
                 "cli_ui.py",
+                "cli/__init__.py",
+                "cli/parser.py",
+                "cli/onboarding.py",
+                "cli/diagnostics.py",
+                "operations.py",
+                "project_views.py",
+                "attachments.py",
+                "lists.py",
                 "mcp_server.py",
                 "agent_connect.py",
                 "plugin_assets/plugin.json",
@@ -112,6 +129,14 @@ _PROTECTED = frozenset(
             f"tests/{name}"
             for name in (
                 "test_repair.py",
+                "test_runlog.py",
+                "test_team.py",
+                "test_lists.py",
+                "test_transactions.py",
+                "linux_host.sh",
+                "test_linux_host.py",
+                "test_concurrency.py",
+                "test_queue_study.py",
                 "test_host.py",
                 "test_detect.py",
                 "test_inspect_env.py",
@@ -119,6 +144,8 @@ _PROTECTED = frozenset(
                 "test_cli.py",
                 "test_cli_ui.py",
                 "release.py",
+                "browser.py",
+                "browser.cjs",
                 "test_agent_isolation.py",
                 "test_pi_agent.py",
                 "test_worker.py",

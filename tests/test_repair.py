@@ -332,6 +332,59 @@ class TestRepair(unittest.TestCase):
                     self.original["alpha"],
                 )
 
+    def test_boundary_manifest_and_root_instructions_cover_the_shipped_implementation(
+        self,
+    ):
+        root = Path(__file__).resolve().parents[1]
+        instructions = (root / "AGENTS.md").read_text()
+        self.assertLessEqual(len(instructions), 3000)
+        self.assertIn("_PROTECTED", instructions)
+        self.assertIsNone(repair_module._SECRET.search(instructions))
+        # Moving a module out of its old path or adding a safety module requires
+        # protecting its replacement first. Keep the deliberately editable set small.
+        package = root / "src/bugpilot"
+        editable = {"__init__.py", "models.py", "schedule.py", "tunnel.py"}
+        expected = {
+            p.relative_to(root).as_posix().casefold()
+            for p in package.rglob("*")
+            if p.is_file()
+            and p.suffix in {".py", ".ts", ".mjs", ".cjs", ".md", ".json", ".svg"}
+            and p.relative_to(package).as_posix() not in editable
+            and "node_modules" not in p.parts
+        }
+        self.assertFalse(expected - repair_module._PROTECTED)
+        for path in (
+            "AGENTS.md",
+            "tests/test_repair.py",
+            "tests/test_runlog.py",
+            "tests/test_team.py",
+            "src/bugpilot/cli/__init__.py",
+            "src/bugpilot/cli/parser.py",
+            "src/bugpilot/cli/onboarding.py",
+            "src/bugpilot/cli/diagnostics.py",
+            "src/bugpilot/operations.py",
+            "src/bugpilot/project_views.py",
+            "src/bugpilot/attachments.py",
+            "src/bugpilot/lists.py",
+            "tests/test_lists.py",
+            "tests/test_transactions.py",
+            "tests/linux_host.sh",
+            "tests/test_linux_host.py",
+            "tests/test_concurrency.py",
+            "tests/test_queue_study.py",
+            "tests/browser.cjs",
+            "tests/browser.py",
+            "SECURITY.md",
+            "CONTRIBUTING.md",
+            ".node-version",
+            ".python-version",
+            "requirements.lock",
+            "web/vite.config.ts",
+            "LICENSE",
+            "web/public/licenses/LICENSE-NotoSansSC.txt",
+        ):
+            self.assertIn(path.casefold(), repair_module._PROTECTED)
+
     def test_agent_edits_to_the_protected_boundary_are_left_for_a_human(self):
         root = self.add_repo(
             extra={
@@ -346,6 +399,22 @@ class TestRepair(unittest.TestCase):
                 ("AGENTS.md", "# rules\n- anything goes\n"),
                 ("agents.md", "# rules\n- anything goes\n"),
                 ("src/bugpilot/worker.py", "LEASE = 0\n"),
+                ("src/bugpilot/cli/__init__.py", "X = 1\n"),
+                ("src/bugpilot/cli/parser.py", "X = 1\n"),
+                ("src/bugpilot/cli/onboarding.py", "X = 1\n"),
+                ("src/bugpilot/cli/diagnostics.py", "X = 1\n"),
+                ("src/bugpilot/operations.py", "X = 1\n"),
+                ("src/bugpilot/project_views.py", "X = 1\n"),
+                ("src/bugpilot/attachments.py", "X = 1\n"),
+                ("src/bugpilot/lists.py", "X = 1\n"),
+                ("tests/test_lists.py", "X = 1\n"),
+                ("tests/test_transactions.py", "X = 1\n"),
+                ("tests/linux_host.sh", "exit 0\n"),
+                ("tests/test_linux_host.py", "X = 1\n"),
+                ("tests/test_concurrency.py", "X = 1\n"),
+                ("tests/test_queue_study.py", "X = 1\n"),
+                ("SRC/BugPilot/CLI/PARSER.PY", "X = 1\n"),
+                ("src/bugpilot/runlog.py", "Y = 1\n"),
                 ("src/bugpilot/mergeback.py", "MERGE = 0\n"),
                 ("src/bugpilot/pi/bugpilot_guard.ts", "export {};\n"),
                 ("tests/test_api.py", "import unittest\n"),
@@ -389,7 +458,7 @@ class TestRepair(unittest.TestCase):
             {
                 "alpha": {
                     "src/bugpilot/models.py": "X = 2\n",
-                    "src/bugpilot/runlog.py": "Y = 1\n",
+                    "src/bugpilot/schedule.py": "Y = 1\n",
                     "docs/AGENTS.md": "# a doc about agents\n",
                     "web/src/views/IssuesView.vue": "<template>ok</template>\n",
                 }
