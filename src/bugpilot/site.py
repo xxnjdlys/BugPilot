@@ -404,9 +404,13 @@ def _deploy_worker_gateway(
     )
 
 
-def _prompt_api_token(existing: str) -> str:
+def _prompt_api_token(existing: str, *, no_input: bool = False) -> str:
     secret = existing
     if not secret:
+        if no_input or os.getenv("BUGPILOT_NO_PROMPT", "").strip() not in ("", "0"):
+            raise RuntimeError(
+                "非交互模式需要在私有 site.toml 中配置 api_token 和账号信息，调用时不要混用账号或邮箱参数"
+            )
         if not sys.stdin.isatty():
             raise RuntimeError("请在本机交互终端授权")
         with warnings.catch_warnings():
@@ -591,9 +595,12 @@ def run_site(args: argparse.Namespace) -> None:
         init_config(config_path)
         return
     if not args.apply and not args.connect and not update:
-        with db.connect() as conn:
-            current = db.cloud(conn)
-            managed = current and current.hostname == db.setting(conn, "site_host")
+        current = None
+        managed = False
+        if (db.home() / "bugpilot.sqlite3").is_file():
+            with db.connect() as conn:
+                current = db.cloud(conn)
+                managed = current and current.hostname == db.setting(conn, "site_host")
         print("本机检查（不访问 Cloudflare、不启用项目外网）")
         if current:
             print(f"已登记：https://{current.hostname}，不会覆盖。")
@@ -622,7 +629,7 @@ def run_site(args: argparse.Namespace) -> None:
     if update:
         update_site(args)
         return
-    apply_site(site_options(args))
+    apply_site(site_options(args), no_input=getattr(args, "no_input", False))
     print("运行 bugpilot site --connect 后再按项目选择“局域网及外网”。")
 
 
@@ -652,7 +659,9 @@ def update_site(args: argparse.Namespace) -> None:
     if not valid_account_id(account_id):
         raise ValueError("请填写 account_id（32 位 Cloudflare 账号 ID）")
     check_origin()
-    secret = _prompt_api_token(token_from_file)
+    secret = _prompt_api_token(
+        token_from_file, no_input=getattr(args, "no_input", False)
+    )
     print(f"正在更新外网网关脚本：{current.hostname}（保留现有 Access 策略与隧道）")
     with httpx.Client(
         base_url=f"https://api.cloudflare.com/client/v4/accounts/{account_id}/",
@@ -709,7 +718,7 @@ def connect_site() -> None:
     )
 
 
-def apply_site(options: SiteOptions) -> None:
+def apply_site(options: SiteOptions, *, no_input: bool = False) -> None:
     path = db.home() / "site.token"
     with db.connect() as conn:
         current = db.cloud(conn)
@@ -723,23 +732,7 @@ def apply_site(options: SiteOptions) -> None:
     if not sys.stdin.isatty():
         raise RuntimeError("请在本机交互终端授权")
     print("将创建 Worker、Access 邮箱策略、VPC 服务和私有 Tunnel，不会切换项目范围。")
-    secret = options.api_token.get_secret_value()
-    if not secret:
-        with warnings.catch_warnings():
-            warnings.simplefilter("error", getpass.GetPassWarning)
-            try:
-                secret = getpass.getpass(
-                    "Cloudflare API Token（仅本次使用，不保存）："
-                ).strip()
-            except (getpass.GetPassWarning, EOFError):
-                raise RuntimeError("无法隐藏读取令牌，请使用本机交互终端") from None
-        if (
-            not secret
-            or not secret.isascii()
-            or not secret.isprintable()
-            or " " in secret
-        ):
-            raise ValueError("API Token 格式无效")
+    secret = _prompt_api_token(options.api_token.get_secret_value(), no_input=no_input)
     name = "bugpilot-" + secrets.token_hex(6)
     with (
         httpx.Client(

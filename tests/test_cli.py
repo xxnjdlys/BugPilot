@@ -17,7 +17,102 @@ import pi_stub
 from bugpilot import db, projects, site
 import bugpilot.__main__
 from bugpilot.__main__ import main
+from bugpilot.cli import diagnostics
 from bugpilot.models import Cloudflare
+
+
+class StorageReportTest(unittest.TestCase):
+    def setUp(self):
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        self.home = self.root / "data"
+        self.home.mkdir(mode=0o700)
+        self.enterContext(
+            patch.dict(
+                os.environ,
+                {
+                    "BUGPILOT_HOME": str(self.home),
+                    "BUGPILOT_CACHE": str(self.root / "cache"),
+                    "BUGPILOT_PREVIEWS": str(self.root / "previews"),
+                    "BUGPILOT_WORKTREES": str(self.root / "worktrees"),
+                },
+            )
+        )
+
+    def test_storage_reports_only_metadata_and_never_follows_links(self):
+        secret = b"private-data-not-for-output"
+        for name in (
+            "bugpilot.sqlite3",
+            "bugpilot.sqlite3-wal",
+            "site.token",
+            "caddy/Caddyfile",
+            "caddy/data/private.key",
+            "attachments/private-file",
+            "backups/version/bugpilot.sqlite3",
+            "backups/version/manifest.json",
+            "backups/version/probe/bugpilot.sqlite3",
+        ):
+            file = self.home / name
+            file.parent.mkdir(parents=True, exist_ok=True)
+            file.write_bytes(secret)
+        outside = self.root / "outside"
+        outside.mkdir()
+        (outside / "private-file").write_bytes(secret)
+        (self.root / "cache").symlink_to(outside)
+        (self.home / "backups/link").symlink_to(outside)
+        (self.home / "attachments/link").symlink_to(outside / "private-file")
+        (self.home / "attachments/hard-link").hardlink_to(outside / "private-file")
+        (self.home / "certs").symlink_to(outside)
+        (self.home / "site.toml").symlink_to(outside / "private-file")
+        os.mkfifo(self.home / "attachments/pipe")
+        os.environ["BUGPILOT_PREVIEWS"] = str(self.root / "cache" / "nested")
+        (outside / "nested").mkdir()
+        (outside / "nested" / "private-file").write_bytes(secret)
+
+        with patch("os.open", wraps=os.open) as opened:
+            storage = diagnostics._storage_report()
+        for call in opened.call_args_list:
+            self.assertTrue(call.args[1] & os.O_DIRECTORY)
+            self.assertTrue(call.args[1] & os.O_NOFOLLOW)
+        usage = storage["usage"]
+        self.assertEqual(
+            usage["database"], {"bytes": 2 * len(secret), "partial": False}
+        )
+        self.assertEqual(usage["backups"]["database_snapshots"], 1)
+        for key, count in (
+            ("backups", 3),
+            ("attachments", 1),
+            ("certificates", 1),
+            ("configuration", 2),
+            ("cache", 0),
+            ("previews", 0),
+        ):
+            self.assertTrue(usage[key]["partial"], key)
+            self.assertEqual(usage[key]["bytes"], count * len(secret), key)
+        self.assertEqual(usage["worktrees"], {"bytes": 0, "partial": False})
+        self.assertFalse((self.root / "worktrees").exists())
+        for value in (str(self.root), secret.decode(), "private-file", "site.token"):
+            self.assertNotIn(value, json.dumps(storage))
+
+    def test_storage_limits_apply_to_each_category_and_io_errors_are_partial(self):
+        logs = self.home / "logs"
+        logs.mkdir()
+        for i in range(5):
+            (logs / str(i)).write_bytes(b"x")
+        deep = self.home / "attachments" / "one" / "two"
+        deep.mkdir(parents=True)
+        (deep / "file").write_bytes(b"hidden")
+        with (
+            patch.object(diagnostics, "_STORAGE_ENTRIES", 3),
+            patch.object(diagnostics, "_STORAGE_DEPTH", 2),
+            patch("os.fstatvfs", side_effect=PermissionError),
+        ):
+            storage = diagnostics._storage_report()
+        self.assertIsNone(storage["free_bytes"])
+        self.assertEqual(storage["usage"]["logs"], {"bytes": 3, "partial": True})
+        partial = {"bytes": 0, "partial": True}
+        self.assertEqual(storage["usage"]["attachments"], partial)
+        with patch("os.scandir", side_effect=PermissionError):
+            self.assertEqual(diagnostics._storage_report()["usage"]["logs"], partial)
 
 
 class InitTest(unittest.TestCase):
@@ -50,6 +145,20 @@ class InitTest(unittest.TestCase):
             cwd=cwd or self.repo,
             text=True,
         )
+
+    def test_json_before_subcommand_still_disables_prompts(self):
+        parser = bugpilot.__main__.parser()
+        for command in (
+            ["cert", "show"],
+            ["domain", "remove"],
+            ["domain", "alias", "list"],
+            ["connect", "uninstall"],
+        ):
+            for pos in range(1, len(command) + 1):
+                argv = [*command[:pos], "--json", *command[pos:]]
+                with self.subTest(argv=argv):
+                    self.assertTrue(parser.parse_args(argv).as_json)
+            self.assertFalse(parser.parse_args(command).as_json)
 
     def test_admin_and_code_commands_display_names_with_invite_codes(self):
         self.assertIn("尚未记录", self.cli("admin"))
@@ -86,6 +195,11 @@ class InitTest(unittest.TestCase):
         conn.commit()
         conn.close()
         self.assertIn("重新生成", self.cli("admin"))
+        with sqlite3.connect(self.home / "bugpilot.sqlite3") as conn:
+            self.assertNotIn(
+                "code", [r[1] for r in conn.execute("PRAGMA table_info(users)")]
+            )
+        conn.close()
 
     def interactive(self, replies, *args, code=0):
         output = io.StringIO()
@@ -1293,6 +1407,23 @@ class OnboardingJsonCliTests(unittest.TestCase):
             check=False,
         )
 
+    def test_check_commands_do_not_create_a_data_root(self):
+        home = Path(self.env["BUGPILOT_HOME"])
+        for flags in (
+            ("inspect",),
+            ("domain", "show"),
+            ("cert", "show"),
+            ("connect", "list"),
+            ("doctor",),
+        ):
+            with self.subTest(flags=flags):
+                proc = self.cli_proc(*flags, "--json")
+                self.assertIsInstance(json.loads(proc.stdout), dict)
+                self.assertFalse(home.exists())
+        home.mkdir(mode=0o700)
+        self.cli_proc("doctor", "--json")
+        self.assertEqual(list(home.iterdir()), [])
+
     def test_inspect_init_and_doctor_json_support_non_interactive_agent_onboarding(
         self,
     ):
@@ -1334,6 +1465,16 @@ class OnboardingJsonCliTests(unittest.TestCase):
         self.assertTrue(doc_data["projects"][0]["auto_merge"])
         self.assertNotIn("name", doc_data["projects"][0])
         self.assertNotIn("blockers", doc_data["projects"][0])
+        for key in (
+            "services_ready",
+            "project_ready",
+            "repair_ready",
+            "verification_ready",
+            "previews",
+        ):
+            self.assertEqual(
+                doc_data["projects"][0]["readiness"][key], init_data["readiness"][key]
+            )
         self.assertFalse(doc_data["lan"]["loopback_only"])
         self.env["BUGPILOT_LAN_IP"] = ""
         local = json.loads(self.cli_proc("doctor", "--json").stdout)
@@ -1447,6 +1588,9 @@ class OnboardingJsonCliTests(unittest.TestCase):
         self.assertTrue(registered["ok"])
         self.assertTrue(registered["enabled"])
         check = registered["readiness"]
+        self.assertFalse(check["repair_ready"])
+        self.assertFalse(check["verification_ready"])
+        self.assertEqual(check["previews"]["static"]["enabled"], False)
         self.assertFalse(check["pi_ready"])
         self.assertFalse(check["all_sdks_ready"])
         self.assertFalse(check["services_ready"])
@@ -1546,6 +1690,7 @@ class OnboardingJsonCliTests(unittest.TestCase):
             data = json.loads(proc.stdout)
             self.assertFalse(data["ok"])
             self.assertTrue(data["error"])
+            self.assertIn(data["error_kind"], ("argument", "operation"))
 
     def test_inspect_registered_settings_and_repeat_init_preserves_them(self):
         with patch.dict(os.environ, self.env, clear=True):
@@ -1648,6 +1793,8 @@ class OnboardingJsonCliTests(unittest.TestCase):
         self.assertNotEqual(missing.returncode, 0)
         self.assertFalse(json.loads(missing.stdout)["available"])
 
+        self.assertFalse(self.home.exists())
+        self.home.mkdir(mode=0o700)
         pki = self.home / "caddy/data/caddy/pki/authorities/local"
         pki.mkdir(parents=True, exist_ok=True)
         subprocess.run(

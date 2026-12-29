@@ -234,6 +234,20 @@ class SiteTest(unittest.TestCase):
         self.assertNotIn(("POST", "cfd_tunnel"), methods_paths)
         self.assertNotIn(("POST", "access/policies"), methods_paths)
 
+    def test_no_input_never_prompts_or_provisions_without_a_token(self):
+        self.assertIn("api_token", self.cli(*self.apply, "--no-input", code=1))
+        self.prompt.assert_not_called()
+        self.assertFalse(self.calls)
+        self.cli(*self.apply)
+        self.calls.clear()
+        self.prompt.reset_mock()
+        self.assertIn(
+            "api_token",
+            self.cli("--update", "--account-id", self.account, "--no-input", code=1),
+        )
+        self.prompt.assert_not_called()
+        self.assertFalse(self.calls)
+
     def test_file_provisioning_does_not_prompt_or_log_the_token(self):
         self.cli("--init-config")
         path = self.root / "site.toml"

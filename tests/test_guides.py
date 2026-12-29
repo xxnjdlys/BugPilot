@@ -186,6 +186,17 @@ class ManagedGuidesTests(unittest.TestCase):
             guides.verify_in_sandbox(pid, "node test.mjs", expected=expected)
         self.assertFalse(any("archive" in call.args for call in git.call_args_list))
 
+    def test_verify_rejects_cache_inside_repository_as_json(self):
+        pid = self.register_primary()
+        with patch.dict(os.environ, {"BUGPILOT_CACHE": str(self.repo)}):
+            code, out = self.run_cli(
+                "guide", "verify", "--project", pid, "--command", "true", "--json"
+            )
+        self.assertEqual(code, 1, out)
+        payload = json.loads(out)
+        self.assertEqual(payload["error_kind"], "operation")
+        self.assertIn("隔离执行目录", payload["error"])
+
     def test_verify_protects_raw_command_and_sandbox_output(self):
         pid = self.register_primary()
         with self.assertRaisesRegex(ValueError, "凭据"):

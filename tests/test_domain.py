@@ -6,6 +6,8 @@ Let's Encrypt 额度。"""
 from __future__ import annotations
 
 import base64
+import io
+from contextlib import redirect_stderr, redirect_stdout
 from datetime import UTC, datetime, timedelta
 import importlib.util
 import json
@@ -278,6 +280,62 @@ class DomainTests(unittest.TestCase):
     def tearDown(self) -> None:
         self.env_patch.stop()
         self.tmp.cleanup()
+
+    def test_non_interactive_dns_never_prompts_or_removes_without_consent(self):
+        from bugpilot import __main__ as cli
+
+        def run(*args):
+            out = io.StringIO()
+            previous = os.umask(0o077)
+            try:
+                with redirect_stdout(out), redirect_stderr(out):
+                    status = cli.main(["domain", *args])
+            finally:
+                os.umask(previous)
+            return status, out.getvalue()
+
+        with (
+            patch.dict(
+                os.environ,
+                BUGPILOT_CF_DNS_TOKEN="",
+                BUGPILOT_ALIYUN_ACCESS_KEY_ID="",
+                BUGPILOT_ALIYUN_ACCESS_KEY_SECRET="",
+            ),
+            patch.object(
+                cli, "_prompt_secret", side_effect=AssertionError("unexpected prompt")
+            ),
+            patch.object(
+                cli, "confirm", side_effect=AssertionError("unexpected confirmation")
+            ),
+            patch.object(domain, "remove_domain", return_value=False) as remove,
+            patch.object(domain, "setup_domain") as setup,
+        ):
+            for flag in ("--no-input", "--json"):
+                status, out = run("remove", flag)
+                self.assertEqual(status, 1)
+                self.assertIn("--yes", out)
+                for provider, missing in (
+                    ("cloudflare", "BUGPILOT_CF_DNS_TOKEN"),
+                    ("aliyun", "BUGPILOT_ALIYUN_ACCESS_KEY_SECRET"),
+                ):
+                    status, out = run(
+                        "set",
+                        "--provider",
+                        provider,
+                        "--hostname",
+                        "test.example.com",
+                        flag,
+                    )
+                    self.assertEqual(status, 1)
+                    self.assertIn(missing, out)
+                    if flag == "--json":
+                        self.assertFalse(json.loads(out)["ok"])
+            remove.assert_not_called()
+            setup.assert_not_called()
+            status, out = run("remove", "--yes", "--json")
+            self.assertEqual(status, 0)
+            self.assertFalse(json.loads(out)["removed"])
+            remove.assert_called_once_with(reload_caddy=True)
 
     def test_aliyun_v3_signing_and_crud_with_cname_protection(self) -> None:
         records: list[dict[str, str]] = []

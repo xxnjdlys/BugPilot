@@ -282,6 +282,56 @@ class CLIEnhancedFlowTest(unittest.TestCase):
         self.assertIn("--plain", out)
         self.assertNotIn("\033[", out)
 
+    def test_new_repo_menu_and_parser_exit_contract(self):
+        with patch.object(UI, "select", return_value="exit") as menu:
+            code, _, err = self.run_cli([], tty_mode=True, raw_tty=True)
+        self.assertEqual(code, 0, err)
+        self.assertEqual(
+            [item.value for item in menu.call_args.args[1]],
+            [
+                "init_cur",
+                "projects",
+                "connect",
+                "cert_domain",
+                "log",
+                "doctor",
+                "codes",
+                "service",
+                "help",
+                "exit",
+            ],
+        )
+        for argv, expected in (
+            (["--plain", "--help"], 0),
+            (["init", "--help"], 0),
+            (["init", "--allow-model"], 2),
+            (["doctor", "--bad-option", "--json"], 2),
+        ):
+            with self.subTest(argv=argv):
+                output, errors = io.StringIO(), io.StringIO()
+                with (
+                    patch.dict(os.environ, self.env, clear=True),
+                    redirect_stdout(output),
+                    redirect_stderr(errors),
+                    self.assertRaises(SystemExit) as raised,
+                ):
+                    main(argv)
+                self.assertEqual(raised.exception.code, expected)
+                if "--json" in argv:
+                    self.assertEqual(
+                        json.loads(output.getvalue())["error_kind"], "argument"
+                    )
+                    self.assertEqual(errors.getvalue(), "")
+                elif expected:
+                    self.assertIn("--allow-model", errors.getvalue())
+                elif "init" in argv:
+                    self.assertIn("--expect-registration", output.getvalue())
+                    self.assertIn("--allow-model-data", output.getvalue())
+                else:
+                    self.assertEqual(
+                        output.getvalue(), format_root_help(UI(plain=True))
+                    )
+
     def test_root_help_styled_includes_brand_and_groups(self):
         with patch.dict(os.environ, {}, clear=True):
             ui = UI(stdin=_TTYBuffer(), stdout=_TTYBuffer())
@@ -452,10 +502,22 @@ class CLIEnhancedFlowTest(unittest.TestCase):
         self.assertIn(copied[0], plain)
 
     def test_doctor_styled_hides_path_by_default_and_offers_restart_on_failure(self):
+        from bugpilot.__main__ import _doctor_report
+
         self.run_cli(["init", "--no-input", "--allow-model-data"])
+
+        def recheck(**kwargs):
+            report = _doctor_report(**kwargs)
+            if svc.called:
+                for state in report["services"].values():
+                    state.update(healthy=True, error="")
+                report["ok"] = True
+            return report
+
         with (
             patch("httpx.get", side_effect=OSError("refused")),
             patch("bugpilot.__main__.service_command", return_value=0) as svc,
+            patch("bugpilot.__main__._doctor_report", side_effect=recheck) as checks,
         ):
             code, out, err = self.run_cli(
                 ["doctor"],
@@ -465,6 +527,7 @@ class CLIEnhancedFlowTest(unittest.TestCase):
             )
         self.assertEqual(code, 0, err)
         svc.assert_called_once_with("restart")
+        self.assertEqual(checks.call_count, 2)
         plain = strip_ansi(out)
         self.assertIn("BugPilot 系统体检", plain)
         self.assertIn("运行环境与 Agent", plain)
@@ -477,6 +540,176 @@ class CLIEnhancedFlowTest(unittest.TestCase):
             )
         self.assertEqual(code, 1)
         self.assertIn("pi-stand-in", strip_ansi(verbose_out))
+
+        with (
+            patch("httpx.get", side_effect=OSError("refused")),
+            patch("bugpilot.__main__.service_command", return_value=0) as svc,
+        ):
+            code, out, err = self.run_cli(
+                ["doctor"], tty_mode=True, raw_tty=True, select_returns=["start"]
+            )
+        self.assertEqual(code, 1, out + err)
+        svc.assert_called_once_with("start")
+        self.assertIn("重新检查服务", strip_ansi(out))
+
+    def test_doctor_status_and_projects_keep_all_database_opens_read_only(self):
+        self.run_cli(["init", "--no-input", "--allow-model-data"])
+        connect = db.connect
+
+        def checked_connect(**kwargs):
+            self.assertTrue(db.is_read_only())
+            return connect(**kwargs)
+
+        def saved_files():
+            # WAL readers take transient locks in -shm even when opened with mode=ro.
+            return {
+                f.relative_to(self.home): (
+                    None if f.name == "bugpilot.sqlite3-shm" else f.stat().st_mtime_ns
+                )
+                for f in self.home.rglob("*")
+                if f.is_file()
+            }
+
+        before = saved_files()
+        with (
+            patch.object(db, "setup") as setup,
+            patch.object(db, "connect", side_effect=checked_connect),
+        ):
+            for command in ("projects", "doctor", "status"):
+                with self.subTest(command=command):
+                    for tty in (False, True):
+                        _, out, err = self.run_cli(
+                            [command, "--no-input"], tty_mode=tty, raw_tty=tty
+                        )
+                        self.assertIn("P0001", out + err)
+            setup.assert_not_called()
+        self.assertEqual(before, saved_files())
+
+    def test_storage_hints_are_read_only_and_do_not_change_cleanup_authorization(self):
+        from bugpilot import repair
+        from bugpilot.cli import diagnostics
+
+        with (
+            patch("httpx.get", side_effect=OSError("refused")),
+            patch.object(
+                diagnostics, "_storage_report", wraps=diagnostics._storage_report
+            ) as scan,
+            patch.object(
+                repair, "clean_worktrees", wraps=repair.clean_worktrees
+            ) as clean,
+        ):
+            self.assertEqual(
+                self.run_cli(["init", "--allow-model-data", "--no-input"])[0], 0
+            )
+            code, out, err = self.run_cli(["status", "--no-input"])
+            self.assertEqual(code, 0, err)
+            self.assertIn("数据盘可用空间", out)
+            self.assertIn("bugpilot doctor", out)
+            self.assertIn("bugpilot clean --dry-run", out)
+            clean.assert_not_called()
+            scan.assert_not_called()
+            for tty in (True, False):
+                code, out, err = self.run_cli(["doctor", "--no-input"], tty_mode=tty)
+                self.assertEqual(code, 1, err)
+                self.assertIn("数据库快照文件 0 个（未校验）", out)
+                self.assertIn("勿直接覆盖现库", out)
+                self.assertIn("bugpilot clean --dry-run", out)
+            code, out, err = self.run_cli(["doctor", "--json"])
+            report = json.loads(out)
+            self.assertEqual(code, 1, err)
+            self.assertFalse(report["ok"])
+            self.assertGreater(report["storage"]["usage"]["database"]["bytes"], 0)
+            self.assertNotIn(str(self.root), json.dumps(report["storage"]))
+            self.assertEqual(scan.call_count, 3)
+            clean.assert_not_called()
+            for tty in (True, False):
+                code, out, err = self.run_cli(["clean", "--dry-run"], tty_mode=tty)
+                self.assertEqual(code, 0, err)
+                self.assertIn("另行备份", out)
+            self.assertEqual(clean.call_count, 2)
+            self.assertTrue(
+                all(call.kwargs["dry_run"] for call in clean.call_args_list)
+            )
+            self.assertEqual(scan.call_count, 3)
+
+    def test_site_local_check_never_creates_or_migrates_storage(self):
+        with (
+            patch("bugpilot.site.connector", return_value="/usr/bin/cloudflared"),
+            patch.object(db, "setup", wraps=db.setup) as setup,
+            patch.object(db, "connect", wraps=db.connect) as connect,
+        ):
+            code, out, err = self.run_cli(["site", "--no-input"])
+            self.assertEqual(code, 0, err)
+            self.assertIn("本机检查", out)
+            self.assertFalse(self.home.exists())
+            setup.assert_not_called()
+            connect.assert_not_called()
+
+            with patch.dict(os.environ, self.env, clear=True):
+                db.setup()
+            setup.reset_mock()
+            connect.reset_mock()
+            code, out, err = self.run_cli(["site"])
+            self.assertEqual(code, 0, err)
+            self.assertIn("本机检查", out)
+            setup.assert_not_called()
+            connect.assert_called_once_with()
+
+    def test_notify_search_and_sessions_do_not_initialize_local_storage(self):
+        from bugpilot import notify
+
+        with (
+            patch.object(notify, "search_users", return_value=[]) as search,
+            patch.object(notify, "list_sessions", return_value=[]) as sessions,
+            patch.object(notify, "drain") as drain,
+        ):
+            for args in (["search", "sample"], ["sessions"]):
+                code, out, err = self.run_cli(["notify", *args])
+                self.assertEqual(code, 0, out + err)
+                self.assertFalse(self.home.exists())
+            search.assert_called_once_with("sample")
+            sessions.assert_called_once_with()
+            drain.assert_not_called()
+            code, out, err = self.run_cli(["notify", "--drain"])
+            self.assertEqual(code, 0, out + err)
+            drain.assert_called_once_with()
+            self.assertTrue((self.home / "bugpilot.sqlite3").is_file())
+
+    def test_domain_json_never_prompts_or_prints_progress(self):
+        from types import SimpleNamespace
+        from bugpilot import domain
+
+        self.env["BUGPILOT_CF_DNS_TOKEN"] = "fake-key-for-dns-test"
+        self.env["FORCE_COLOR"] = "1"
+        with (
+            patch.object(
+                domain,
+                "setup_domain",
+                return_value=SimpleNamespace(wildcard=True, days_left=80),
+            ),
+            patch.object(domain, "status_summary", return_value={"configured": True}),
+            patch.object(domain, "active_hostname", return_value="demo.example.org"),
+            patch.object(domain, "diagnose_dns", return_value={"ok": True}),
+            patch("bugpilot.__main__.refresh_qr_codes"),
+            patch("bugpilot.__main__._prompt_secret") as prompt,
+        ):
+            for flags in (["--json", "set"], ["set", "--json"]):
+                code, out, err = self.run_cli(
+                    [
+                        "domain",
+                        *flags,
+                        "--provider",
+                        "cloudflare",
+                        "--hostname",
+                        "demo.example.org",
+                    ],
+                    tty_mode=True,
+                    raw_tty=True,
+                )
+                self.assertEqual(code, 0, out + err)
+                self.assertTrue(json.loads(out)["configured"])
+                self.assertNotIn(self.env["BUGPILOT_CF_DNS_TOKEN"], out + err)
+            prompt.assert_not_called()
 
     def test_static_preview_renders_card_on_tty_and_json_with_flag(self):
         self.run_cli(["init", "--no-input", "--allow-model-data"])
@@ -495,6 +728,18 @@ class CLIEnhancedFlowTest(unittest.TestCase):
         data = json.loads(json_out)
         self.assertEqual(data["project_id"], "P0001")
         self.assertFalse(data["configured"])
+        (self.repo / "index.html").write_text("<p>sample</p>")
+        code, out, err = self.run_cli(
+            ["static-preview", "set", "--mode", "direct", "--dist", ".", "--json"]
+        )
+        self.assertEqual(code, 0, out + err)
+        for command in ("projects", "status", "doctor"):
+            _, out, err = self.run_cli([command, "--no-input"], tty_mode=True)
+            self.assertIn("网页静态预览", strip_ansi(out + err))
+        _, out, err = self.run_cli(["doctor", "--json"])
+        preview = json.loads(out)["projects"][0]["readiness"]["previews"]["static"]
+        self.assertTrue(preview["configured"])
+        self.assertFalse(preview["enabled"])
 
     def test_log_pick_lists_recent_runs_and_renders_styled_events(self):
         self.run_cli(["init", "--no-input", "--allow-model-data"])
@@ -512,6 +757,8 @@ class CLIEnhancedFlowTest(unittest.TestCase):
         log_file.parent.mkdir(mode=0o700, parents=True)
         log_file.write_text(
             '{"type":"tool_execution_start","toolName":"bash","args":{"command":"pytest -q"}}\n'
+            '{"type":"tool_execution_start","toolName":"bash","args":{"command":"echo token=aaaaaaaaaaaaaaaaaaaaaaa"}}\n'
+            "Authorization: Bearer bbbbbbbbbbbbbbbbbbbbbbbb\n"
             '{"type":"message_end","message":{"role":"assistant","content":"已修复"}}\n',
             encoding="utf-8",
         )
@@ -526,6 +773,75 @@ class CLIEnhancedFlowTest(unittest.TestCase):
         self.assertIn("运行 #5", plain)
         self.assertIn("pytest -q", plain)
         self.assertIn("已修复", plain)
+        self.assertNotIn("aaaaaaaaaaa", plain)
+        self.assertNotIn("bbbbbbbbbbb", plain)
+        private = self.root / "private"
+        private.write_text("unrelated content\n")
+        log_file.unlink()
+        log_file.symlink_to(private)
+        code, out, err = self.run_cli(["log", "5"])
+        self.assertEqual(code, 1, out + err)
+        self.assertNotIn("unrelated content", out + err)
+
+    def test_preview_tail_ignores_redirected_and_shared_files(self):
+        from bugpilot import runlog
+
+        with patch.dict(os.environ, self.env):
+            path = runlog.log_path("wechat", 5)
+            path.parent.mkdir(mode=0o700, parents=True)
+            path.write_text("ordinary log\n")
+            self.assertEqual(runlog.tail("wechat", 5), "ordinary log\n")
+            outside = self.root / "outside-logs"
+            outside.mkdir()
+            private = outside / path.name
+            private.write_text("unrelated content\n")
+            path.unlink()
+            path.symlink_to(private)
+            self.assertIsNone(runlog.tail("wechat", 5))
+            path.unlink()
+            path.hardlink_to(private)
+            self.assertIsNone(runlog.tail("wechat", 5))
+            path.unlink()
+            path.parent.rmdir()
+            path.parent.symlink_to(outside, target_is_directory=True)
+            self.assertIsNone(runlog.tail("wechat", 5))
+
+    def test_run_targets_the_actual_repair_log_after_a_global_merge(self):
+        self.run_cli(["init", "--no-input", "--allow-model-data"])
+        results = [
+            dict(
+                task="merge-P0002-1",
+                project_id="P0002",
+                number=1,
+                run_id=51,
+                stage="merge",
+                error="",
+                commits=[],
+                result="merged",
+            ),
+            dict(
+                task="P0001-1",
+                project_id="P0001",
+                number=1,
+                run_id=43,
+                stage="repair",
+                error="",
+                commits=[],
+                result="modified",
+            ),
+        ]
+        with (
+            patch("bugpilot.worker.run", return_value=results),
+            patch("bugpilot.runlog.run_log") as log,
+        ):
+            code, out, err = self.run_cli(
+                ["run"], tty_mode=True, raw_tty=True, select_returns=["log"]
+            )
+        self.assertEqual(code, 0, out + err)
+        self.assertIn("全部项目", strip_ansi(out))
+        self.assertIn("运行 #51", strip_ansi(out))
+        self.assertIn("运行 #43", strip_ansi(out))
+        self.assertEqual(log.call_args.args[0].run, 43)
 
     def test_code_copy_formats_lan_and_external_links_with_email(self):
         self.run_cli(["init", "--no-input", "--allow-model-data"])
@@ -1051,6 +1367,30 @@ class CLIEnhancedFlowTest(unittest.TestCase):
                 "flutter pub get && flutter analyze && flutter test",
                 g_rep["repositories"][0]["managed_content"],
             )
+
+    def test_empty_project_never_expands_to_current_or_all_projects(self):
+        from bugpilot import projects, repair
+
+        with patch("httpx.get", side_effect=OSError("refused")):
+            self.assertEqual(self.run_cli(["init", "--allow-model-data"])[0], 0)
+        with (
+            patch.object(
+                repair, "clean_worktrees", wraps=repair.clean_worktrees
+            ) as clean,
+            patch.object(projects, "delete_project") as remove,
+        ):
+            for target in ("", "  "):
+                for command in (
+                    ["clean", "--project", target],
+                    ["remove", "--project", target],
+                    ["remove", target],
+                ):
+                    with self.subTest(command=command):
+                        code, out, _ = self.run_cli([*command, "--yes", "--json"])
+                        self.assertEqual(code, 1)
+                        self.assertIn("项目编号不能为空", json.loads(out)["error"])
+            clean.assert_not_called()
+            remove.assert_not_called()
 
     def test_remove_project_cli_requires_confirmation_respects_busy_and_preserves_git_repo(
         self,
