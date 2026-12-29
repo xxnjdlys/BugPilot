@@ -1,3 +1,4 @@
+import asyncio
 import base64
 import hashlib
 import io
@@ -24,7 +25,7 @@ from fastapi import (
     Response,
     UploadFile,
 )
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from PIL import Image, ImageOps, UnidentifiedImageError
 from starlette.concurrency import run_in_threadpool
@@ -2574,13 +2575,27 @@ async def mcp_endpoint(request: Request, background_tasks: BackgroundTasks) -> R
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    db.setup()
+    upgrading = db.maintenance()
+    if not upgrading:
+        db.setup()
+    warm_agents = getattr(app.state, "warm_agents", False) and not app.state.preview_id
     stop_agents_refresh = None
-    if getattr(app.state, "warm_agents", False) and not app.state.preview_id:
-        stop_agents_refresh = agents.start_background_refresh()
+
+    async def warm_after_upgrade():
+        nonlocal stop_agents_refresh
+        while db.maintenance():
+            await asyncio.sleep(0.5)
+        if warm_agents:
+            stop_agents_refresh = agents.start_background_refresh()
+
+    task = None
+    if upgrading or warm_agents:
+        task = asyncio.create_task(warm_after_upgrade())
     try:
         yield
     finally:
+        if task is not None:
+            task.cancel()
         if stop_agents_refresh is not None:
             stop_agents_refresh()
 
@@ -2601,7 +2616,16 @@ def create_app(entry: str = "lan", *, warm_agents: bool = False) -> FastAPI:
     app.state.warm_agents = warm_agents
     app.state.preview_id = os.getenv("BUGPILOT_PREVIEW_ID", "")
     app.state.preview_commit = os.getenv("BUGPILOT_PREVIEW_COMMIT", "")
-    app.middleware("http")(security.guard)
+
+    @app.middleware("http")
+    async def guard(request: Request, call_next) -> Response:
+        if db.maintenance():
+            if request.url.path != "/healthz" or request.method != "GET":
+                return JSONResponse({"detail": "升级维护中，请稍后重试"}, 503)
+            if app.state.external:
+                return Response(status_code=403)
+        return await security.guard(request, call_next)
+
     app.include_router(router)
     web = Path(
         os.getenv("BUGPILOT_WEB", Path(__file__).resolve().parents[2] / "web/dist")
@@ -2613,6 +2637,8 @@ def create_app(entry: str = "lan", *, warm_agents: bool = False) -> FastAPI:
     @app.get("/healthz", include_in_schema=False)
     def health() -> dict[str, str]:
         value = {"service": "bugpilot", "version": __version__}
+        if db.maintenance():
+            value["release"] = db.RELEASE.name
         if app.state.preview_id:
             value.update(
                 preview_id=app.state.preview_id,

@@ -2,18 +2,24 @@ import fcntl
 import hashlib
 import ipaddress
 import json
+import logging
 import os
 import secrets
 import socket
 import sqlite3
 import stat
-from collections.abc import Iterator
+from collections.abc import Callable, Iterable, Iterator
 from contextlib import contextmanager
+from contextvars import ContextVar
 from datetime import UTC, datetime
 from pathlib import Path
 
+from . import __version__
 from .models import Cloudflare, Project, Repo, Run
 
+SCHEMA_VERSION = 1
+SCHEMA_MIN_VERSION = "0.1.1"
+RELEASE = Path(__file__).resolve().parents[2]
 PRIVATE_LAN = tuple(
     map(ipaddress.IPv4Network, ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16"))
 )
@@ -440,36 +446,140 @@ def now() -> str:
     return datetime.now(UTC).isoformat(timespec="milliseconds")
 
 
+def maintenance() -> bool:
+    return os.path.lexists(home() / ".upgrade.json")
+
+
+def _check_version(conn: sqlite3.Connection, *, installing: bool = False) -> int:
+    version = conn.execute("PRAGMA user_version").fetchone()[0]
+    if not 0 <= version <= SCHEMA_VERSION:
+        raise ValueError("数据库版本不兼容，请使用匹配的 BugPilot 发行包")
+    if not installing:
+        if maintenance():
+            raise ValueError("BugPilot 正在升级维护，请稍后重试")
+        root = home()
+        if (root / ".installed-by-bugpilot").exists() and (
+            (root / "current").resolve() != RELEASE
+            or version != SCHEMA_VERSION
+            or setting(conn, "db_release") != RELEASE.name
+            or setting(conn, "db_min_version") != SCHEMA_MIN_VERSION
+            or tuple(map(int, __version__.split(".")))
+            < tuple(map(int, SCHEMA_MIN_VERSION.split(".")))
+        ):
+            raise ValueError("当前程序与数据库版本不匹配，请使用安装器恢复")
+    return version
+
+
+_read_only = ContextVar("bugpilot_read_only", default=False)
+
+
+def is_read_only() -> bool:
+    return _read_only.get()
+
+
+@contextmanager
+def read_only() -> Iterator[None]:
+    """Guard all database opens in a diagnostic command, including nested helpers."""
+    token = _read_only.set(True)
+    try:
+        yield
+    finally:
+        _read_only.reset(token)
+
+
+class _Connection(sqlite3.Connection):
+    """File cleanup belongs to one transaction, even across FastAPI thread hops."""
+
+    committed: list[Callable[[], None]]
+    aborted: list[Callable[[], None]]
+
+
+def on_commit(conn: sqlite3.Connection, callback: Callable[[], None]) -> None:
+    if not isinstance(conn, _Connection) or not conn.in_transaction:
+        raise RuntimeError("文件操作需要有效事务")
+    conn.committed.append(callback)
+
+
+def on_rollback(conn: sqlite3.Connection, callback: Callable[[], None]) -> None:
+    if not isinstance(conn, _Connection) or not conn.in_transaction:
+        raise RuntimeError("文件操作需要有效事务")
+    conn.aborted.append(callback)
+
+
+def unlink_owned(path: Path, expected: os.stat_result) -> None:
+    """Never remove a replacement or turn a committed upload into a failed response."""
+    try:
+        if os.path.samestat(path.lstat(), expected):
+            path.unlink()
+    except FileNotFoundError:
+        pass
+    except OSError:
+        logging.getLogger(__name__).warning("上传文件清理未完成，请检查数据目录权限")
+
+
+def _cleanup(callbacks: Iterable[Callable[[], None]]) -> None:
+    for callback in callbacks:
+        try:
+            callback()
+        except OSError:
+            # The database outcome is authoritative. Leave interrupted cleanup to recovery.
+            logging.getLogger(__name__).warning(
+                "事务文件清理未完成，请检查数据目录权限"
+            )
+
+
 @contextmanager
 def connect(*, write: bool = False) -> Iterator[sqlite3.Connection]:
+    if maintenance():
+        raise ValueError("BugPilot 正在升级维护，请稍后重试")
+    path = home() / "bugpilot.sqlite3"
+    readonly = _read_only.get()
+    if write and readonly:
+        raise ValueError("只读检查不能写入数据库")
     conn = sqlite3.connect(
-        home() / "bugpilot.sqlite3",
+        path.absolute().as_uri() + "?mode=ro" if readonly else path,
+        uri=readonly,
         timeout=10,
         isolation_level=None,
         check_same_thread=False,
+        factory=_Connection,
     )
+    conn.committed = []
+    conn.aborted = []
     conn.row_factory = sqlite3.Row
     try:
         conn.execute("PRAGMA foreign_keys=ON")
         conn.execute("BEGIN IMMEDIATE" if write else "BEGIN")
-        yield conn
-        conn.commit()
+        _check_version(conn)
+        try:
+            yield conn
+            conn.commit()
+        except BaseException:
+            # Clean up before close releases a writer's lock and row IDs can be reused.
+            _cleanup(reversed(conn.aborted))
+            raise
+        else:
+            _cleanup(conn.committed)
     finally:
         conn.close()
 
 
-def setup() -> None:
+_PRIVATE_DIRS = ("wechat", "tools", "logs", "notify")
+
+
+def validate_data_root(*, upgrading: bool = False) -> Path:
+    """Validate existing paths without creating the data root or applying migrations."""
     root = home()
-    root.mkdir(mode=0o700, parents=True, exist_ok=True)
+    if not upgrading and maintenance():
+        raise ValueError("BugPilot 正在升级维护，请稍后重试")
     if root.is_symlink() or root.stat().st_uid != os.getuid():
         raise ValueError("数据目录必须归当前用户所有且不能是符号链接")
     if root.stat().st_mode & 0o077:
         raise ValueError(f"数据目录权限过宽，请设置为 0700：{root}")
-    wechat_dirs = ("wechat", "tools", "logs", "notify")
     for name in (
         "attachments",
         "qr",
-        *wechat_dirs,
+        *_PRIVATE_DIRS,
         "schema.lock",
         "worker.lock",
         "merge.lock",
@@ -483,7 +593,7 @@ def setup() -> None:
             info = (root / name).lstat()
         except FileNotFoundError:
             continue
-        if name in wechat_dirs:
+        if name in _PRIVATE_DIRS:
             safe = (
                 stat.S_ISDIR(info.st_mode)
                 and info.st_uid == os.getuid()
@@ -495,14 +605,49 @@ def setup() -> None:
             safe = stat.S_ISREG(info.st_mode) and info.st_nlink == 1
         if not safe:
             raise ValueError(f"拒绝使用异常的受管路径：{name}")
-    for name in ("attachments", *wechat_dirs):
+    return root
+
+
+def setup(*, upgrade: Callable[[], None] | None = None) -> None:
+    if _read_only.get():
+        raise ValueError("只读检查不能初始化数据库")
+    home().mkdir(mode=0o700, parents=True, exist_ok=True)
+    root = validate_data_root(upgrading=bool(upgrade))
+    for name in ("attachments", *_PRIVATE_DIRS):
         (root / name).mkdir(mode=0o700, exist_ok=True)
     # Both launch agents start together. WAL selection needs an exclusive first open.
     with (root / "schema.lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
-        conn = sqlite3.connect(root / "bugpilot.sqlite3", timeout=10)
+        path = root / "bugpilot.sqlite3"
+        fresh = not path.exists()
+        # 邀请码保存在数据库中。主文件和由 SQLite 继承权限的日志仅供当前用户读取。
+        fd = os.open(path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
         try:
-            conn.execute("PRAGMA journal_mode=WAL")
+            info = os.fstat(fd)
+            if (
+                not stat.S_ISREG(info.st_mode)
+                or info.st_uid != os.getuid()
+                or info.st_nlink != 1
+            ):
+                raise ValueError("数据库必须是归当前用户所有的独立文件")
+            if info.st_mode & 0o077:
+                os.fchmod(fd, 0o600)
+        finally:
+            os.close(fd)
+        # Explicit transaction control prevents executescript from committing an
+        # incomplete migration. Closing on any error rolls back schema and data.
+        conn = sqlite3.connect(path, timeout=10, autocommit=True)
+        try:
+            version = _check_version(conn, installing=fresh or bool(upgrade))
+            if not upgrade:
+                conn.execute("PRAGMA journal_mode=WAL")
+            # Rebuilding referenced tables must not cascade into still-valid tokens.
+            conn.execute("PRAGMA foreign_keys=OFF")
+            conn.execute("BEGIN IMMEDIATE")
+            if upgrade:
+                upgrade()
+            elif maintenance():
+                raise ValueError("BugPilot 正在升级维护，请稍后重试")
             conn.executescript(SCHEMA)
             # 旧库升级：users.code 存明文邀请码以便管理员随时查看；旧数据无法恢复，留空待重置。
             columns = {row[1] for row in conn.execute("PRAGMA table_info(users)")}
@@ -516,16 +661,13 @@ def setup() -> None:
                 "SELECT 1 FROM users WHERE admin=0 AND email!='' "
                 "GROUP BY email HAVING count(*)>1 LIMIT 1"
             ).fetchone():
-                conn.execute("BEGIN IMMEDIATE")
                 merge_identities(conn)
-                conn.commit()
             # 旧库升级：projects.auto_merge 表示确认后自动合入本地基线；新增时
             # BugPilot 自身项目设为 1，保持它原有的“预览确认后合入”行为，其余默认关闭。
             columns = {row[1] for row in conn.execute("PRAGMA table_info(projects)")}
             if "auto_merge" not in columns:
                 from .preview import is_bugpilot_source
 
-                conn.execute("BEGIN IMMEDIATE")
                 conn.execute(
                     "ALTER TABLE projects ADD COLUMN auto_merge INTEGER NOT NULL DEFAULT 0"
                 )
@@ -542,14 +684,12 @@ def setup() -> None:
                         conn.execute(
                             "UPDATE projects SET auto_merge=1 WHERE id=?", (pid,)
                         )
-                conn.commit()
             # 旧库升级：projects.main_branch 记录管理员选择的主分支；已有项目一律视为未选择，
             # 登记的主分支按新的默认顺序重算，任一仓库读不到的项目保持原登记。
             columns = {row[1] for row in conn.execute("PRAGMA table_info(projects)")}
             if "main_branch" not in columns:
                 from . import projects
 
-                conn.execute("BEGIN IMMEDIATE")
                 conn.execute(
                     "ALTER TABLE projects ADD COLUMN main_branch TEXT NOT NULL DEFAULT ''"
                 )
@@ -566,7 +706,6 @@ def setup() -> None:
                         "UPDATE projects SET repos=? WHERE id=?",
                         (json.dumps(repos, ensure_ascii=False), pid),
                     )
-                conn.commit()
             # 旧库升级：构建配方三列与监听路径（登记命令之前登记的行一律视为尚未登记构建命令）。
             build_columns = {
                 row[1] for row in conn.execute("PRAGMA table_info(build_configs)")
@@ -619,7 +758,6 @@ def setup() -> None:
                 or "robots" not in cfg_cols
                 or "robot" not in run_cols
             ):
-                conn.execute("BEGIN IMMEDIATE")
                 conn.execute("DROP INDEX IF EXISTS wechat_ready_slot")
                 conn.execute("UPDATE wechat_runs SET ready_slot=0 WHERE ready_slot=1")
                 if "robots" not in cfg_cols:
@@ -636,7 +774,6 @@ def setup() -> None:
                         "ALTER TABLE wechat_runs ADD COLUMN robot INTEGER NOT NULL DEFAULT 0 "
                         "CHECK(robot BETWEEN 0 AND 30)"
                     )
-                conn.commit()
             # 旧库升级：runs.number 允许为空表示项目主分支预览（wechat/build/preview），
             # install_tokens.number 同步允许为空。原地事务重建并保留编号、全部数据、
             # 原有索引与外键引用；重复启动不重复迁移。
@@ -661,25 +798,15 @@ def setup() -> None:
                     and "stage IN ('wechat','build','preview')" not in runs_ddl
                 )
             ]
-            if rebuild:
-                # Only this short-lived setup connection may rebuild referenced tables.
-                # Do not let dropping the old runs table cascade into still-valid tokens.
-                conn.execute("PRAGMA foreign_keys=OFF")
-                with conn:
-                    conn.execute("BEGIN IMMEDIATE")
-                    for table, schema in rebuild:
-                        temp = f"{table}_new"
-                        _rebuild_table(
-                            conn, table, temp, schema(temp, if_not_exists=False)
-                        )
-                    for table, _ in rebuild:
-                        issues = conn.execute(
-                            f"PRAGMA foreign_key_check({table})"
-                        ).fetchall()
-                        if issues:
-                            raise sqlite3.IntegrityError(
-                                f"{table} 有 {len(issues)} 处无效关联，请检查旧库；项目预览升级已回滚"
-                            )
+            for table, schema in rebuild:
+                temp = f"{table}_new"
+                _rebuild_table(conn, table, temp, schema(temp, if_not_exists=False))
+            for table, _ in rebuild:
+                issues = conn.execute(f"PRAGMA foreign_key_check({table})").fetchall()
+                if issues:
+                    raise sqlite3.IntegrityError(
+                        f"{table} 有 {len(issues)} 处无效关联，请检查旧库；项目预览升级已回滚"
+                    )
             # 旧库升级：将 runs 唯一运行槽拆分为修复（serial_worker）与合入（serial_merge），
             # 使本地基线合入不再被耗时 AI 修复阻塞，同时各自保持全局串行。
             serial_sql = (
@@ -689,7 +816,6 @@ def setup() -> None:
                 or ("",)
             )[0] or ""
             if "stage!='merge'" not in serial_sql:
-                conn.execute("BEGIN IMMEDIATE")
                 conn.execute("DROP INDEX IF EXISTS serial_worker")
                 conn.execute(
                     "CREATE UNIQUE INDEX IF NOT EXISTS serial_worker ON runs(result) "
@@ -699,7 +825,36 @@ def setup() -> None:
                     "CREATE UNIQUE INDEX IF NOT EXISTS serial_merge ON runs(result) "
                     "WHERE result='running' AND stage='merge'"
                 )
-                conn.commit()
+            columns = {row[1] for row in conn.execute("PRAGMA table_info(bugs)")}
+            if "updated_at" not in columns:
+                conn.execute(
+                    "ALTER TABLE bugs ADD COLUMN updated_at TEXT NOT NULL DEFAULT ''"
+                )
+                if "created_at" in columns:
+                    conn.execute("UPDATE bugs SET updated_at=coalesce(created_at,'')")
+            # Rebuilds of legacy runs tables remove their secondary indexes.
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS project_bugs ON bugs(project_id,updated_at DESC,number DESC)"
+            )
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS recent_bugs ON bugs(updated_at DESC,number DESC,project_id)"
+            )
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS project_runs ON runs(project_id,id DESC)"
+            )
+            if version != SCHEMA_VERSION:
+                conn.execute(f"PRAGMA user_version={SCHEMA_VERSION}")
+            if (fresh or upgrade) and RELEASE.parent == root / "versions":
+                save_setting(conn, "db_release", RELEASE.name)
+                save_setting(conn, "db_min_version", SCHEMA_MIN_VERSION)
+            if upgrade and (
+                conn.execute("PRAGMA integrity_check").fetchone()[0] != "ok"
+                or conn.execute("PRAGMA foreign_key_check").fetchone()
+            ):
+                raise sqlite3.IntegrityError("升级后的数据库校验失败")
+            conn.execute("COMMIT")
+            if upgrade:
+                conn.execute("PRAGMA journal_mode=WAL")
         finally:
             conn.close()
 

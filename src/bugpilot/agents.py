@@ -372,8 +372,8 @@ def _default_active(
     return next(iter(models))
 
 
-def config(conn: sqlite3.Connection, *, refresh: bool = False) -> AgentConfig:
-    value = db.setting(conn, "agents")
+def config(conn: sqlite3.Connection | None, *, refresh: bool = False) -> AgentConfig:
+    value = db.setting(conn, "agents") if conn is not None else ""
     if not value:
         return AgentConfig(
             active=_default_active(refresh=refresh), favorites=[], interval_minutes=30
@@ -487,6 +487,8 @@ def _sync_shared_snapshot(directory: str) -> None:
 
 def _write_shared_snapshot(directory: str) -> None:
     """Persist non-sensitive model catalogue and readiness status atomically to data root."""
+    if db.is_read_only():
+        return
     path = _cache_path()
     if path is None:
         return

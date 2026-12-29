@@ -1,4 +1,4 @@
-from contextlib import redirect_stderr, redirect_stdout
+from contextlib import closing, redirect_stderr, redirect_stdout
 from io import BytesIO, StringIO
 import fcntl
 import hashlib
@@ -8,6 +8,7 @@ from pathlib import Path
 import plistlib
 import shlex
 import shutil
+import sqlite3
 import subprocess
 import sys
 import tarfile
@@ -592,6 +593,52 @@ class InstallerTests(unittest.TestCase):
             self.assertEqual(install.current_release(root), release)
             self.assertEqual(refreshed, [targets["bugpilot"]])
 
+    def test_first_boot_failure_keeps_the_program_bound_to_the_new_database(self):
+        from bugpilot import db
+
+        root = self.base / "fresh"
+        self.enterContext(install.installation_lock(root))
+        release = (
+            root / "versions" / (install.release_version(install.SOURCE) + "-fresh")
+        )
+        (release / ".install").mkdir(parents=True)
+        (release / "src/bugpilot").mkdir(parents=True)
+        for name in ("__init__.py", "db.py"):
+            shutil.copyfile(
+                install.SOURCE / "src/bugpilot" / name, release / "src/bugpilot" / name
+            )
+        wrapper = install.wrapper_data(root, "/usr/bin", "demo.local", None)
+        (release / ".install/bugpilot").write_bytes(wrapper)
+        (release / "Caddyfile").write_text("fresh")
+        (root / "caddy").mkdir()
+
+        def fail_after_setup(*args, **kwargs):
+            db.setup()
+            raise install.InstallError("health")
+
+        agents = Mock()
+        with (
+            patch.dict(os.environ, {"BUGPILOT_HOME": str(root)}),
+            patch.object(db, "RELEASE", release),
+            patch.object(install, "wait_for_services", side_effect=fail_after_setup),
+            self.assertRaisesRegex(install.InstallError, "已保留 current"),
+        ):
+            install.activate(
+                root,
+                None,
+                release,
+                {"bugpilot": wrapper},
+                {"bugpilot": self.base / "cli"},
+                {},
+                agents,
+                [],
+                None,
+            )
+        self.assertEqual(agents.stop.call_count, len(install.LABELS))
+        self.assertEqual(install.current_release(root), release)
+        self.assertTrue((root / "bugpilot.sqlite3").is_file())
+        install.check_existing_database(root, release)
+
     def test_dry_run_does_not_create_managed_files(self):
         if (
             sys.platform != "darwin"
@@ -678,6 +725,57 @@ class InstallerTests(unittest.TestCase):
         self.assertIn("https://demo.local:9443", result.stdout)
         self.assertEqual(list(user.iterdir()), [])
 
+    def test_dry_run_reports_conflicting_ports_and_path_source_without_writes(self):
+        source = self.release_source()
+        path = self.terminal_bin("preflight")
+        user = self.base / "user"
+        root = user / "dry"
+        out = StringIO()
+        with (
+            patch.dict(
+                os.environ,
+                {"HOME": str(user), "PATH": path, "BUGPILOT_HOME": str(root)},
+                clear=True,
+            ),
+            patch.object(install, "SOURCE", source),
+            patch.object(
+                install,
+                "check_free_ports",
+                side_effect=install.InstallError("port 29555 busy"),
+            ) as precheck,
+            patch.object(install, "stage") as stage,
+            redirect_stdout(out),
+        ):
+            install.main(
+                [
+                    "--dry-run",
+                    "--lan-host",
+                    "demo.local",
+                    "--lan-ip",
+                    "192.168.9.6",
+                    "--api-port",
+                    "29555",
+                ]
+            )
+        stage.assert_not_called()
+        self.assertEqual(precheck.call_args.kwargs["api_port"], 29555)
+        self.assertIn("port 29555 busy", out.getvalue())
+        self.assertIn("PATH", out.getvalue())
+        self.assertIn("3.13", out.getvalue())
+        self.assertFalse(root.exists())
+
+    def test_loaded_agent_does_not_exempt_a_new_port(self):
+        with (
+            patch.object(install, "exported", return_value=None),
+            patch("socket.socket") as sock,
+        ):
+            sock.return_value.__enter__.return_value.bind.side_effect = OSError("busy")
+            install.check_free_ports(None, install.LABELS, previous=self.base)
+            with self.assertRaisesRegex(install.InstallError, "29555"):
+                install.check_free_ports(
+                    None, install.LABELS, previous=self.base, api_port=29555
+                )
+
     def test_custom_ports_flow_into_templates_and_wrapper(self):
         self.assertEqual(
             install.validated_ports(9443, 19761, 19762), (9443, 19761, 19762)
@@ -737,7 +835,10 @@ class InstallerTests(unittest.TestCase):
         self.assertIn("export BUGPILOT_EXTERNAL_PORT=19762", wrapper)
 
     def test_installer_accepts_any_python_3_13_patch_and_rejects_other_minors(self):
-        with patch.object(install.sys, "platform", "darwin"):
+        with (
+            patch.object(install.sys, "platform", "darwin"),
+            patch.dict(os.environ, {"BUGPILOT_HOME": str(self.base / "test-home")}),
+        ):
             for version in ((3, 12, 9, "final", 0), (3, 14, 0, "final", 0)):
                 with patch.object(install.sys, "version_info", version):
                     with self.assertRaisesRegex(install.InstallError, "Python 3.13"):
@@ -776,7 +877,564 @@ class InstallerTests(unittest.TestCase):
         (source / "src/bugpilot/__init__.py").write_text('__version__ = "0.1.0"')
         with self.assertRaisesRegex(install.InstallError, "downgrade"):
             self.run_installer(source, tools, "upgrade")
+        with self.assertRaisesRegex(install.InstallError, "downgrade"):
+            self.run_installer(source, tools, "install")
         self.assertEqual(install.current_release(root), previous)
+
+    def test_existing_install_requires_consistent_release_identity(self):
+        source = self.release_source()
+        tools = self.terminal_bin("terminal")
+        _, root = self.run_installer(source, tools, "install")
+        old = install.current_release(root)
+        (old / "src/bugpilot/__init__.py").write_text('__version__ = "9.9.9"')
+        for action in ("install", "upgrade"):
+            with self.assertRaises(install.InstallError):
+                self.run_installer(source, tools, action)
+        self.assertEqual(install.current_release(root), old)
+
+    def test_database_rejects_future_schema_and_blocks_writes_in_maintenance(self):
+        from bugpilot import db
+        from bugpilot.api import create_app
+        from fastapi.testclient import TestClient
+
+        self.enterContext(patch.dict(os.environ, {"BUGPILOT_HOME": str(self.base)}))
+        db.setup()
+        database = self.base / "bugpilot.sqlite3"
+        with closing(sqlite3.connect(database)) as conn:
+            current = conn.execute("PRAGMA user_version").fetchone()[0]
+            self.assertGreater(current, 0)
+            conn.execute("PRAGMA user_version=999")
+            with self.assertRaisesRegex(ValueError, "版本"):
+                db.setup()
+            with self.assertRaisesRegex(ValueError, "版本"), db.connect(write=True):
+                self.fail("a future database was opened for writing")
+            self.assertEqual(conn.execute("PRAGMA user_version").fetchone()[0], 999)
+            conn.execute(f"PRAGMA user_version={current}")
+        marker = self.base / ".upgrade.json"
+        marker.write_text("{}")
+        with self.assertRaisesRegex(ValueError, "维护"):
+            db.setup()
+        with self.assertRaisesRegex(ValueError, "维护"), db.connect(write=True):
+            self.fail("CLI/worker opened a maintenance database")
+        with (
+            patch("bugpilot.agents.start_background_refresh") as refresh,
+            TestClient(
+                create_app(warm_agents=True), base_url="http://localhost"
+            ) as api,
+            TestClient(create_app("external")) as external,
+        ):
+            self.assertEqual(api.get("/healthz").status_code, 200)
+            self.assertEqual(external.get("/healthz").status_code, 403)
+            self.assertEqual(api.get("/api/me").status_code, 503)
+            self.assertEqual(
+                api.post("/api/login", json={"code": "x"}).status_code, 503
+            )
+            refresh.assert_not_called()
+            marker.unlink()
+            self.assertNotEqual(api.get("/api/me").status_code, 503)
+
+    def legacy_upgrade(self, *, services=False):
+        """Real pre-versioned schema and staged migration code, no launchctl or pip."""
+        source = self.release_source()
+        tools = self.terminal_bin("terminal")
+        wrapper, root = self.run_installer(source, tools, "install")
+        self.enterContext(
+            patch.dict(
+                os.environ,
+                {"BUGPILOT_HOME": str(root), "HOME": str(root.parent), "PATH": tools},
+            )
+        )
+        old = install.current_release(root)
+        release = (
+            root / "versions" / (install.release_version(install.SOURCE) + "-test")
+        )
+        shutil.copytree(old / ".install", release / ".install")
+        shutil.copytree(
+            install.SOURCE / "src/bugpilot",
+            release / "src/bugpilot",
+            ignore=shutil.ignore_patterns("__pycache__"),
+        )
+        (release / "scripts").mkdir()
+        shutil.copyfile(
+            install.SOURCE / "scripts/install.py", release / "scripts/install.py"
+        )
+        (release / ".venv/bin").mkdir(parents=True)
+        install.atomic_write(
+            release / ".venv/bin/python",
+            f'#!/bin/sh\nexec {shlex.quote(sys.executable)} "$@"\n'.encode(),
+            0o700,
+        )
+        (release / "Caddyfile").write_text("new")
+        (root / install.CADDYFILE).write_text("old")
+        for name in ("attachments/keep", "wechat/key", "certs/key", "caddy/data/keep"):
+            path = root / name
+            path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+            path.write_bytes(b"keep")
+        conn = self.enterContext(closing(sqlite3.connect(root / "bugpilot.sqlite3")))
+        conn.executescript("""
+            PRAGMA journal_mode=WAL;
+            CREATE TABLE settings(key TEXT PRIMARY KEY, value TEXT NOT NULL);
+            CREATE TABLE users(id INTEGER PRIMARY KEY, name TEXT NOT NULL,
+              email TEXT NOT NULL DEFAULT '', admin INTEGER NOT NULL DEFAULT 0,
+              code_hash TEXT NOT NULL UNIQUE);
+            INSERT INTO users VALUES(1,'old','','1','sample');
+            INSERT INTO users VALUES(2,'visitor','tester@example.invalid',0,'visitor-hash');
+            CREATE TABLE projects(id TEXT PRIMARY KEY, name TEXT, root TEXT,
+              access TEXT, enabled INTEGER, repos TEXT, fault TEXT, round INTEGER);
+            INSERT INTO projects VALUES('P0001','old','/unused','lan',0,'[]','',0);
+            CREATE TABLE members(project_id TEXT REFERENCES projects(id),
+              user_id INTEGER REFERENCES users(id), PRIMARY KEY(project_id,user_id));
+            INSERT INTO members VALUES('P0001',2);
+            CREATE TABLE bugs(project_id TEXT NOT NULL REFERENCES projects(id), number INTEGER NOT NULL,
+              reporter_id INTEGER NOT NULL REFERENCES users(id), reporter TEXT NOT NULL,
+              description TEXT NOT NULL, priority INTEGER NOT NULL CHECK(priority BETWEEN 0 AND 3),
+              module TEXT NOT NULL, device TEXT NOT NULL, version TEXT NOT NULL,
+              steps TEXT NOT NULL, expected TEXT NOT NULL, test_version TEXT NOT NULL DEFAULT '',
+              status TEXT NOT NULL DEFAULT 'pending', created_at TEXT NOT NULL,
+              PRIMARY KEY(project_id,number));
+            INSERT INTO bugs VALUES ('P0001',1,2,'visitor','legacy',1,'','','','','','','closed','t');
+            CREATE TABLE attachments(id INTEGER PRIMARY KEY, project_id TEXT, number INTEGER,
+              filename TEXT UNIQUE, media_type TEXT, FOREIGN KEY(project_id,number) REFERENCES bugs);
+            INSERT INTO attachments VALUES(1,'P0001',1,'keep','image/png');
+            CREATE TABLE runs(id INTEGER PRIMARY KEY, project_id TEXT, number INTEGER NOT NULL,
+              stage TEXT, result TEXT, started_at TEXT, heartbeat INTEGER, branch TEXT);
+            INSERT INTO runs VALUES(7,'P0001',1,'build','ready','t',0,'main');
+            CREATE TABLE build_runs(run_id INTEGER PRIMARY KEY REFERENCES runs(id),
+              platform TEXT NOT NULL, origin TEXT NOT NULL, step TEXT NOT NULL DEFAULT '');
+            INSERT INTO build_runs VALUES(7,'android','manual','ready');
+            CREATE TABLE install_tokens(token_hash TEXT PRIMARY KEY,
+              project_id TEXT REFERENCES projects(id), number INTEGER NOT NULL,
+              platform TEXT, run_id INTEGER REFERENCES runs(id), user_id INTEGER REFERENCES users(id),
+              created_at TEXT, expires_at TEXT);
+            INSERT INTO install_tokens VALUES('fixture','P0001',1,'android',7,2,'t','later');
+            INSERT INTO settings VALUES('wal-sentinel','old');
+        """)
+        self.assertGreater((root / "bugpilot.sqlite3-wal").stat().st_size, 0)
+        self.enterContext(patch.object(install, "refresh_qr"))
+        self.enterContext(redirect_stdout(StringIO()))
+        agents = Mock() if services else None
+        targets = {"bugpilot": wrapper}
+        if agents:
+            active = set()
+            agents.loaded.side_effect = lambda files: list(active)
+            agents.start.side_effect = active.add
+            agents.stop.side_effect = active.remove
+        args = (
+            root,
+            old,
+            release,
+            {"bugpilot": wrapper.read_bytes()},
+            targets,
+            install.owned_files(old, targets),
+            agents,
+            [],
+            None,
+        )
+        return root, old, release, conn, args
+
+    def test_same_version_upgrade_rehearses_real_migration_and_keeps_private_wal_backup(
+        self,
+    ):
+        from bugpilot import api
+
+        root, old, release, conn, args = self.legacy_upgrade()
+        with conn:
+            conn.execute("ALTER TABLE users ADD COLUMN legacy_note TEXT")
+        install.activate(*args)
+        self.assertEqual(install.current_release(root), release)
+        self.assertTrue(old.is_dir())
+        self.assertFalse((root / ".upgrade.json").exists())
+        self.assertEqual(conn.execute("PRAGMA integrity_check").fetchone()[0], "ok")
+        self.assertEqual(conn.execute("PRAGMA foreign_key_check").fetchall(), [])
+        self.assertEqual(
+            conn.execute("SELECT id,number FROM runs").fetchall(), [(7, 1)]
+        )
+        self.assertEqual(
+            conn.execute("SELECT code FROM users").fetchall(), [("",), ("",)]
+        )
+        self.assertEqual(
+            conn.execute(
+                "SELECT u.email,b.description,a.filename,t.token_hash FROM install_tokens t "
+                "JOIN members m USING(project_id,user_id) JOIN users u ON u.id=m.user_id "
+                "JOIN bugs b USING(project_id,number) JOIN attachments a USING(project_id,number) "
+                "JOIN runs r ON r.id=t.run_id WHERE t.run_id=7"
+            ).fetchall(),
+            [("tester@example.invalid", "legacy", "keep", "fixture")],
+        )
+        self.assertGreater(conn.execute("PRAGMA user_version").fetchone()[0], 0)
+        for index, columns in (
+            ("project_bugs", ["project_id", "updated_at", "number"]),
+            ("recent_bugs", ["updated_at", "number", "project_id"]),
+            ("project_runs", ["project_id", "id"]),
+        ):
+            self.assertEqual(
+                [row[2] for row in conn.execute(f"PRAGMA index_info({index})")],
+                columns,
+            )
+        self.assertEqual(
+            conn.execute(
+                "SELECT value FROM settings WHERE key='db_release'"
+            ).fetchone()[0],
+            release.name,
+        )
+        backup = root / "backups" / release.name / "bugpilot.sqlite3"
+        self.assertEqual(backup.parent.stat().st_mode & 0o777, 0o700)
+        self.assertEqual(backup.stat().st_mode & 0o777, 0o600)
+        with closing(sqlite3.connect(backup)) as saved:
+            self.assertEqual(saved.execute("PRAGMA user_version").fetchone()[0], 0)
+            self.assertEqual(
+                saved.execute("SELECT * FROM settings").fetchall(),
+                [("wal-sentinel", "old")],
+            )
+            self.assertNotIn(
+                "code", [c[1] for c in saved.execute("PRAGMA table_info(users)")]
+            )
+        for name in ("attachments/keep", "wechat/key", "certs/key", "caddy/data/keep"):
+            self.assertEqual((root / name).read_bytes(), b"keep")
+
+        conn.row_factory = sqlite3.Row
+        request = Mock()
+        request.app.state.external = False
+        user = conn.execute("SELECT * FROM users WHERE id=2").fetchone()
+        ctx = api.Context(conn, request, user_row=user)
+        with conn:
+            ctx.event("P0001", 1, "comment", "after migration")
+        detail = api.detail("P0001", 1, ctx)
+        self.assertEqual(detail.bug.reporter, "visitor")
+        self.assertEqual(detail.events[-1].text, "after migration")
+        self.assertEqual(detail.runs[0].id, 7)
+        self.assertEqual(detail.runs[0].platform, "android")
+
+    def test_rehearsal_rejects_missing_application_columns_before_switch(self):
+        root, old, release, conn, args = self.legacy_upgrade(services=True)
+        with conn:
+            conn.execute("ALTER TABLE bugs DROP COLUMN description")
+        with (
+            patch.object(install, "wait_for_services") as health,
+            self.assertRaisesRegex(install.InstallError, "预演"),
+        ):
+            install.activate(*args)
+        health.assert_not_called()
+        args[6].start.assert_not_called()
+        self.assertEqual(install.current_release(root), old)
+        self.assertFalse((root / ".upgrade.json").exists())
+        self.assertEqual(conn.execute("PRAGMA user_version").fetchone()[0], 0)
+
+    def test_upgrade_rejects_low_space_before_switch(self):
+        root, old, release, conn, args = self.legacy_upgrade()
+        with patch.object(install.shutil, "disk_usage", return_value=Mock(free=0)):
+            with self.assertRaisesRegex(install.InstallError, "空间"):
+                install.activate(*args)
+        self.assertEqual(install.current_release(root), old)
+        self.assertFalse((root / ".upgrade.json").exists())
+        self.assertEqual(conn.execute("PRAGMA user_version").fetchone()[0], 0)
+
+    def test_rehearsal_failure_leaves_original_schema_untouched(self):
+        root, old, release, conn, args = self.legacy_upgrade()
+        with conn:
+            conn.execute("UPDATE runs SET project_id='missing'")
+        with self.assertRaisesRegex(install.InstallError, "预演"):
+            install.activate(*args)
+        self.assertEqual(install.current_release(root), old)
+        self.assertFalse((root / ".upgrade.json").exists())
+        self.assertNotIn(
+            "code", [c[1] for c in conn.execute("PRAGMA table_info(users)")]
+        )
+
+    def test_health_failure_before_commit_stops_new_services_and_restores_configuration(
+        self,
+    ):
+        root, old, release, conn, args = self.legacy_upgrade(services=True)
+        with patch.object(
+            install, "wait_for_services", side_effect=install.InstallError("health")
+        ):
+            with self.assertRaisesRegex(install.InstallError, "health"):
+                install.activate(*args)
+        self.assertEqual(install.current_release(root), old)
+        self.assertFalse((root / ".upgrade.json").exists())
+        self.assertEqual(args[6].loaded({}), [])
+        self.assertEqual((root / install.CADDYFILE).read_text(), "old")
+        self.assertEqual(conn.execute("PRAGMA user_version").fetchone()[0], 0)
+
+    def test_failed_bootstrap_restores_matching_old_program_only(self):
+        root, old, release, conn, args = self.legacy_upgrade(services=True)
+        agents = args[6]
+        agents.start.side_effect = install.InstallError("bootstrap")
+        with self.assertRaisesRegex(install.InstallError, "bootstrap"):
+            install.activate(*args)
+        self.assertEqual(install.current_release(root), old)
+        self.assertFalse((root / ".upgrade.json").exists())
+        self.assertEqual(conn.execute("PRAGMA user_version").fetchone()[0], 0)
+        self.assertEqual((root / "attachments/keep").read_bytes(), b"keep")
+
+    def test_failed_legacy_service_recovery_stops_writers_and_can_retry(self):
+        root, old, release, conn, args = self.legacy_upgrade(services=True)
+        marker = root / install.UPGRADE
+        agents, loaded = args[6:8]
+        loaded.extend(install.LABELS)
+        for label in loaded:
+            agents.start(label)
+        states = []
+
+        def fail_health(*a, **kw):
+            states.append((install.current_release(root), marker.exists()))
+            raise install.InstallError("health")
+
+        with (
+            patch.object(install, "wait_for_services", side_effect=fail_health),
+            self.assertRaisesRegex(install.InstallError, "保留现场"),
+        ):
+            install.activate(*args)
+        self.assertEqual(agents.loaded({}), [])
+        self.assertTrue(marker.exists())
+        self.assertEqual(states, [(release, True), (old, False)])
+        self.assertEqual(conn.execute("PRAGMA user_version").fetchone()[0], 0)
+        with patch.object(install, "wait_for_services"):
+            install.recover_upgrade(root, args[4], agents)
+        self.assertFalse(marker.exists())
+        self.assertEqual(install.current_release(root), old)
+        self.assertCountEqual(agents.loaded({}), loaded)
+
+    def test_recovery_quiesces_remaining_legacy_jobs_before_refusing_new_writes(self):
+        root, old, release, conn, args = self.legacy_upgrade(services=True)
+        agents, loaded = args[6:8]
+        loaded.extend(install.LABELS)
+        for label in loaded:
+            agents.start(label)
+        with (
+            patch.object(agents, "stop", side_effect=SystemExit),
+            self.assertRaises(SystemExit),
+        ):
+            install.activate(*args)
+        self.assertEqual(install.current_release(root), old)
+        self.assertTrue((root / install.UPGRADE).exists())
+        with conn:
+            conn.execute("UPDATE settings SET value='new' WHERE key='wal-sentinel'")
+        with self.assertRaisesRegex(install.InstallError, "新写入"):
+            install.recover_upgrade(root, args[4], agents)
+        self.assertEqual(agents.loaded({}), [])
+        self.assertTrue((root / install.UPGRADE).exists())
+        self.assertEqual(
+            conn.execute(
+                "SELECT value FROM settings WHERE key='wal-sentinel'"
+            ).fetchone()[0],
+            "new",
+        )
+
+    def test_failed_old_service_start_preserves_intervening_writes(self):
+        root, old, release, conn, args = self.legacy_upgrade(services=True)
+        agents, loaded = args[6:8]
+        loaded.extend(install.LABELS)
+        for label in loaded:
+            agents.start(label)
+        start = agents.start.side_effect
+
+        def partial_start(label):
+            start(label)
+            if install.current_release(root) == old:
+                with conn:
+                    conn.execute(
+                        "UPDATE settings SET value='new' WHERE key='wal-sentinel'"
+                    )
+                raise install.InstallError("bootstrap")
+
+        agents.start.side_effect = partial_start
+        with (
+            patch.object(
+                install, "wait_for_services", side_effect=install.InstallError("health")
+            ),
+            self.assertRaisesRegex(install.InstallError, "bootstrap"),
+        ):
+            install.activate(*args)
+        self.assertEqual(agents.loaded({}), [])
+        with self.assertRaisesRegex(install.InstallError, "新写入"):
+            install.recover_upgrade(root, args[4], agents)
+        self.assertTrue((root / install.UPGRADE).exists())
+        self.assertEqual(agents.loaded({}), [])
+        self.assertEqual(
+            conn.execute(
+                "SELECT value FROM settings WHERE key='wal-sentinel'"
+            ).fetchone()[0],
+            "new",
+        )
+
+    def test_committed_migration_stays_in_maintenance_until_service_recovery(self):
+        root, old, release, conn, args = self.legacy_upgrade(services=True)
+        failure = install.InstallError("health")
+        with (
+            patch.object(
+                install, "wait_for_services", side_effect=[None, failure, failure]
+            ),
+            self.assertRaisesRegex(install.InstallError, "保留现场"),
+        ):
+            install.activate(*args)
+        self.assertTrue((root / ".upgrade.json").is_file())
+        self.assertEqual(install.current_release(root), release)
+        self.assertGreater(conn.execute("PRAGMA user_version").fetchone()[0], 0)
+        with conn:
+            conn.execute("UPDATE settings SET value='new' WHERE key='wal-sentinel'")
+        agents = args[6]
+        agents.stop(install.LABELS[0])
+        with (
+            patch.object(
+                agents, "start", side_effect=install.InstallError("bootstrap")
+            ),
+            self.assertRaisesRegex(install.InstallError, "bootstrap"),
+        ):
+            install.recover_upgrade(root, args[4], agents)
+        self.assertTrue((root / ".upgrade.json").is_file())
+        with patch.object(install, "wait_for_services") as health:
+            install.recover_upgrade(root, args[4], agents)
+            self.assertEqual(health.call_args.kwargs["expected_release"], release.name)
+        self.assertFalse((root / ".upgrade.json").exists())
+        self.assertEqual(install.current_release(root), release)
+        self.assertEqual(
+            conn.execute(
+                "SELECT value FROM settings WHERE key='wal-sentinel'"
+            ).fetchone()[0],
+            "new",
+        )
+
+    def test_migration_failure_rolls_back_all_ddl_and_user_version(self):
+        root, old, release, conn, args = self.legacy_upgrade()
+        conn.executescript("""
+            CREATE TRIGGER fail_receipt BEFORE INSERT ON settings WHEN NEW.key='db_release'
+            BEGIN SELECT RAISE(ABORT, 'injected receipt failure'); END;
+        """)
+        with self.assertRaisesRegex(install.InstallError, "数据库迁移失败"):
+            install.activate(*args)
+        self.assertEqual(install.current_release(root), old)
+        self.assertEqual(conn.execute("PRAGMA user_version").fetchone()[0], 0)
+        self.assertEqual(
+            conn.execute("SELECT * FROM members").fetchall(), [("P0001", 2)]
+        )
+        self.assertNotIn(
+            "code", [c[1] for c in conn.execute("PRAGMA table_info(users)")]
+        )
+        self.assertFalse((root / ".upgrade.json").exists())
+
+    def test_backup_damage_during_activation_never_reopens_for_business(self):
+        root, old, release, conn, args = self.legacy_upgrade(services=True)
+        backup = root / "backups" / release.name / "bugpilot.sqlite3"
+        with (
+            patch.object(
+                install,
+                "wait_for_services",
+                side_effect=lambda *a, **kw: backup.write_bytes(b"broken"),
+            ),
+            self.assertRaisesRegex(install.InstallError, "保留现场"),
+        ):
+            install.activate(*args)
+        self.assertTrue((root / ".upgrade.json").is_file())
+        self.assertEqual(conn.execute("PRAGMA user_version").fetchone()[0], 0)
+        self.assertEqual(
+            conn.execute("SELECT value FROM settings").fetchall(), [("old",)]
+        )
+
+    def test_new_program_cannot_claim_a_database_with_erased_receipts(self):
+        root, old, release, conn, args = self.legacy_upgrade()
+        install.activate(*args)
+        with conn:
+            conn.execute("DELETE FROM settings WHERE key LIKE 'db_%'")
+            conn.execute("PRAGMA user_version=0")
+        for action in ("install", "upgrade"):
+            with self.assertRaisesRegex(install.InstallError, "版本不匹配"):
+                install.main([action, "--no-services", "--lan-ip", "192.168.9.6"])
+        with (
+            patch.object(install, "LaunchAgents") as launcher,
+            patch.object(install, "stop_wechat") as stop,
+        ):
+            for action in ("start", "restart", "rebind", "stop", "uninstall-services"):
+                with self.assertRaisesRegex(install.InstallError, "版本不匹配"):
+                    install.main([action])
+            launcher.assert_not_called()
+            stop.assert_not_called()
+        self.assertEqual(install.current_release(root), release)
+
+    def test_upgrade_refuses_unsafe_backup_directory_and_keeps_old_service(self):
+        root, old, release, conn, args = self.legacy_upgrade(services=True)
+        outside = self.base / "other"
+        outside.mkdir()
+        (root / "backups").symlink_to(outside)
+        with self.assertRaisesRegex(install.InstallError, "symlinked"):
+            install.activate(*args)
+        self.assertEqual(install.current_release(root), old)
+        self.assertEqual(list(outside.iterdir()), [])
+        args[6].stop.assert_not_called()
+        self.assertEqual(conn.execute("PRAGMA user_version").fetchone()[0], 0)
+
+    def test_upgrade_interruption_before_migration_recovers_on_rerun(self):
+        root, old, release, conn, args = self.legacy_upgrade()
+        migrate = install.migrate
+
+        def interrupt(candidate, home, expected=""):
+            if expected:
+                raise SystemExit(1)
+            migrate(candidate, home)
+
+        with (
+            patch.object(install, "migrate", side_effect=interrupt),
+            self.assertRaises(SystemExit),
+        ):
+            install.activate(*args)
+        self.assertTrue((root / ".upgrade.json").is_file())
+        digest = json.loads((root / ".upgrade.json").read_text())["sha256"]
+        install.main(["upgrade", "--no-services"])
+        self.assertEqual(install.current_release(root), old)
+        self.assertFalse((root / ".upgrade.json").exists())
+        # A child orphaned before taking the database lock must not migrate
+        # after recovery reactivated the old release with the same snapshot.
+        with self.assertRaisesRegex(install.InstallError, "数据库迁移失败"):
+            migrate(release, root, digest)
+        self.assertEqual(conn.execute("PRAGMA user_version").fetchone()[0], 0)
+
+    def test_interruption_after_commit_uses_receipt_and_never_restores_an_old_database(
+        self,
+    ):
+        root, old, release, conn, args = self.legacy_upgrade()
+        migrate = install.migrate
+
+        def interrupt(candidate, home, expected=""):
+            migrate(candidate, home, expected)
+            if expected:
+                raise SystemExit(1)
+
+        with (
+            patch.object(install, "migrate", side_effect=interrupt),
+            self.assertRaises(SystemExit),
+        ):
+            install.activate(*args)
+        self.assertTrue((root / ".upgrade.json").is_file())
+        install.main(["install", "--no-services"])
+        self.assertEqual(install.current_release(root), release)
+        self.assertFalse((root / ".upgrade.json").exists())
+        self.assertGreater(conn.execute("PRAGMA user_version").fetchone()[0], 0)
+
+    def test_concurrent_legacy_write_during_handoff_blocks_rollback(self):
+        root, old, release, conn, args = self.legacy_upgrade()
+        migrate = install.migrate
+
+        def interfere(candidate, home, expected=""):
+            if expected:
+                with conn:
+                    conn.execute(
+                        "UPDATE settings SET value='new' WHERE key='wal-sentinel'"
+                    )
+            migrate(candidate, home, expected)
+
+        with (
+            patch.object(install, "migrate", side_effect=interfere),
+            self.assertRaisesRegex(install.InstallError, "保留现场"),
+        ):
+            install.activate(*args)
+        self.assertEqual(install.current_release(root), release)
+        self.assertTrue((root / ".upgrade.json").is_file())
+        with self.assertRaisesRegex(install.InstallError, "保留现场"):
+            install.main(["upgrade", "--no-services"])
+        self.assertEqual(
+            conn.execute("SELECT value FROM settings").fetchall(), [("new",)]
+        )
+        self.assertEqual(conn.execute("PRAGMA user_version").fetchone()[0], 0)
 
     def test_offline_install_requires_explicit_lan_upgrade(self):
         source = self.release_source()
@@ -811,7 +1469,23 @@ class InstallerTests(unittest.TestCase):
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
             with self.assertRaisesRegex(install.InstallError, "merge.lock"):
                 self.run_installer(source, tools, "upgrade")
-        for check in ("web_preview_busy", "wechat_busy", "android_busy"):
+        with (root / "notify.lock").open("a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            with self.assertRaisesRegex(install.InstallError, "notify.lock"):
+                self.run_installer(source, tools, "install")
+        stage = install.stage
+        with (root / "worker.lock").open("a") as lock:
+
+            def begin_old_job(*args, **kwargs):
+                # The old service can finish work during pip installation.
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                return stage(*args, **kwargs)
+
+            with patch.object(install, "stage", side_effect=begin_old_job):
+                with self.assertRaisesRegex(install.InstallError, "worker.lock"):
+                    self.run_installer(source, tools, "upgrade")
+            self.assertEqual(install.current_release(root), previous)
+        for check in ("web_preview_busy", "wechat_busy", "android_busy", "ios_busy"):
             with patch.object(install, check, side_effect=[[], [123]]):
                 with self.assertRaisesRegex(install.InstallError, "123"):
                     self.run_installer(source, tools, "upgrade")
@@ -825,6 +1499,10 @@ class InstallerTests(unittest.TestCase):
         wrapper, _ = self.run_installer(source, first, "install")
         installed = wrapper.read_bytes()
         self.assertIn(first, exported_path(wrapper).split(os.pathsep))
+        # Installing a new manager after the first install must not silently change the service PATH.
+        extra = self.base / "user/.nvm/versions/node/v24.21.0/bin/node"
+        extra.parent.mkdir(parents=True)
+        extra.touch(mode=0o700)
         wrapper, root = self.run_installer(source, second, "upgrade")
         self.assertEqual(wrapper.read_bytes(), installed)
         self.assertNotIn(second, exported_path(wrapper))
@@ -953,6 +1631,7 @@ class InstallerTests(unittest.TestCase):
             patch.object(
                 install, "lan_endpoints", return_value=("demo.local", "192.168.10.7")
             ),
+            patch.object(install.socket, "socket") as probe,
             patch.object(install, "checked", return_value="") as validate,
             redirect_stdout(StringIO()),
         ):
@@ -960,6 +1639,9 @@ class InstallerTests(unittest.TestCase):
                 install.rebind(root, release, wrapper, tools), "192.168.10.7"
             )
         assigned.assert_called_once_with("192.168.9.6")
+        probe.return_value.__enter__.return_value.bind.assert_called_once_with(
+            ("192.168.10.7", 8443)
+        )
         # The candidate is validated before it replaces the live config.
         self.assertIn(root / "caddy/.Caddyfile.rebind", validate.call_args.args[0])
         config = (root / install.CADDYFILE).read_text()
@@ -1060,6 +1742,67 @@ class InstallerTests(unittest.TestCase):
             "LAN binding moved to https://192.168.10.7:8443", output.getvalue()
         )
 
+    def test_rebind_preflights_new_address_before_config_dns_or_service_changes(self):
+        env, wrapper = self.managed_services()
+        root = Path(env["BUGPILOT_HOME"])
+        release = install.current_release(root)
+        tools = self.terminal_bin("initial")
+        manager = Path(env["HOME"]) / ".nvm/versions/node/v24.21.0/bin/node"
+        manager.parent.mkdir(parents=True)
+        manager.touch(mode=0o700)
+        old = install.wrapper_data(
+            root, tools, "demo.local", "192.168.9.6", lan_port=9443
+        )
+        snapshot = release / ".install/bugpilot"
+        snapshot.write_bytes(old)
+        install.atomic_write(wrapper, old, 0o700)
+        live = root / install.CADDYFILE
+        live.parent.mkdir()
+        live.write_bytes(b"original")
+        with (
+            patch.dict(os.environ, env, clear=True),
+            patch.object(install, "address_assigned", return_value=False),
+            patch.object(
+                install, "lan_endpoints", return_value=("demo.local", "192.168.10.7")
+            ),
+            patch.object(install.socket, "socket") as socket,
+            patch.object(install, "checked") as validate,
+            patch.object(install, "LaunchAgents") as agents,
+            patch.object(install, "sync_domain_dns") as dns,
+            patch.object(install, "refresh_qr") as qr,
+            patch.object(install, "rebind_preview"),
+            patch.object(install, "wait_for_services"),
+            redirect_stdout(StringIO()),
+        ):
+            agents.return_value.loaded.return_value = list(install.LABELS)
+            bind = socket.return_value.__enter__.return_value.bind
+            bind.side_effect = OSError("busy")
+            for action in ("rebind", "start", "restart"):
+                with (
+                    self.subTest(action=action),
+                    self.assertRaisesRegex(install.InstallError, "192.168.10.7:9443"),
+                ):
+                    install.main([action])
+            self.assertEqual(bind.call_args_list, [call(("192.168.10.7", 9443))] * 3)
+            self.assertEqual(live.read_bytes(), b"original")
+            self.assertEqual(wrapper.read_bytes(), old)
+            self.assertEqual(snapshot.read_bytes(), old)
+            for change in (
+                validate,
+                dns,
+                qr,
+                agents.return_value.stop,
+                agents.return_value.start,
+            ):
+                change.assert_not_called()
+            bind.side_effect = None
+            install.main(["rebind"])
+        self.assertEqual(exported_path(wrapper), tools)
+        self.assertEqual(install.saved_path(release), tools)
+        self.assertIn("192.168.10.7", live.read_text())
+        self.assertEqual(install.exported(release, "BUGPILOT_LAN_IP"), "192.168.10.7")
+        dns.assert_called_once()
+
     def test_rebind_alone_touches_no_agent_when_the_binding_is_fine(self):
         env, _ = self.managed_services()
         with (
@@ -1073,6 +1816,23 @@ class InstallerTests(unittest.TestCase):
         agents.assert_not_called()
         start.assert_not_called()
         self.assertEqual(output.getvalue(), "")
+
+    def test_invalid_managed_path_stops_restart_before_rebinding(self):
+        env, wrapper = self.managed_services()
+        root = Path(env["BUGPILOT_HOME"])
+        invalid = install.wrapper_data(root, ".:/usr/bin", "demo.local", "192.168.9.6")
+        (install.current_release(root) / ".install/bugpilot").write_bytes(invalid)
+        install.atomic_write(wrapper, invalid, 0o700)
+        with (
+            patch.dict(os.environ, env, clear=True),
+            patch.object(install, "rebind") as rebind,
+            patch.object(install, "LaunchAgents") as agents,
+            self.assertRaisesRegex(install.InstallError, "upgrade --refresh-path"),
+        ):
+            install.main(["restart"])
+        rebind.assert_not_called()
+        agents.assert_not_called()
+        self.assertEqual(wrapper.read_bytes(), invalid)
 
     def test_start_names_a_binding_that_left_while_offline(self):
         env, _ = self.managed_services()
@@ -1155,6 +1915,7 @@ class InstallerTests(unittest.TestCase):
             patch.dict(os.environ, env, clear=True),
             patch.object(install, "rebind", return_value=None) as rebind,
             patch.object(install, "address_assigned", return_value=True),
+            patch.object(install, "sync_caddy_config") as sync,
             patch.object(install, "LaunchAgents") as agents,
             patch.object(install, "start_services") as start,
             redirect_stdout(StringIO()),
@@ -1162,6 +1923,8 @@ class InstallerTests(unittest.TestCase):
             agents.return_value.loaded.return_value = list(install.LABELS)
             install.main(["restart"])
         rebind.assert_called_once()
+        self.assertEqual(rebind.call_args.args[3], "/usr/bin")
+        self.assertEqual(sync.call_args.args[2], "/usr/bin")
         self.assertEqual(
             rebind.call_args.kwargs,
             {"lan_port": 9443, "api_port": 19761, "external_port": 19762},

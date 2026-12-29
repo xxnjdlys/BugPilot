@@ -2,12 +2,15 @@
 """Install a BugPilot release for the current macOS user."""
 
 import argparse
+import ast
 import fcntl
+import hashlib
 from http.client import HTTPConnection, HTTPSConnection, HTTPException
 import ipaddress
 import json
 import os
 from pathlib import Path
+import platform
 import plistlib
 import re
 import runpy
@@ -21,7 +24,7 @@ import subprocess
 import sys
 import tempfile
 import time
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack, closing, contextmanager
 
 
 SOURCE = Path(__file__).resolve().parents[1]
@@ -51,6 +54,7 @@ PAYLOAD = (
     "scripts/package.py",
 )
 REQUIRED = (
+    "src/bugpilot/db.py",
     "src/bugpilot/__main__.py",
     "src/bugpilot/host.py",
     "src/bugpilot/mcp_server.py",
@@ -86,6 +90,8 @@ REQUIRED = (
 # while one is still building, coding or refreshing.
 WECHAT_STOP_SECONDS = 45
 MARKER = b"BugPilot macOS user installation v1\n"
+DATABASE = "bugpilot.sqlite3"
+UPGRADE = ".upgrade.json"
 PRIVATE_LAN = tuple(
     map(ipaddress.IPv4Network, ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16"))
 )
@@ -185,6 +191,34 @@ def checked(args, message, *, env=None, cwd=None, timeout=30):
     return result.stdout
 
 
+def release_constant(root, module, key, *, legacy=False):
+    path = root / "src/bugpilot" / module
+    if path.resolve() != root.resolve() / "src/bugpilot" / module:
+        raise InstallError("Refusing a redirected release identity.")
+    try:
+        values = [
+            ast.literal_eval(node.value)
+            for node in ast.parse(regular_bytes(path)).body
+            if isinstance(node, ast.Assign)
+            and any(isinstance(t, ast.Name) and t.id == key for t in node.targets)
+        ]
+        if legacy and not values:
+            return 0
+        (value,) = values
+    except (SyntaxError, ValueError) as exc:
+        raise InstallError(f"Cannot verify BugPilot {key}.") from exc
+    return value
+
+
+def release_version(root):
+    version = release_constant(root, "__init__.py", "__version__")
+    if not isinstance(version, str) or not re.fullmatch(
+        r"[0-9]+\.[0-9]+\.[0-9]+", version
+    ):
+        raise InstallError("Cannot verify numeric BugPilot release version.")
+    return version
+
+
 def validate_payload(root):
     for name in REQUIRED:
         if (root / name).resolve() != root.resolve() / name:
@@ -193,17 +227,7 @@ def validate_payload(root):
             raise InstallError(
                 f"Release is missing {name}; build web/dist before packaging."
             )
-    init = root / "src/bugpilot/__init__.py"
-    scope = {}
-    exec(init.read_text(), scope)
-    version = scope.get("__version__", "")
-    if not isinstance(version, str) or not re.fullmatch(
-        r"[0-9]+\.[0-9]+\.[0-9]+", version
-    ):
-        raise InstallError(
-            "src/bugpilot/__init__.py must define a numeric MAJOR.MINOR.PATCH __version__."
-        )
-    return version
+    return release_version(root)
 
 
 def payload_files(root):
@@ -852,11 +876,12 @@ def installation_lock(root):
 
 @contextmanager
 def idle_worker(root):
-    """Exclude scheduled, manual and merge workers through activation and rollback."""
+    """Exclude repair, merge and delivery workers through activation and rollback."""
     with ExitStack() as stack:
         for name, message in (
             ("worker.lock", "Worker 正在运行（worker.lock），请等待修复结束后再升级。"),
             ("merge.lock", "合入任务正在运行（merge.lock），请等待合入结束后再升级。"),
+            ("notify.lock", "通知正在派发（notify.lock），请等待派发结束后再升级。"),
         ):
             lock = stack.enter_context(
                 os.fdopen(
@@ -868,7 +893,8 @@ def idle_worker(root):
                     "r+",
                 )
             )
-            if not stat.S_ISREG(os.fstat(lock.fileno()).st_mode):
+            info = os.fstat(lock.fileno())
+            if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
                 raise InstallError(f"Refusing a non-regular {name}")
             try:
                 fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -953,6 +979,15 @@ def saved_path(previous):
     return exported(previous, "PATH")
 
 
+def managed_path(release):
+    path = saved_path(release)
+    if not path or not all(Path(item).is_absolute() for item in path.split(os.pathsep)):
+        raise InstallError(
+            "受管 PATH 缺失或格式异常，请核对终端后用 upgrade --refresh-path 明确更新。"
+        )
+    return path
+
+
 def saved_tool_env(previous):
     """Keep the installed toolchain, including an empty environment, across upgrades."""
     if not previous:
@@ -1029,10 +1064,22 @@ def service_addresses(
     return addresses
 
 
+def check_free_address(host, port):
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            sock.bind((host, port))
+    except OSError as exc:
+        raise InstallError(
+            f"BugPilot address {host}:{port} is unavailable; no other service was stopped."
+        ) from exc
+
+
 def check_free_ports(
     ip,
     loaded,
     *,
+    previous=None,
     lan_port=DEFAULT_LAN_PORT,
     api_port=DEFAULT_API_PORT,
     external_port=DEFAULT_EXTERNAL_PORT,
@@ -1048,18 +1095,23 @@ def check_free_ports(
             external_port=external_port,
         )
     )
+    # A running service may own its existing addresses, not any newly requested
+    # port or interface. The saved wrapper is checked against its owner first.
+    existing = groups
+    if previous and loaded:
+        existing = service_addresses(
+            exported(previous, "BUGPILOT_LAN_IP") or None,
+            lan_port=int(exported(previous, "BUGPILOT_LAN_PORT") or DEFAULT_LAN_PORT),
+            api_port=int(exported(previous, "BUGPILOT_API_PORT") or DEFAULT_API_PORT),
+            external_port=int(
+                exported(previous, "BUGPILOT_EXTERNAL_PORT") or DEFAULT_EXTERNAL_PORT
+            ),
+        )
     for label, addresses in groups.items():
-        if label in loaded:
-            continue
         for host, port in addresses:
-            try:
-                with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
-                    sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-                    sock.bind((host, port))
-            except OSError as exc:
-                raise InstallError(
-                    f"BugPilot address {host}:{port} is unavailable; no other service was stopped."
-                ) from exc
+            if label in loaded and (host, port) in existing[label]:
+                continue
+            check_free_address(host, port)
 
 
 def wait_for_services(
@@ -1069,6 +1121,7 @@ def wait_for_services(
     lan_port=DEFAULT_LAN_PORT,
     api_port=DEFAULT_API_PORT,
     external_port=DEFAULT_EXTERNAL_PORT,
+    expected_release=None,
 ):
     groups = (
         service_addresses(ip)
@@ -1101,9 +1154,18 @@ def wait_for_services(
                         response.status == 403
                     )  # Reject access without an authenticated JWT.
                 else:
+                    data = json.loads(response.read(1024))
                     healthy = (
                         response.status == 200
-                        and json.loads(response.read(1024)).get("service") == "bugpilot"
+                        and data.get("service") == "bugpilot"
+                        and (
+                            not expected_release
+                            or (
+                                data.get("release") == expected_release
+                                and data.get("version")
+                                == expected_release.partition("-")[0]
+                            )
+                        )
                     )
                 if healthy:
                     addresses.remove((host, port))
@@ -1252,7 +1314,8 @@ def stage(
             "Dependency installation failed; check the release requirements and your package index access",
             timeout=600,
         )
-        check_cli(python, release, root)
+        with tempfile.TemporaryDirectory(dir=release) as isolated:
+            check_cli(python, release, isolated)
         checked(
             [
                 caddy,
@@ -1291,8 +1354,11 @@ def rebind(
     if not old or address_assigned(old):
         return None
     _, new = lan_endpoints(None if host == old else host, None)
-    if not new:
+    if not new or new == old:
         return None
+    # Even a loaded Caddy only owns the old binding. Probe the new interface
+    # before replacing the live configuration, wrapper or DNS records.
+    check_free_address(new, lan_port)
     if not (caddy := shutil.which("caddy", path=path)):
         raise InstallError(
             "Caddy is missing. Install a compatible Caddy yourself and put it on PATH."
@@ -1541,6 +1607,362 @@ def refresh_qr(wrapper):
         print(f"{exc} Run bugpilot init in each project.", file=sys.stderr)
 
 
+def installed_identity(root, release):
+    version = release_version(release)
+    if (
+        release.parent != root / "versions"
+        or release.is_symlink()
+        or (release / ".install").is_symlink()
+        or not re.fullmatch(re.escape(version) + r"-[\w-]+", release.name)
+        or exported(release, "BUGPILOT_HOME") != str(root)
+        or regular_bytes(root / ".installed-by-bugpilot") != MARKER
+    ):
+        raise InstallError("Cannot verify the installed BugPilot release identity.")
+    return version
+
+
+def database_present(root):
+    for suffix in ("", "-wal", "-shm", "-journal"):
+        path = root / (DATABASE + suffix)
+        if not present(path):
+            continue
+        info = path.lstat()
+        if (
+            not stat.S_ISREG(info.st_mode)
+            or info.st_nlink != 1
+            or info.st_uid != os.getuid()
+            or not (root / DATABASE).is_file()
+        ):
+            raise InstallError(f"Refusing unsafe database path: {path}")
+    return present(root / DATABASE)
+
+
+def database_identity(conn, release, *, legacy=False):
+    tables = {
+        r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")
+    }
+    if not {"users", "projects", "settings", "bugs", "runs"} <= tables:
+        raise InstallError("Unrecognized BugPilot database. Check BUGPILOT_HOME.")
+    version = conn.execute("PRAGMA user_version").fetchone()[0]
+    receipt = conn.execute(
+        "SELECT value FROM settings WHERE key='db_release'"
+    ).fetchone()
+    minimum = conn.execute(
+        "SELECT value FROM settings WHERE key='db_min_version'"
+    ).fetchone()
+    schema = release_constant(release, "db.py", "SCHEMA_VERSION", legacy=legacy)
+    if legacy and schema == version == 0 and receipt is None and minimum is None:
+        return version
+    if (
+        not receipt
+        or receipt[0] != release.name
+        or version <= 0
+        or version != schema
+        or not minimum
+        or minimum[0] != release_constant(release, "db.py", "SCHEMA_MIN_VERSION")
+        or tuple(map(int, release_version(release).split(".")))
+        < tuple(map(int, minimum[0].split(".")))
+    ):
+        raise InstallError("程序和数据库版本不匹配，请检查 current 和升级记录。")
+    return version
+
+
+def check_existing_database(root, release):
+    if not database_present(root):
+        return
+    if not release:
+        raise InstallError(
+            "数据库已存在但没有可核对的现有程序，请检查 current 和升级记录。"
+        )
+    installed_identity(root, release)
+    with closing(
+        sqlite3.connect((root / DATABASE).as_uri() + "?mode=ro", uri=True)
+    ) as conn:
+        database_identity(conn, release, legacy=True)
+
+
+def verify_database(conn):
+    if (
+        conn.execute("PRAGMA integrity_check").fetchone()[0] != "ok"
+        or conn.execute("PRAGMA foreign_key_check").fetchone()
+    ):
+        raise InstallError("数据库完整性或外键检查失败，已中止升级。")
+
+
+def checksum(path):
+    with path.open("rb") as stream:
+        return hashlib.file_digest(stream, "sha256").hexdigest()
+
+
+def snapshot_database(root, destination):
+    # Use an independent reader. backup() on the connection that holds the
+    # write transaction would wait for that transaction to end.
+    destination.touch(mode=0o600, exist_ok=False)
+    with (
+        closing(
+            sqlite3.connect((root / DATABASE).as_uri() + "?mode=ro", uri=True)
+        ) as source,
+        closing(sqlite3.connect(destination)) as copy,
+    ):
+        source.backup(copy)
+        verify_database(copy)
+    return checksum(destination)
+
+
+def match_snapshot(root, expected):
+    with tempfile.TemporaryDirectory(dir=root) as folder:
+        if snapshot_database(root, Path(folder) / DATABASE) != expected:
+            raise InstallError("升级期间数据库出现新写入，不能自动回退。")
+
+
+def candidate_setup(expected):
+    """Called only by the staged interpreter, with its own BugPilot dependencies."""
+    from bugpilot import db
+
+    def verify_handoff():
+        # Checked inside BEGIN IMMEDIATE. An orphaned candidate may outlive
+        # the installer and acquire this lock *after* recovery chose the old app.
+        root = db.home()
+        state = json.loads(regular_bytes(root / UPGRADE))
+        if (
+            state["candidate"] != db.RELEASE.name
+            or state["sha256"] != expected
+            or current_release(root) != db.RELEASE
+        ):
+            raise InstallError("升级授权已过期，禁止迁移。")
+        match_snapshot(root, expected)
+
+    db.setup(upgrade=verify_handoff if expected else None)
+    if not expected:
+        # Integrity checks alone accept an old table missing application columns.
+        # Compare the migrated rehearsal copy with the candidate's own schema.
+        columns = (
+            "SELECT t.name, c.name FROM sqlite_schema t JOIN pragma_table_info(t.name) c "
+            "WHERE t.type='table' AND t.name NOT GLOB 'sqlite_*'"
+        )
+        with closing(sqlite3.connect(":memory:")) as fresh, db.connect() as migrated:
+            fresh.executescript(db.SCHEMA)
+            missing = set(fresh.execute(columns)).difference(
+                map(tuple, migrated.execute(columns))
+            )
+            if missing:
+                table, column = min(missing)
+                raise InstallError(f"数据库迁移预演缺少必需字段：{table}.{column}")
+
+
+def migrate(release, home, expected=""):
+    checked(
+        [
+            release / ".venv/bin/python",
+            "-I",
+            "-c",
+            "import sys; sys.path[:0]=['src','scripts']; "
+            "from install import candidate_setup; candidate_setup(sys.argv[1])",
+            expected,
+        ],
+        "数据库迁移失败" if expected else "候选程序数据库迁移预演失败",
+        env={**os.environ, "BUGPILOT_HOME": str(home)},
+        cwd=release,
+        timeout=300,
+    )
+
+
+def prepare_upgrade(root, previous, release, snapshots, loaded, services, before, conn):
+    installed_identity(root, previous)
+    installed_identity(root, release)
+    conn.execute("BEGIN IMMEDIATE")
+    check_preview_jobs(root)
+    version = database_identity(conn, previous, legacy=True)
+    pages = conn.execute("PRAGMA page_count").fetchone()[0]
+    size = pages * conn.execute("PRAGMA page_size").fetchone()[0]
+    if shutil.disk_usage(root).free < 3 * size + 16 * 1024 * 1024:
+        raise InstallError("数据库备份、迁移预演和事务日志所需磁盘空间不足。")
+    backups = root / "backups"
+    private_dir(backups)
+    if backups.stat().st_mode & 0o077:
+        raise InstallError("数据库备份目录必须为 0700。")
+    folder = backups / release.name
+    folder.mkdir(mode=0o700)
+    backup = folder / DATABASE
+    digest = snapshot_database(root, backup)
+    with tempfile.TemporaryDirectory(dir=folder) as tmp:
+        probe = Path(tmp)
+        shutil.copyfile(backup, probe / DATABASE)
+        migrate(release, probe)
+        with closing(sqlite3.connect(probe / DATABASE)) as test:
+            verify_database(test)
+            target = test.execute("PRAGMA user_version").fetchone()[0]
+            if target < version or target != release_constant(
+                release, "db.py", "SCHEMA_VERSION"
+            ):
+                raise InstallError("候选程序的数据库版本不匹配。")
+    if checksum(backup) != digest:
+        raise InstallError("数据库备份校验失败。")
+    minimum = release_constant(release, "db.py", "SCHEMA_MIN_VERSION")
+    if tuple(map(int, release_version(release).split("."))) < tuple(
+        map(int, minimum.split("."))
+    ):
+        raise InstallError("候选程序低于数据库最低兼容版本。")
+    if before is not None:
+        atomic_write(folder / "Caddyfile", before)
+    state = {
+        "previous": previous.name,
+        "candidate": release.name,
+        "from_schema": version,
+        "to_schema": target,
+        "minimum_version": minimum,
+        "sha256": digest,
+        "services": services,
+        "loaded": loaded,
+        "files": {k: mode for k, (_, mode) in snapshots.items()},
+        "hashes": {
+            k: hashlib.sha256(content).hexdigest()
+            for k, (content, _) in snapshots.items()
+        },
+        "caddy": checksum(folder / "Caddyfile") if before is not None else None,
+    }
+    record = json.dumps(state, sort_keys=True).encode()
+    atomic_write(folder / "manifest.json", record)
+    atomic_write(root / UPGRADE, record)
+    print(f"升级前数据库一致性备份已校验：{backup}")
+    return digest
+
+
+def recover_upgrade(root, targets, agents):
+    """Never replace the live database. Its committed receipt selects the release."""
+    raw = regular_bytes(root / UPGRADE)
+    state = json.loads(raw)
+    for key in ("previous", "candidate"):
+        if not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+-[\w-]+", state[key]):
+            raise InstallError("升级记录中的版本路径无效。")
+    previous = root / "versions" / state["previous"]
+    release = root / "versions" / state["candidate"]
+    folder = root / "backups" / release.name
+    if (
+        current_release(root) not in (previous, release)
+        or folder.resolve() != folder
+        or raw != regular_bytes(folder / "manifest.json")
+        or not database_present(folder)
+        or checksum(folder / DATABASE) != state["sha256"]
+        or not database_present(root)
+        or state["services"] != (agents is not None)
+        or not set(state["loaded"]) <= set(LABELS)
+        or not state["files"].keys() <= targets.keys()
+    ):
+        raise InstallError("升级记录、备份或安装方式不匹配。")
+    installed_identity(root, previous)
+    installed_identity(root, release)
+    legacy_restart = False
+    with closing(
+        sqlite3.connect((root / DATABASE).as_uri() + "?mode=rw", uri=True)
+    ) as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        verify_database(conn)
+        committed = conn.execute(
+            "SELECT 1 FROM settings WHERE key='db_release' AND value=?", (release.name,)
+        ).fetchone()
+        if committed:
+            database_identity(conn, release)
+            keys = targets.keys() if agents else {"bugpilot"}
+            if (
+                current_release(root) != release
+                or owned_files(release, targets).keys() != keys
+                or regular_bytes(root / CADDYFILE)
+                != regular_bytes(release / "Caddyfile")
+            ):
+                raise InstallError("迁移已提交，但候选程序或配置不完整。")
+        else:
+            version = database_identity(conn, previous, legacy=True)
+            if state["caddy"] and checksum(folder / "Caddyfile") != state["caddy"]:
+                raise InstallError("原 Caddy 配置校验失败。")
+            old = {k: regular_bytes(previous / ".install" / k) for k in state["files"]}
+            if any(
+                hashlib.sha256(data).hexdigest() != state["hashes"][k]
+                for k, data in old.items()
+            ):
+                raise InstallError("原程序的安装文件校验失败。")
+            files = {"bugpilot": targets["bugpilot"]} if not agents else targets.copy()
+            new = {k: regular_bytes(release / ".install" / k) for k in files}
+            files["Caddyfile"] = root / CADDYFILE
+            new["Caddyfile"] = regular_bytes(release / "Caddyfile")
+            if state["caddy"]:
+                old["Caddyfile"] = regular_bytes(folder / "Caddyfile")
+            for key, path in files.items():
+                if present(path) and regular_bytes(path) not in (
+                    old.get(key),
+                    new[key],
+                ):
+                    raise InstallError(f"升级期间文件已被修改，拒绝覆盖：{path}")
+            if agents:
+                for label in reversed(agents.loaded(files)):
+                    agents.stop(label)
+            # A legacy writer could have survived an interruption immediately
+            # after marker creation. Keep it stopped even if the data has drifted.
+            match_snapshot(root, state["sha256"])
+            for key, path in files.items():
+                if key in old:
+                    atomic_write(path, old[key], state["files"].get(key, 0o600))
+                else:
+                    path.unlink(missing_ok=True)
+            atomic_link(root / "current", previous.relative_to(root))
+            # Old releases cannot honor the marker. Finish the verified rollback
+            # under the database lock before handing control back to their writers.
+            legacy_restart = (
+                agents is not None and version == 0 and bool(state["loaded"])
+            )
+            if legacy_restart:
+                (root / UPGRADE).unlink()
+    try:
+        if agents:
+            loaded = agents.loaded(targets)
+            desired = LABELS if committed else state["loaded"]
+            for label in desired:
+                if label not in loaded:
+                    agents.start(label)
+            if {LABELS[0], LABELS[1], LABELS[3]} <= set(desired):
+                active = release if committed else previous
+                wait_for_services(
+                    root / CADDY_CERT,
+                    exported(active, "BUGPILOT_LAN_IP") or None,
+                    lan_port=int(
+                        exported(active, "BUGPILOT_LAN_PORT") or DEFAULT_LAN_PORT
+                    ),
+                    api_port=int(
+                        exported(active, "BUGPILOT_API_PORT") or DEFAULT_API_PORT
+                    ),
+                    external_port=int(
+                        exported(active, "BUGPILOT_EXTERNAL_PORT")
+                        or DEFAULT_EXTERNAL_PORT
+                    ),
+                    expected_release=None if legacy_restart else active.name,
+                )
+        if not legacy_restart:
+            (root / UPGRADE).unlink()
+    except (Exception, KeyboardInterrupt):
+        if legacy_restart:
+            # bootstrap may have loaded a job even when it returned an error.
+            # Never restore a snapshot here. A retry must recheck any new writes.
+            try:
+                failed = []
+                for label in reversed(agents.loaded(targets)):
+                    try:
+                        agents.stop(label)
+                    except (Exception, KeyboardInterrupt):
+                        failed.append(label)
+                if failed:
+                    raise InstallError(
+                        f"旧版服务未停止，请立即检查：{', '.join(failed)}"
+                    )
+            finally:
+                atomic_write(root / UPGRADE, raw)
+        raise
+    print(
+        "已确认新程序与数据库迁移匹配。"
+        if committed
+        else "已恢复升级前的程序和服务，数据库未被覆盖。"
+    )
+
+
 def activate(
     root,
     previous,
@@ -1564,7 +1986,31 @@ def activate(
     # Read before anything changes: an incomplete release must not reach the switch.
     config = regular_bytes(release / "Caddyfile")
     before = regular_bytes(live) if present(live) else None
+    guard = None
+
+    def probe_services():
+        wait_for_services(
+            root / CADDY_CERT,
+            ip,
+            lan_port=lan_port,
+            api_port=api_port,
+            external_port=external_port,
+            expected_release=release.name if guard else None,
+        )
+
     try:
+        if previous and database_present(root):
+            guard = sqlite3.connect((root / DATABASE).as_uri() + "?mode=rw", uri=True)
+            digest = prepare_upgrade(
+                root,
+                previous,
+                release,
+                snapshots,
+                loaded,
+                agents is not None,
+                before,
+                guard,
+            )
         for label in loaded:
             agents.stop(label)
             stopped.append(label)
@@ -1584,14 +2030,31 @@ def activate(
             for label in LABELS:
                 agents.start(label)
                 started.append(label)
-            wait_for_services(
-                root / CADDY_CERT,
-                ip,
-                lan_port=lan_port,
-                api_port=api_port,
-                external_port=external_port,
-            )
-    except (Exception, KeyboardInterrupt):
+            probe_services()
+        if guard:
+            if checksum(root / "backups" / release.name / DATABASE) != digest:
+                raise InstallError("数据库备份校验失败。")
+            guard.rollback()
+            migrate(release, root, digest)
+            guard.execute("BEGIN IMMEDIATE")
+            database_identity(guard, release)
+            if agents:
+                probe_services()
+            (root / UPGRADE).unlink()
+    except (Exception, KeyboardInterrupt) as failure:
+        if guard:
+            guard.close()
+            if present(root / UPGRADE):
+                try:
+                    recover_upgrade(root, targets, agents)
+                except (Exception, KeyboardInterrupt) as exc:
+                    raise InstallError(
+                        f"自动恢复未完成，保留现场。{exc} 请检查 {root / UPGRADE}、"
+                        "backups、current 和服务日志，勿覆盖数据库或手动切换版本。"
+                    ) from exc
+            elif current_release(root) != release:
+                shutil.rmtree(release)
+            raise
         errors = []
 
         def recover(operation, *args, **kwargs):
@@ -1602,6 +2065,13 @@ def activate(
 
         for label in reversed(started):
             recover(agents.stop, label)
+        if switched and present(root / DATABASE):
+            # An initial service may already have created a database bound to
+            # this release. Removing current would leave it without an owner.
+            raise InstallError(
+                f"{failure} 新程序已生成数据库，已保留 current、程序和配置。"
+                "请检查服务状态与日志，排除故障后使用原命令重试。"
+            ) from failure
         if switched and previous:
             recover(atomic_link, root / "current", previous.relative_to(root))
         if switched and not previous:
@@ -1616,8 +2086,9 @@ def activate(
                 recover(atomic_write, targets[key], *snapshots[key])
             else:
                 recover(targets[key].unlink, missing_ok=True)
-        for label in stopped:
-            recover(agents.start, label)
+        if not errors:
+            for label in stopped:
+                recover(agents.start, label)
         if errors:
             print(
                 f"Automatic recovery incomplete ({', '.join(errors)}); inspect BugPilot's current link, services and logs.",
@@ -1630,6 +2101,9 @@ def activate(
                 file=sys.stderr,
             )
         raise
+    finally:
+        if guard:
+            guard.close()
     refresh_qr(targets["bugpilot"])
 
 
@@ -1652,7 +2126,7 @@ def main(argv=None):
     parser.add_argument(
         "--dry-run",
         action="store_true",
-        help="show planned paths without creating files or running launchctl",
+        help="show planned paths and preflight results without creating files or changing services",
     )
     parser.add_argument(
         "--no-services",
@@ -1735,6 +2209,23 @@ def main(argv=None):
     plists = {label: user / f"Library/LaunchAgents/{label}.plist" for label in LABELS}
     targets = {"bugpilot": wrapper, **service_bins, **plists}
     service_targets = {**service_bins, **plists}
+    if present(root / UPGRADE):
+        if args.dry_run or args.action not in ("install", "upgrade"):
+            raise InstallError(
+                "检测到未完成的升级。请使用同一目录及服务选项重新执行原安装或升级命令检查恢复。"
+            )
+        with installation_lock(root), idle_worker(root):
+            try:
+                recover_upgrade(
+                    root, targets, None if args.no_services else LaunchAgents(plists)
+                )
+            except (Exception, KeyboardInterrupt) as exc:
+                raise InstallError(
+                    f"自动恢复未完成，保留现场。{exc} 请检查 {root / UPGRADE}、"
+                    "backups、current 和服务日志，勿覆盖数据库或手动切换版本。"
+                ) from exc
+        print("本次仅处理上一次中断的升级，请核对当前版本和服务。")
+        return
     starting = args.action in ("start", "restart", "rebind")
     if starting or args.action in ("stop", "uninstall-services"):
         if args.dry_run:
@@ -1744,6 +2235,9 @@ def main(argv=None):
             raise InstallError(f"No managed installation at {root}.")
         with installation_lock(root):
             release = current_release(root)
+            if present(root / UPGRADE):
+                raise InstallError("未完成的升级需要先恢复。")
+            check_existing_database(root, release)
             snapshots = owned_files(release, targets if starting else service_targets)
             if not starting:
                 stop_wechat(root)
@@ -1759,15 +2253,15 @@ def main(argv=None):
                 raise InstallError(
                     "Managed service definitions or CLI are missing; reinstall BugPilot."
                 )
-            if starting:
-                lan_port, api_port, external_port = resolve_ports(release)
             moved = None
             if starting:
+                lan_port, api_port, external_port = resolve_ports(release)
+                path = managed_path(release)
                 moved = rebind(
                     root,
                     release,
                     wrapper,
-                    runtime_path(user, saved_path(release)),
+                    path,
                     lan_port=lan_port,
                     api_port=api_port,
                     external_port=external_port,
@@ -1783,7 +2277,7 @@ def main(argv=None):
                     sync_caddy_config(
                         root,
                         release,
-                        runtime_path(user, saved_path(release)),
+                        path,
                         lan_port=lan_port,
                         api_port=api_port,
                     )
@@ -1847,16 +2341,20 @@ def main(argv=None):
         return
 
     version = validate_payload(SOURCE)
-    if previous and args.action == "upgrade":
-        old_version = previous.name.partition("-")[0]
-        if re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", old_version) and tuple(
-            map(int, version.split("."))
-        ) < tuple(map(int, old_version.split("."))):
+    if previous:
+        old_version = installed_identity(root, previous)
+        if tuple(map(int, version.split("."))) < tuple(
+            map(int, old_version.split("."))
+        ):
             raise InstallError(
                 f"Refusing downgrade from {old_version} to {version}. Check the release and recovery instructions."
             )
-    saved = None if args.refresh_path else saved_path(previous)
-    path = runtime_path(user, saved)
+    elif database_present(root):
+        raise InstallError(
+            "数据库已存在但没有可核对的现有程序，请检查 current 和升级记录。"
+        )
+    saved = managed_path(previous) if previous and not args.refresh_path else None
+    path = saved if saved is not None else runtime_path(user)
     if not (caddy := shutil.which("caddy", path=path)):
         raise InstallError(
             "Caddy is missing. Install a compatible Caddy yourself and put it on PATH."
@@ -1880,21 +2378,55 @@ def main(argv=None):
     if previous and args.lan_ip is None and exported(previous, "BUGPILOT_LAN_IP") == "":
         ip = None
     cert = root / CADDY_CERT
+
+    def preflight_ports(loaded):
+        check_free_ports(
+            ip,
+            loaded,
+            previous=previous,
+            lan_port=lan_port,
+            api_port=api_port,
+            external_port=external_port,
+        )
+
     if args.dry_run:
         print(
             f"Would {args.action} BugPilot {version} into {root}\nCLI: {wrapper}\n"
+            f"macOS {platform.machine()} · Python {platform.python_version()} · PATH 来源为{'原受管配置' if saved else '当前终端和已安装工具'}\n"
             f"Caddy: {caddy}\n"
             f"Ports: LAN HTTPS {lan_port}, API {api_port}, External {external_port}"
         )
         print(f"LaunchAgents: {'skipped' if args.no_services else ', '.join(LABELS)}")
+        if not args.no_services:
+            try:
+                loaded = (
+                    LaunchAgents(plists).loaded(owned_files(previous, targets))
+                    if previous
+                    else []
+                )
+                preflight_ports(loaded)
+            except InstallError as exc:
+                # A dry run can describe a future address, even before the Mac
+                # joins that network. Real activation always enforces the check.
+                print(f"端口或服务预检未通过，请在安装前处理。{exc}")
+            else:
+                print("端口预检通过，实际安装时将再次检查。")
     else:
         caddy_env = caddy_environment(root, path)
-        with installation_lock(root), idle_worker(root):
-            if previous != current_release(root):
+        with installation_lock(root), ExitStack() as switching:
+            if (
+                previous != current_release(root)
+                or present(root / UPGRADE)
+                or (previous and installed_identity(root, previous) != old_version)
+            ):
                 raise InstallError(
                     "Installation changed during preparation; retry the upgrade."
                 )
-            check_preview_jobs(root)
+            # Stage may run pip for minutes. Let the serving release finish
+            # requests instead of queuing detached old workers behind our lock.
+            with idle_worker(root):
+                check_existing_database(root, previous)
+                check_preview_jobs(root)
             snapshots = owned_files(previous, targets)
             if args.no_services and any(key in snapshots for key in service_targets):
                 raise InstallError(
@@ -1903,13 +2435,7 @@ def main(argv=None):
             agents = None if args.no_services else LaunchAgents(plists)
             loaded = [] if agents is None else agents.loaded(snapshots)
             if agents:
-                check_free_ports(
-                    ip,
-                    loaded,
-                    lan_port=lan_port,
-                    api_port=api_port,
-                    external_port=external_port,
-                )
+                preflight_ports(loaded)
             for directory in (
                 root / "versions",
                 root / "bin",
@@ -1955,7 +2481,20 @@ def main(argv=None):
                 api_port=api_port,
             )
             try:
+                switching.enter_context(idle_worker(root))
+                if (
+                    release_version(release) != version
+                    or previous != current_release(root)
+                    or present(root / UPGRADE)
+                    or (previous and installed_identity(root, previous) != old_version)
+                    or owned_files(previous, targets) != snapshots
+                    or (agents and agents.loaded(snapshots) != loaded)
+                ):
+                    raise InstallError("准备期间安装内容已变更，请重新核对版本和配置。")
+                check_existing_database(root, previous)
                 check_preview_jobs(root)
+                if agents:
+                    preflight_ports(loaded)
             except InstallError:
                 shutil.rmtree(release)
                 raise
@@ -2015,7 +2554,7 @@ def main(argv=None):
 if __name__ == "__main__":
     try:
         main()
-    except (InstallError, OSError, ValueError) as exc:
+    except (InstallError, OSError, ValueError, sqlite3.Error) as exc:
         sys.exit(f"BugPilot: {exc}")
     except KeyboardInterrupt:
         sys.exit("BugPilot: interrupted.")

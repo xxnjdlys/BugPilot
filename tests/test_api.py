@@ -1,6 +1,7 @@
 import io
 import json
 import os
+import sqlite3
 import subprocess
 import tempfile
 import time
@@ -74,6 +75,25 @@ class ApiTest(unittest.TestCase):
     def member_uid(self):
         rows = self.admin.get("/api/projects/A/members").json()
         return next(m["id"] for m in rows if m["id"] != self.uid)
+
+    def test_read_only_inspection_cannot_create_or_mutate_the_private_database(self):
+        path = self.root / "bugpilot.sqlite3"
+        self.assertEqual(path.stat().st_mode & 0o777, 0o600)
+        with db.read_only():
+            with self.assertRaisesRegex(ValueError, "只读"):
+                db.setup()
+            with self.assertRaisesRegex(ValueError, "只读"), db.connect(write=True):
+                self.fail("只读体检不能获取写事务")
+            with db.connect() as conn:
+                self.assertTrue(conn.execute("SELECT 1 FROM projects").fetchone())
+                with self.assertRaises(sqlite3.OperationalError):
+                    conn.execute("DELETE FROM projects")
+            missing = self.root / "missing"
+            with patch.dict(os.environ, BUGPILOT_HOME=str(missing)):
+                with self.assertRaises(sqlite3.OperationalError), db.connect():
+                    self.fail("只读体检不能创建数据库")
+                self.assertFalse(missing.exists())
+        self.assertFalse(db.is_read_only())
 
     def test_admin_can_show_member_code_but_members_cannot(self):
         code = self.invite("A", "show@example.org")
