@@ -790,10 +790,7 @@ def should_auto_preview(conn, pid: str, repos: list, fix: str) -> tuple[bool, st
     if not watch:
         return True, ""
     repo_root = Path(repos[0]["path"]).resolve()
-    changed = shared.changed_files(repo_root, fix)
-    if changed is None:
-        return True, ""
-    if shared.matches_watch(changed, watch):
+    if not shared.watch_missed(repo_root, fix, watch):
         return True, ""
     return False, f"本次修复未改动监听路径（{', '.join(watch)}），已跳过自动静态预览"
 

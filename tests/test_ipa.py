@@ -20,7 +20,7 @@ from fastapi.testclient import TestClient
 
 from bugpilot import db, notify
 from bugpilot.api import create_app
-from bugpilot.previews import ios
+from bugpilot.previews import android, ios, shared
 from test_apk import CERT, OTHER_CERT, ApkCase, package as apk_package
 from test_wechat_preview import PID
 
@@ -179,6 +179,104 @@ class IpaCase(ApkCase):
 
 
 class IpaUploadAndVerifyTest(IpaCase):
+    def test_staging_rollback_removes_only_the_new_upload(self):
+        for module, upload in ((android, self.upload), (ios, self.upload_ipa)):
+            with self.subTest(platform=module.BUILDER):
+                kept = module.staged_path(upload().json()["token"])
+                stage = module.stage
+
+                def fail_after_stage(*args, **kwargs):
+                    stage(*args, **kwargs)
+                    raise shared.PreviewError("暂存后中断")
+
+                with patch.object(module, "stage", side_effect=fail_after_stage):
+                    self.assertIn("暂存后中断", upload(check=422).text)
+                self.assertEqual(list(module.root().iterdir()), [kept])
+
+    def test_dual_release_rollback_preserves_both_tokens_and_allows_retry(self):
+        apk = self.upload().json()["token"]
+        ipa = self.upload_ipa().json()["token"]
+        fields = {"version": "1.0", "apk": apk, "ipa": ipa}
+        attach = ios.attach
+
+        def fail_after_attach(*args):
+            attach(*args)
+            raise shared.PreviewError("双端绑定后中断")
+
+        with patch.object(ios, "attach", side_effect=fail_after_attach):
+            self.assertIn(
+                "双端绑定后中断", self.act("release", check=409, **fields).text
+            )
+        self.assertEqual(self.files(), [android.staged_path(apk).name])
+        self.assertEqual(self.ipa_files(), [ios.staged_path(ipa).name])
+        self.assertEqual(self.detail()["bug"]["status"], "modified")
+        self.act("release", version="1.0", apk=apk, ipa="x" * 24, check=409)
+        self.assertEqual(self.files(), [android.staged_path(apk).name])
+        self.act("release", check=200, **fields)
+        run_id = self.entry("ios")["run_id"]
+        self.assertEqual(self.files(), [android.apk_path(run_id).name])
+        self.assertEqual(self.ipa_files(), [ios.ipa_path(run_id).name])
+        self.act("release", check=409, **fields)
+        self.assertEqual(self.entry("android")["run_id"], run_id)
+        self.assertEqual(self.entry("ios")["run_id"], run_id)
+        self.assertEqual(self.files(), [android.apk_path(run_id).name])
+        self.assertEqual(self.ipa_files(), [ios.ipa_path(run_id).name])
+
+    def test_interrupted_binding_is_recovered_without_removing_unrelated_files(self):
+        for module, upload, package_path in (
+            (android, self.upload, android.apk_path),
+            (ios, self.upload_ipa, ios.ipa_path),
+        ):
+            with self.subTest(platform=module.BUILDER):
+                staged = module.staged_path(upload().json()["token"])
+                before_commit = package_path(912)
+                os.link(staged, before_commit)
+                unrelated = package_path(913)
+                unrelated.write_bytes(b"unrelated")
+                upload()
+                self.assertFalse(before_commit.exists())
+                self.assertTrue(staged.is_file())
+                self.assertEqual(unrelated.read_bytes(), b"unrelated")
+
+    def test_retry_after_interruption_reuses_only_the_same_file(self):
+        apk = self.upload().json()["token"]
+        staged = android.staged_path(apk)
+        with db.connect() as conn:
+            next_id = conn.execute("SELECT MAX(id)+1 FROM runs").fetchone()[0]
+        final = android.apk_path(next_id)
+        final.write_bytes(b"unrelated")
+        self.publish(apk, check=409)
+        self.assertEqual(final.read_bytes(), b"unrelated")
+        self.assertTrue(staged.is_file())
+        final.unlink()
+        os.link(staged, final)
+        self.publish(apk)
+        self.assertFalse(staged.exists())
+        self.assertEqual(self.entry()["run_id"], next_id)
+        os.link(final, staged)
+        self.upload()
+        self.assertFalse(staged.exists())
+        self.assertTrue(final.is_file())
+
+    def test_rollback_never_deletes_a_replacement_or_follows_a_staged_link(self):
+        token = self.upload_ipa().json()["token"]
+        staged = ios.staged_path(token)
+        replacement = self.root / "unrelated"
+        replacement.write_bytes(b"unrelated")
+        target = ios.ipa_path(712)
+        with self.assertRaisesRegex(ValueError, "回滚"):
+            with db.connect(write=True) as conn:
+                shared.link_package(conn, staged, target, staged.stat().st_size)
+                replacement.replace(target)
+                raise ValueError("回滚")
+        self.assertEqual(target.read_bytes(), b"unrelated")
+        self.assertTrue(staged.is_file())
+        staged.replace(replacement)
+        staged.symlink_to(replacement)
+        self.act("release", version="1.0", ipa=token, check=409)
+        self.assertTrue(staged.is_symlink())
+        self.assertTrue(replacement.is_file())
+
     def test_ipa_upload_is_verified_staged_and_never_persists_device_udids(self):
         raw = ipa_package(padding=260_000)
         res = self.upload_ipa(raw)

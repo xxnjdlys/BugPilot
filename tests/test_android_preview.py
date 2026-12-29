@@ -194,6 +194,12 @@ class AndroidCase(ApkCase):
 
 
 class BuildSuccessTest(AndroidCase):
+    def test_cleanup_error_after_commit_preserves_ready_package(self):
+        with patch.object(android, "_drop", side_effect=[PermissionError, None]):
+            run_id = self.build(self.recipe_script())
+        self.assertEqual(self.result(run_id), ("ready", ""))
+        self.assertTrue(android.apk_path(run_id).is_file())
+
     def test_successful_build_is_ready_downloadable_and_notified(self):
         run_id = self.build(self.recipe_script())
         apk_file = android.apk_path(run_id)

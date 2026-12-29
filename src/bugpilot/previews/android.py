@@ -16,10 +16,8 @@ import shlex
 import shutil
 import signal
 import sqlite3
-import sys
 import subprocess
 import tempfile
-import threading
 import time
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -28,6 +26,8 @@ from .. import db, detect, host, isolation, notify, projects, repair
 from ..models import AndroidPreview, AndroidProject, BuildPreview
 from . import shared, wechat
 from .shared import Cancelled, PreviewError
+from .shared import latest_repair as _latest_repair, project_repos as _repos
+from .shared import mark_build_step as _mark
 
 
 BUILDER = "android"
@@ -48,19 +48,6 @@ def enabled(conn: sqlite3.Connection, pid: str, platform: str = BUILDER) -> bool
     """Whether the project's switch of one build platform is on."""
     row = config(conn, pid, platform)
     return bool(row and row["enabled"])
-
-
-def _repos(conn, pid: str) -> list[dict]:
-    row = conn.execute("SELECT repos FROM projects WHERE id=?", (pid,)).fetchone()
-    return json.loads(row["repos"]) if row else []
-
-
-def _latest_repair(conn, pid: str, number: int):
-    return conn.execute(
-        "SELECT * FROM runs WHERE project_id=? AND number=? AND result='modified' "
-        "ORDER BY id DESC LIMIT 1",
-        (pid, number),
-    ).fetchone()
 
 
 def project_info(conn, row, repos: list) -> AndroidProject:
@@ -205,8 +192,7 @@ def enqueue(
     if not bug or bug["status"] not in states:
         raise PreviewError("只有已修改或待复测的 Bug 可以构建安装包")
     run = _latest_repair(conn, pid, number)
-    commits = json.loads(run["commits"]) if run else []
-    fix = repair.commit_oid(commits[0], repos[0]["name"]) if len(commits) == 1 else ""
+    fix = shared.repair_fix(run, repos[0]["name"])
     if not run or not fix or not run["branch"].startswith("bugpilot/"):
         raise PreviewError("找不到唯一的修复提交")
     now = db.now()
@@ -279,37 +265,22 @@ def enqueue_auto(
     """Inside the transaction that records a finished repair; touches Git only when `--watch` is configured."""
     cfg = config(conn, pid, BUILDER)
     watch = shared.listed_json(cfg["watch"]) if cfg else []
-    if cfg and cfg["enabled"] and cfg["auto_build"] and cfg["command"] and watch:
-        repos = _repos(conn, pid)
-        bug = conn.execute(
-            "SELECT status FROM bugs WHERE project_id=? AND number=?", (pid, number)
-        ).fetchone()
-        run = _latest_repair(conn, pid, number) if len(repos) == 1 else None
-        commits = json.loads(run["commits"]) if run else []
-        fix = (
-            repair.commit_oid(commits[0], repos[0]["name"])
-            if len(repos) == 1 and len(commits) == 1
-            else ""
+    if (
+        cfg
+        and cfg["enabled"]
+        and cfg["auto_build"]
+        and cfg["command"]
+        and shared.repair_watch_missed(conn, pid, number, watch)
+    ):
+        db.event(
+            conn,
+            pid,
+            number,
+            "build",
+            actor,
+            f"已跳过 {NAME[BUILDER]} 自动构建：本次修复未改动监听路径（{'、'.join(watch)}）",
         )
-        if (
-            len(repos) == 1
-            and bug
-            and bug["status"] == "modified"
-            and run
-            and fix
-            and run["branch"].startswith("bugpilot/")
-        ):
-            changed = shared.changed_files(Path(repos[0]["path"]), fix)
-            if changed is not None and not shared.matches_watch(changed, watch):
-                db.event(
-                    conn,
-                    pid,
-                    number,
-                    "build",
-                    actor,
-                    f"已跳过 {NAME[BUILDER]} 自动构建：本次修复未改动监听路径（{'、'.join(watch)}）",
-                )
-                return None
+        return None
     try:
         return enqueue(conn, pid, number, origin="auto", actor=actor, retire=retire)
     except PreviewError:
@@ -480,13 +451,7 @@ def staged_path(token: str) -> Path:
     return root() / f"staged-{token}.apk"
 
 
-def discard(paths: list[Path]) -> None:
-    """Delete package files once the transaction that gave them up has committed."""
-    for path in paths:
-        try:
-            path.unlink()
-        except OSError:
-            pass
+discard = shared.discard
 
 
 def sdk() -> Path:
@@ -702,9 +667,7 @@ def stage(
     if cfg["cert_sha256"] not in info["certs"]:
         raise PreviewError("签名证书与登记的不一致")
     token = secrets.token_urlsafe(18)
-    target = staged_path(token)
-    os.replace(path, target)
-    target.chmod(0o600)
+    shared.link_package(conn, path, staged_path(token), size)
     conn.execute(
         "INSERT INTO apk_uploads(token,project_id,user_id,size,sha256,package_name,"
         "version_name,version_code,label,created_at) VALUES(?,?,?,?,?,?,?,?,?,?)",
@@ -732,33 +695,14 @@ def stage(
     }
 
 
-def sweep(conn) -> list[Path]:
-    """Files to drop: staged uploads nobody published within a day, and what a rolled-back
-    or interrupted request left behind (a staged name without its row, an old partial)."""
+def sweep(conn) -> None:
     cutoff = datetime.now(UTC) - timedelta(seconds=STAGED_SECONDS)
-    stale = []
-    for row in conn.execute(
-        "SELECT token FROM apk_uploads WHERE created_at<?",
+    conn.execute(
+        "DELETE FROM apk_uploads WHERE created_at<?",
         (cutoff.isoformat(timespec="milliseconds"),),
-    ).fetchall():
-        conn.execute("DELETE FROM apk_uploads WHERE token=?", (row["token"],))
-        stale.append(staged_path(row["token"]))
+    )
     known = {row[0] for row in conn.execute("SELECT token FROM apk_uploads")}
-    for path in root().iterdir():
-        name = path.name
-        orphan = (
-            name.startswith("staged-")
-            and name.endswith(".apk")
-            and name[7:-4] not in known
-        )
-        partial = (
-            name.startswith("upload-")
-            and name.endswith(".part")
-            and path.stat().st_mtime < cutoff.timestamp()
-        )
-        if orphan or partial:
-            stale.append(path)
-    return stale
+    shared.sweep_packages(conn, root(), ".apk", known, cutoff.timestamp())
 
 
 def unstage(conn, pid: str, token: str) -> Path | None:
@@ -840,9 +784,7 @@ def attach(conn, pid: str, number: int, token: str) -> None:
         ),
     )
     conn.execute("DELETE FROM apk_uploads WHERE token=?", (token,))
-    target = apk_path(released["id"])
-    os.replace(path, target)
-    target.chmod(0o600)
+    shared.link_package(conn, path, apk_path(released["id"]), row["size"])
 
 
 def revoke(
@@ -1510,23 +1452,7 @@ def executor_running(run_id: int | None = None) -> bool:
 
 
 def _run_row(conn, run_id: int) -> dict | None:
-    """The run with everything the executor needs; `fix` is attached from commits."""
-    row = conn.execute(
-        "SELECT r.*, b.origin FROM runs r JOIN build_runs b ON b.run_id=r.id "
-        "WHERE r.id=? AND b.platform=?",
-        (run_id, BUILDER),
-    ).fetchone()
-    if row is None:
-        return None
-    value = dict(row)
-    repos = _repos(conn, value["project_id"])
-    commits = json.loads(value["commits"] or "[]")
-    value["fix"] = (
-        repair.commit_oid(commits[0], repos[0]["name"])
-        if len(repos) == 1 and commits
-        else ""
-    )
-    return value
+    return shared.build_run(conn, run_id, BUILDER)
 
 
 def _unauthorized(conn, run_id: int) -> str:
@@ -1822,44 +1748,10 @@ def _build_env(
     return env
 
 
-def _mark(run_id: int, step: str) -> None:
-    """Which phase the card shows while the executor is between steps."""
-    with db.connect(write=True) as conn:
-        conn.execute("UPDATE build_runs SET step=? WHERE run_id=?", (step, run_id))
-
-
 def _collect(source: Path, globs: list[str], run_id: int) -> tuple[Path, int, str]:
-    """Copy the one package the recipe names out of the snapshot to where the kept
-    packages live; returns (path, size, SHA-256)."""
-    _relative(globs, "产物规则")
-    found = sorted(
-        {
-            path
-            for pattern in globs
-            for path in source.glob(pattern)
-            if path.is_file() and not path.is_symlink()
-        }
+    return shared.collect_package(
+        source, globs, apk_path(run_id), MAX_APK, "构建出的安装包超过 512 MiB"
     )
-    if len(found) != 1:
-        raise PreviewError(
-            f"构建命令结束后按登记的产物规则找到 {len(found)} 个安装包，须恰好一个"
-        )
-    digest, size = hashlib.sha256(), 0
-    target = apk_path(run_id)
-    temp = target.with_name(f".{target.name}.{secrets.token_hex(4)}.part")
-    try:
-        with found[0].open("rb") as origin, temp.open("xb") as out:
-            while chunk := origin.read(1 << 20):
-                size += len(chunk)
-                if size > MAX_APK:
-                    raise PreviewError("构建出的安装包超过 512 MiB")
-                digest.update(chunk)
-                out.write(chunk)
-        temp.chmod(0o600)
-        os.replace(temp, target)
-    finally:
-        temp.unlink(missing_ok=True)
-    return target, size, digest.hexdigest()
 
 
 def _bind(conn, row: dict, info: dict, size: int, digest: str) -> tuple[bool, bool]:
@@ -1944,43 +1836,15 @@ def _bind(conn, row: dict, info: dict, size: int, digest: str) -> tuple[bool, bo
 
 
 def _next() -> int | None:
-    """The oldest queued Android build, if any."""
-    with db.connect() as conn:
-        row = conn.execute(
-            "SELECT r.id FROM runs r JOIN build_runs b ON b.run_id=r.id "
-            "WHERE r.stage='build' AND b.platform='android' AND r.result='queued' "
-            "ORDER BY r.id LIMIT 1"
-        ).fetchone()
-    return row["id"] if row else None
+    return shared.next_build(BUILDER)
 
 
 def _work() -> bool:
-    """Queued or unfinished Android work: only then is an executor started."""
-    with db.connect() as conn:
-        return bool(
-            conn.execute(
-                "SELECT 1 FROM runs r JOIN build_runs b ON b.run_id=r.id "
-                "WHERE r.stage='build' AND b.platform='android' "
-                "AND r.result IN ('queued','building','uploading') "
-                "LIMIT 1"
-            ).fetchone()
-        )
+    return shared.has_build_work(BUILDER)
 
 
 def wake() -> subprocess.Popen | None:
-    """Start a detached executor after a queue change or the minute tick."""
-    if os.getenv("BUGPILOT_PREVIEW_ID"):
-        return None
-    log = db.home() / "logs" / "android" / "worker.log"
-    shared.private_dir(log.parent)
-    with log.open("ab") as out:
-        return subprocess.Popen(
-            [sys.executable, "-P", "-m", "bugpilot", WORKER],
-            stdin=subprocess.DEVNULL,
-            stdout=out,
-            stderr=subprocess.STDOUT,
-            start_new_session=True,
-        )
+    return shared.wake_executor(BUILDER, WORKER)
 
 
 def tick() -> bool:
@@ -1999,27 +1863,7 @@ def tick() -> bool:
 
 
 def recover(conn) -> None:
-    """With the lock held and no executor alive: leftover building runs failed. A queued
-    run is not evidence of a crash."""
-    reason = "执行器中断，本轮未完成；请新建运行重试"
-    for row in conn.execute(
-        "SELECT r.project_id, r.number, r.id FROM runs r JOIN build_runs b ON b.run_id=r.id "
-        "WHERE r.stage='build' AND b.platform='android' "
-        "AND r.result IN ('building','uploading')"
-    ).fetchall():
-        conn.execute(
-            "UPDATE runs SET result='failed', finished_at=?, error=? WHERE id=?",
-            (db.now(), reason, row["id"]),
-        )
-        if row["number"] is not None:
-            db.event(
-                conn,
-                row["project_id"],
-                row["number"],
-                "build",
-                "Worker",
-                f"Android 构建 #{row['id']} {reason}",
-            )
+    shared.recover_builds(conn, BUILDER, NAME[BUILDER], apk_path)
 
 
 def cleanup_project(pid: str) -> None:
@@ -2153,48 +1997,16 @@ class StepFailed(PreviewError):
     """A step exited non-zero; apart from the run itself, only the install step retries it."""
 
 
-class Executor:
+def _stop(conn, row: dict, reason: str, actor: str) -> None:
+    stop_run(conn, row["project_id"], row["number"], row["id"], reason, actor)
+
+
+class Executor(shared.BuildExecutor):
     """Holds the Android lock and drains queued builds one at a time."""
 
     def __init__(self):
-        self.signal = threading.Event()
-        self.checked = 0.0
-        self.run_id = 0
+        super().__init__(_run_row, _unauthorized, _stop)
         self.run_path: Path | None = None
-        self.allowed = ("building",)
-
-    def on_signal(self, signum, frame):
-        self.signal.set()
-
-    def cancelled(self) -> bool:
-        """Cancel protocol: re-check at once after a signal, otherwise every two seconds —
-        the run is still active and its authorization still holds."""
-        now = time.monotonic()
-        if not self.signal.is_set() and now - self.checked < 2:
-            return False
-        self.signal.clear()
-        self.checked = now
-        if not self.run_id:
-            return False
-        with db.connect() as conn:
-            row = conn.execute(
-                "SELECT result FROM runs WHERE id=?", (self.run_id,)
-            ).fetchone()
-            gone = row is None or row["result"] not in self.allowed
-            return gone or bool(_unauthorized(conn, self.run_id))
-
-    def _check(self) -> None:
-        if self.cancelled():
-            raise Cancelled("已取消或授权已撤销")
-
-    def pulse(self) -> None:
-        """Heartbeats are informational; nothing is ever killed on wall-clock age."""
-        if self.run_id:
-            with db.connect(write=True) as conn:
-                conn.execute(
-                    "UPDATE runs SET heartbeat=? WHERE id=?",
-                    (int(time.time()), self.run_id),
-                )
 
     def _step(self, name, argv, cwd, env, profile, log, timeout: float) -> None:
         log.write(f"\n== {name} ==\n".encode())
@@ -2243,11 +2055,7 @@ class Executor:
         run = run_dir(row["project_id"], run_id)
         self.run_path = run
         try:
-            shared.private_dir(run.parent)
-            shared.private_dir(run)
-            (run / shared.MARKER).touch(mode=0o600)
-            for name in ("source", "home", "tmp"):
-                shared.private_dir(run / name)
+            shared.prepare_run(run)
             wechat._empty_npm_config(run / "home")
             with shared.RunLog(log_path(run_id)) as log:
                 log.write(
@@ -2257,7 +2065,7 @@ class Executor:
                 try:
                     self._pipeline(row, run, log)
                 except Cancelled as exc:
-                    self._abandon(run_id, run, str(exc) or "已取消")
+                    self._fail(run_id, run, str(exc) or "已取消", cancelled=True)
                 except (
                     PreviewError,
                     repair.RepairError,
@@ -2272,24 +2080,6 @@ class Executor:
             self.run_id = 0
             self.run_path = None
             _guard.update(0)
-
-    def _claim(self, run_id: int) -> dict | None:
-        """Re-check that the run is still queued and authorized, then advance it to building."""
-        with db.connect(write=True) as conn:
-            row = _run_row(conn, run_id)
-            if row is None or row["result"] != "queued":
-                return None
-            reason = _unauthorized(conn, run_id)
-            if reason:
-                stop_run(
-                    conn, row["project_id"], row["number"], run_id, reason, "Worker"
-                )
-                return None
-            changed = conn.execute(
-                "UPDATE runs SET result='building', heartbeat=? WHERE id=? AND result='queued'",
-                (int(time.time()), run_id),
-            ).rowcount
-            return row if changed else None
 
     def _pipeline(self, row: dict, run: Path, log) -> None:
         pid, started = row["project_id"], time.monotonic()
@@ -2589,9 +2379,9 @@ class Executor:
         _mark(row["id"], "pack")
         self._check()
         path, size, digest = _collect(source, globs, row["id"])
-        for name in ("source", "home", "tmp", "fvm"):
-            shutil.rmtree(run / name, ignore_errors=True)
-        try:
+        with shared.unbound_package(path):
+            for name in ("source", "home", "tmp", "fvm"):
+                shutil.rmtree(run / name, ignore_errors=True)
             info = inspect(path, registered_repos)
             if (
                 info["package_name"] != cfg["package_name"]
@@ -2600,73 +2390,27 @@ class Executor:
                 raise PreviewError(
                     "构建出的安装包与登记不符：包名或签名证书不一致，未保留"
                 )
-        except PreviewError:
-            discard([path])
-            raise
-        with db.connect(write=True) as conn:
-            bound, woke = _bind(conn, row, info, size, digest)
-        if not bound:
-            discard([path])
-            raise Cancelled("就绪复核未通过")
+            with db.connect(write=True) as conn:
+                bound, woke = _bind(conn, row, info, size, digest)
+                if not bound:
+                    raise Cancelled("就绪复核未通过")
         # 安装包在 apks/ 里，就绪的运行目录不再需要。
         _drop(run)
         if woke:
             notify.wake()
 
-    def _fail(self, run_id: int, run: Path, reason: str) -> None:
-        should_wake = False
-        with db.connect(write=True) as conn:
-            row = _run_row(conn, run_id)
-            if row and row["result"] == "building":
-                conn.execute(
-                    "UPDATE runs SET result='failed', finished_at=?, error=? WHERE id=?",
-                    (db.now(), reason[:300], run_id),
-                )
-                if row["number"] is not None:
-                    db.event(
-                        conn,
-                        row["project_id"],
-                        row["number"],
-                        "build",
-                        "Worker",
-                        f"Android 构建 #{run_id} 失败：{reason}",
-                    )
-                    should_wake = bool(
-                        notify.enqueue(
-                            conn,
-                            "preview.apk_failed",
-                            row["project_id"],
-                            row["number"],
-                            detail=f"Android 构建 #{run_id} 失败：{reason}",
-                        )
-                    )
-        if should_wake:
-            notify.wake()
-        discard([apk_path(run_id)])
+    def _fail(
+        self, run_id: int, run: Path, reason: str, *, cancelled: bool = False
+    ) -> None:
+        self._finish_failed(
+            run_id,
+            reason,
+            cancelled=cancelled,
+            kind="build",
+            event="preview.apk_failed",
+            detail=f"Android 构建 #{run_id} 失败：{reason}",
+        )
         _drop(run)
-
-    def _abandon(self, run_id: int, run: Path, reason: str) -> None:
-        """Cancelled or timed out: the API already wrote the target state, or a timeout is
-        recorded as a failure; the late result only cleans up after itself."""
-        timed_out = "时限" in reason or "超时" in reason
-        with db.connect(write=True) as conn:
-            row = _run_row(conn, run_id)
-            if not row or row["result"] != "building":
-                row = None
-            elif not timed_out:
-                stop_run(
-                    conn,
-                    row["project_id"],
-                    row["number"],
-                    run_id,
-                    reason[:300],
-                    "Worker",
-                )
-        if timed_out:
-            self._fail(run_id, run, reason)
-        else:
-            discard([apk_path(run_id)])
-            _drop(run)
 
 
 def run() -> int:

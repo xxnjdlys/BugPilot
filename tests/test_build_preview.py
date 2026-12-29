@@ -10,7 +10,7 @@ import sqlite3
 from unittest.mock import patch
 
 from bugpilot import db, preview, projects, runlog, worker
-from bugpilot.previews import android
+from bugpilot.previews import android, ios, shared, static, wechat
 from test_wechat_preview import APPID, BRANCH, PID, WechatCase, git, wechat_entry
 
 
@@ -127,6 +127,189 @@ class BuildCase(WechatCase):
                 "WHERE r.number=? AND b.platform='android' ORDER BY r.id DESC LIMIT 1",
                 (self.number,),
             ).fetchone()[0]
+
+
+class PreviewLifecycleTest(BuildCase):
+    def setUp(self):
+        super().setUp()
+        with db.connect(write=True) as conn:
+            conn.execute(
+                "INSERT INTO build_configs(project_id,platform,enabled,package_name,"
+                "command,updated_at) VALUES(?,'ios',1,?,?,?)",
+                (PID, PACKAGE, json.dumps(["true"]), db.now()),
+            )
+
+    def test_watch_requires_a_known_miss_on_all_four_platforms(self):
+        repos = [{"path": str(self.repo)}]
+        for watch, changed, expected in (
+            ([], ["README.md"], True),
+            (["src"], None, True),
+            (["src"], ["src"], True),
+            (["src"], ["src/lib/main.js"], True),
+            (["src"], ["src-other/index.js"], False),
+            (["src"], [], False),
+        ):
+            with (
+                self.subTest(watch=watch, changed=changed),
+                db.connect(write=True) as conn,
+                patch.object(shared, "changed_files", return_value=changed) as diff,
+                patch.object(static, "eligible", return_value=True),
+                patch.object(
+                    static, "_read", return_value={"auto_preview": True, "watch": watch}
+                ),
+            ):
+                conn.execute(
+                    "UPDATE build_configs SET auto_build=1,watch=? WHERE project_id=?",
+                    (json.dumps(watch), PID),
+                )
+                conn.execute(
+                    "UPDATE wechat_configs SET auto_preview=1,watch=? WHERE project_id=?",
+                    (json.dumps(watch), PID),
+                )
+                start, reason = static.should_auto_preview(conn, PID, repos, self.fix)
+                self.assertEqual((start, bool(reason)), (expected, not expected))
+                for platform in (wechat, android, ios):
+                    run = platform.enqueue_auto(conn, PID, self.number)
+                    self.assertEqual(run is not None, expected, platform.__name__)
+                if not watch:
+                    diff.assert_not_called()
+
+    def test_claim_pulse_and_revocation_are_scoped_to_each_executor(self):
+        self.enterContext(patch.object(ios, "_cleanup_daemons"))
+        for name, platform in (("wechat", wechat), ("android", android), ("ios", ios)):
+            with self.subTest(platform=name):
+                run_id = self.seed(name, "queued", origin="manual")
+                executor = platform.Executor()
+
+                def pipeline(row, run, log):
+                    self.assertEqual(row["id"], run_id)
+                    self.assertIsNone(platform.Executor()._claim(run_id))
+                    self.assertEqual(self.result(run_id)[0], "building")
+                    self.assertTrue((run / shared.MARKER).is_file())
+                    for part in ("source", "home", "tmp"):
+                        self.assertEqual((run / part).stat().st_mode & 0o777, 0o700)
+                    with db.connect(write=True) as conn:
+                        conn.execute(
+                            "UPDATE runs SET heartbeat=0 WHERE id=?", (run_id,)
+                        )
+                    executor.pulse()
+                    with db.connect() as conn:
+                        beat = conn.execute(
+                            "SELECT heartbeat FROM runs WHERE id=?", (run_id,)
+                        ).fetchone()[0]
+                    self.assertGreater(beat, 0)
+                    self.assertFalse(executor.cancelled())
+                    with patch.dict(os.environ, BUGPILOT_PREVIEW_ID="1"):
+                        executor.on_signal(None, None)
+                        executor._check()
+                    self.fail("隔离预览副本内不得继续构建")
+
+                with patch.object(executor, "_pipeline", side_effect=pipeline) as build:
+                    executor.build(run_id)
+                build.assert_called_once()
+                self.assertEqual(self.result(run_id)[0], "stopped")
+                self.assertIsNone(executor._claim(run_id))
+                self.assertEqual(executor.run_id, 0)
+
+    def test_interrupted_builds_do_not_take_other_queues_or_platforms_with_them(self):
+        for name, module, package, other in (
+            ("android", android, android.apk_path, "ios"),
+            ("ios", ios, ios.ipa_path, "android"),
+        ):
+            with self.subTest(platform=name):
+                queued = self.seed(name, "queued")
+                active = self.seed(name, "building", step="pack")
+                orphan = self.seed_project(name, "uploading", step="pack")
+                ready = self.seed(name, "ready")
+                unrelated = self.seed(other, "building")
+                partial = package(active).with_name(
+                    f".{package(active).name}.12345678.part"
+                )
+                for path in (
+                    partial,
+                    package(orphan),
+                    package(ready),
+                    package(unrelated),
+                ):
+                    path.write_bytes(b"package")
+                    path.chmod(0o600)
+                with self.assertRaisesRegex(ValueError, "回滚"):
+                    with db.connect(write=True) as conn:
+                        module.recover(conn)
+                        raise ValueError("回滚")
+                self.assertTrue(partial.exists())
+                self.assertTrue(package(orphan).exists())
+                with db.connect(write=True) as conn:
+                    module.recover(conn)
+                self.assertFalse(partial.exists())
+                self.assertFalse(package(orphan).exists())
+                self.assertTrue(package(ready).exists())
+                self.assertTrue(package(unrelated).exists())
+                self.assertEqual(self.result(queued)[0], "queued")
+                self.assertEqual(self.result(ready)[0], "ready")
+                self.assertEqual(self.result(unrelated)[0], "building")
+                for run_id in (active, orphan):
+                    state, reason = self.result(run_id)
+                    self.assertEqual(state, "failed")
+                    self.assertIn("执行器中断", reason)
+
+    def test_package_collection_rejects_a_linked_parent_directory(self):
+        source = self.root / "snapshot"
+        source.mkdir()
+        other = self.root / "outside"
+        other.mkdir()
+        (source / "dist").symlink_to(other, target_is_directory=True)
+        for module, ext in ((android, "apk"), (ios, "ipa")):
+            with self.subTest(platform=module.BUILDER):
+                (other / f"app.{ext}").write_bytes(b"outside")
+                with self.assertRaises(shared.PreviewError):
+                    module._collect(source, [f"dist/*.{ext}"], 151)
+                self.assertEqual(list(module.root().iterdir()), [])
+
+    def test_recovery_includes_the_ios_export_step(self):
+        run_id = self.seed("ios", "building", step="export")
+        path = ios.ipa_path(run_id)
+        path.write_bytes(b"unverified")
+        path.chmod(0o600)
+        with db.connect(write=True) as conn:
+            ios.recover(conn)
+        self.assertEqual(self.result(run_id)[0], "failed")
+        self.assertFalse(path.exists())
+
+    def test_collect_and_failure_cleanup_preserve_existing_packages(self):
+        source = self.root / "snapshot"
+        source.mkdir()
+        for module, package, ext in (
+            (android, android.apk_path, "apk"),
+            (ios, ios.ipa_path, "ipa"),
+        ):
+            with self.subTest(platform=module.BUILDER):
+                run_id = self.seed(module.BUILDER, "building")
+                target = package(run_id)
+                target.write_bytes(b"previous")
+                (source / f"app.{ext}").write_bytes(b"built")
+                with self.assertRaises(shared.PreviewError):
+                    module._collect(source, [f"*.{ext}"], run_id)
+                self.assertEqual(target.read_bytes(), b"previous")
+                module.Executor()._fail(run_id, module.run_dir(PID, run_id), "失败")
+                self.assertEqual(target.read_bytes(), b"previous")
+
+    def test_package_collection_keeps_valid_outputs_and_removes_failed_partials(self):
+        source = self.root / "snapshot"
+        source.mkdir()
+        for module, ext in ((android, "apk"), (ios, "ipa")):
+            with self.subTest(platform=module.BUILDER):
+                artifact = source / f"app.{ext}"
+                artifact.write_bytes(b"built")
+                os.link(artifact, source / f"{ext}.cache")
+                with patch.object(module, "MAX_" + ext.upper(), 4):
+                    with self.assertRaisesRegex(shared.PreviewError, "超过 512 MiB"):
+                        module._collect(source, [f"*.{ext}"], 151)
+                self.assertEqual(list(module.root().iterdir()), [])
+                target, size, _ = module._collect(source, [f"*.{ext}"], 151)
+                self.assertEqual((target.read_bytes(), size), (b"built", 5))
+                self.assertFalse(target.samefile(artifact))
+                self.assertEqual(target.stat().st_mode & 0o777, 0o600)
 
 
 class PlatformViewTest(BuildCase):

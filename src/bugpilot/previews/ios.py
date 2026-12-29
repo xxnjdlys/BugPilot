@@ -22,9 +22,7 @@ import signal
 import sqlite3
 import stat
 import subprocess
-import sys
 import tempfile
-import threading
 import time
 import zipfile
 
@@ -32,6 +30,8 @@ from .. import db, detect, host, isolation, notify, projects, repair
 from ..models import BuildPreview, IosPreview, IosProject
 from . import android, shared, wechat
 from .shared import Cancelled, PreviewError
+from .shared import latest_repair as _latest_repair, project_repos as _repos
+from .shared import mark_build_step as _mark
 
 BUILDER = "ios"
 NAME = "iOS"
@@ -86,19 +86,6 @@ def is_configured(cfg) -> bool:
 def enabled(conn: sqlite3.Connection, pid: str) -> bool:
     row = config(conn, pid)
     return bool(row and row["enabled"] and is_configured(row))
-
-
-def _repos(conn, pid: str) -> list[dict]:
-    row = conn.execute("SELECT repos FROM projects WHERE id=?", (pid,)).fetchone()
-    return json.loads(row["repos"]) if row else []
-
-
-def _latest_repair(conn, pid: str, number: int):
-    return conn.execute(
-        "SELECT * FROM runs WHERE project_id=? AND number=? AND result='modified' "
-        "ORDER BY id DESC LIMIT 1",
-        (pid, number),
-    ).fetchone()
 
 
 def project_info(conn, row, repos: list) -> IosProject:
@@ -263,8 +250,7 @@ def enqueue(
     if not bug or bug["status"] not in states:
         raise PreviewError("只有已修改或待复测的 Bug 可以构建安装包")
     run = _latest_repair(conn, pid, number)
-    commits = json.loads(run["commits"]) if run else []
-    fix = repair.commit_oid(commits[0], repos[0]["name"]) if len(commits) == 1 else ""
+    fix = shared.repair_fix(run, repos[0]["name"])
     if not run or not fix or not run["branch"].startswith("bugpilot/"):
         raise PreviewError("找不到唯一的修复提交")
     now = db.now()
@@ -345,38 +331,17 @@ def enqueue_auto(
         and cfg["enabled"]
         and cfg["auto_build"]
         and cfg["command"]
-        and watch
+        and shared.repair_watch_missed(conn, pid, number, watch)
     ):
-        repos = _repos(conn, pid)
-        bug = conn.execute(
-            "SELECT status FROM bugs WHERE project_id=? AND number=?", (pid, number)
-        ).fetchone()
-        run = _latest_repair(conn, pid, number) if len(repos) == 1 else None
-        commits = json.loads(run["commits"]) if run else []
-        fix = (
-            repair.commit_oid(commits[0], repos[0]["name"])
-            if len(repos) == 1 and len(commits) == 1
-            else ""
+        db.event(
+            conn,
+            pid,
+            number,
+            "build",
+            actor,
+            f"已跳过 iOS 自动构建：本次修复未改动监听路径（{'、'.join(watch)}）",
         )
-        if (
-            len(repos) == 1
-            and bug
-            and bug["status"] == "modified"
-            and run
-            and fix
-            and run["branch"].startswith("bugpilot/")
-        ):
-            changed = shared.changed_files(Path(repos[0]["path"]), fix)
-            if changed is not None and not shared.matches_watch(changed, watch):
-                db.event(
-                    conn,
-                    pid,
-                    number,
-                    "build",
-                    actor,
-                    f"已跳过 iOS 自动构建：本次修复未改动监听路径（{'、'.join(watch)}）",
-                )
-                return None
+        return None
     try:
         return enqueue(conn, pid, number, origin="auto", actor=actor, retire=retire)
     except PreviewError:
@@ -517,12 +482,7 @@ def staged_path(token: str) -> Path:
     return root() / f"staged-{token}.ipa"
 
 
-def discard(paths: list[Path]) -> None:
-    for path in paths:
-        try:
-            path.unlink()
-        except OSError:
-            pass
+discard = shared.discard
 
 
 def tools() -> tuple[Path, Path]:
@@ -867,9 +827,7 @@ def stage(
     if cfg["cert_sha256"] not in info["certs"]:
         raise PreviewError("签名证书与登记的不一致")
     token = secrets.token_urlsafe(18)
-    target = staged_path(token)
-    os.replace(path, target)
-    target.chmod(0o600)
+    shared.link_package(conn, path, staged_path(token), size)
     conn.execute(
         "INSERT INTO ipa_uploads(token,project_id,user_id,size,sha256,bundle_id,"
         "version_name,build_number,label,team_id,cert_sha256,export_method,"
@@ -908,31 +866,14 @@ def stage(
     }
 
 
-def sweep(conn) -> list[Path]:
+def sweep(conn) -> None:
     cutoff = datetime.now(UTC) - timedelta(seconds=STAGED_SECONDS)
-    stale: list[Path] = []
-    for row in conn.execute(
-        "SELECT token FROM ipa_uploads WHERE created_at<?",
+    conn.execute(
+        "DELETE FROM ipa_uploads WHERE created_at<?",
         (cutoff.isoformat(timespec="milliseconds"),),
-    ).fetchall():
-        conn.execute("DELETE FROM ipa_uploads WHERE token=?", (row["token"],))
-        stale.append(staged_path(row["token"]))
+    )
     known = {row[0] for row in conn.execute("SELECT token FROM ipa_uploads")}
-    for path in root().iterdir():
-        name = path.name
-        orphan = (
-            name.startswith("staged-")
-            and name.endswith(".ipa")
-            and name[7:-4] not in known
-        )
-        partial = (
-            name.startswith("upload-")
-            and name.endswith(".part")
-            and path.stat().st_mtime < cutoff.timestamp()
-        )
-        if orphan or partial:
-            stale.append(path)
-    return stale
+    shared.sweep_packages(conn, root(), ".ipa", known, cutoff.timestamp())
 
 
 def unstage(conn, pid: str, token: str) -> Path | None:
@@ -1012,9 +953,7 @@ def attach(conn, pid: str, number: int, token: str) -> None:
         ),
     )
     conn.execute("DELETE FROM ipa_uploads WHERE token=?", (token,))
-    target = ipa_path(released["id"])
-    os.replace(path, target)
-    target.chmod(0o600)
+    shared.link_package(conn, path, ipa_path(released["id"]), row["size"])
 
 
 def revoke(
@@ -1294,22 +1233,7 @@ def executor_running(run_id: int | None = None) -> bool:
 
 
 def _run_row(conn, run_id: int) -> dict | None:
-    row = conn.execute(
-        "SELECT r.*, b.origin FROM runs r JOIN build_runs b ON b.run_id=r.id "
-        "WHERE r.id=? AND b.platform='ios'",
-        (run_id,),
-    ).fetchone()
-    if row is None:
-        return None
-    value = dict(row)
-    repos = _repos(conn, value["project_id"])
-    commits = json.loads(value["commits"] or "[]")
-    value["fix"] = (
-        repair.commit_oid(commits[0], repos[0]["name"])
-        if len(repos) == 1 and commits
-        else ""
-    )
-    return value
+    return shared.build_run(conn, run_id, BUILDER)
 
 
 def _unauthorized(conn, run_id: int) -> str:
@@ -1549,41 +1473,10 @@ def _ios_build_env(
     return env
 
 
-def _mark(run_id: int, step: str) -> None:
-    with db.connect(write=True) as conn:
-        conn.execute("UPDATE build_runs SET step=? WHERE run_id=?", (step, run_id))
-
-
 def _collect(source: Path, globs: list[str], run_id: int) -> tuple[Path, int, str]:
-    shared.relative_paths(globs, "产物规则")
-    found = sorted(
-        {
-            path
-            for pattern in globs
-            for path in source.glob(pattern)
-            if path.is_file() and not path.is_symlink()
-        }
+    return shared.collect_package(
+        source, globs, ipa_path(run_id), MAX_IPA, "构建出的 iOS 安装包超过 512 MiB"
     )
-    if len(found) != 1:
-        raise PreviewError(
-            f"构建命令结束后按登记的产物规则找到 {len(found)} 个安装包，须恰好一个"
-        )
-    digest, size = hashlib.sha256(), 0
-    target = ipa_path(run_id)
-    temp = target.with_name(f".{target.name}.{secrets.token_hex(4)}.part")
-    try:
-        with found[0].open("rb") as origin, temp.open("xb") as out:
-            while chunk := origin.read(1 << 20):
-                size += len(chunk)
-                if size > MAX_IPA:
-                    raise PreviewError("构建出的 iOS 安装包超过 512 MiB")
-                digest.update(chunk)
-                out.write(chunk)
-        temp.chmod(0o600)
-        os.replace(temp, target)
-    finally:
-        temp.unlink(missing_ok=True)
-    return target, size, digest.hexdigest()
 
 
 def _bind(conn, row: dict, info: dict, size: int, digest: str) -> tuple[bool, bool]:
@@ -1671,40 +1564,15 @@ def _bind(conn, row: dict, info: dict, size: int, digest: str) -> tuple[bool, bo
 
 
 def _next() -> int | None:
-    with db.connect() as conn:
-        row = conn.execute(
-            "SELECT r.id FROM runs r JOIN build_runs b ON b.run_id=r.id "
-            "WHERE r.stage='build' AND b.platform='ios' AND r.result='queued' "
-            "ORDER BY r.id LIMIT 1"
-        ).fetchone()
-    return row["id"] if row else None
+    return shared.next_build(BUILDER)
 
 
 def _work() -> bool:
-    with db.connect() as conn:
-        return bool(
-            conn.execute(
-                "SELECT 1 FROM runs r JOIN build_runs b ON b.run_id=r.id "
-                "WHERE r.stage='build' AND b.platform='ios' "
-                "AND r.result IN ('queued','building','uploading') "
-                "LIMIT 1"
-            ).fetchone()
-        )
+    return shared.has_build_work(BUILDER)
 
 
 def wake() -> subprocess.Popen | None:
-    if os.getenv("BUGPILOT_PREVIEW_ID"):
-        return None
-    log = db.home() / "logs" / "ios" / "worker.log"
-    shared.private_dir(log.parent)
-    with log.open("ab") as out:
-        return subprocess.Popen(
-            [sys.executable, "-P", "-m", "bugpilot", WORKER],
-            stdin=subprocess.DEVNULL,
-            stdout=out,
-            stderr=subprocess.STDOUT,
-            start_new_session=True,
-        )
+    return shared.wake_executor(BUILDER, WORKER)
 
 
 def tick() -> bool:
@@ -1721,25 +1589,7 @@ def tick() -> bool:
 
 
 def recover(conn) -> None:
-    reason = "执行器中断，本轮未完成；请新建运行重试"
-    for row in conn.execute(
-        "SELECT r.project_id, r.number, r.id FROM runs r JOIN build_runs b ON b.run_id=r.id "
-        "WHERE r.stage='build' AND b.platform='ios' "
-        "AND r.result IN ('building','uploading')"
-    ).fetchall():
-        conn.execute(
-            "UPDATE runs SET result='failed', finished_at=?, error=? WHERE id=?",
-            (db.now(), reason, row["id"]),
-        )
-        if row["number"] is not None:
-            db.event(
-                conn,
-                row["project_id"],
-                row["number"],
-                "build",
-                "Worker",
-                f"iOS 构建 #{row['id']} {reason}",
-            )
+    shared.recover_builds(conn, BUILDER, NAME, ipa_path)
 
 
 def cleanup_project(pid: str) -> None:
@@ -1944,45 +1794,16 @@ class StepFailed(PreviewError):
     """A step exited non-zero."""
 
 
-class Executor:
+def _stop(conn, row: dict, reason: str, actor: str) -> None:
+    stop_run(conn, row["project_id"], row["number"], row["id"], reason, actor)
+
+
+class Executor(shared.BuildExecutor):
     """Holds the iOS lock and drains queued iOS builds one at a time."""
 
     def __init__(self):
-        self.signal = threading.Event()
-        self.checked = 0.0
-        self.run_id = 0
+        super().__init__(_run_row, _unauthorized, _stop)
         self.run_path: Path | None = None
-        self.allowed = ("building",)
-
-    def on_signal(self, signum, frame):
-        self.signal.set()
-
-    def cancelled(self) -> bool:
-        now = time.monotonic()
-        if not self.signal.is_set() and now - self.checked < 2:
-            return False
-        self.signal.clear()
-        self.checked = now
-        if not self.run_id:
-            return False
-        with db.connect() as conn:
-            row = conn.execute(
-                "SELECT result FROM runs WHERE id=?", (self.run_id,)
-            ).fetchone()
-            gone = row is None or row["result"] not in self.allowed
-            return gone or bool(_unauthorized(conn, self.run_id))
-
-    def _check(self) -> None:
-        if self.cancelled():
-            raise Cancelled("已取消或授权已撤销")
-
-    def pulse(self) -> None:
-        if self.run_id:
-            with db.connect(write=True) as conn:
-                conn.execute(
-                    "UPDATE runs SET heartbeat=? WHERE id=?",
-                    (int(time.time()), self.run_id),
-                )
 
     def _step(self, name, argv, cwd, env, profile, log, timeout: float) -> None:
         log.write(f"\n== {name} ==\n".encode())
@@ -2021,11 +1842,7 @@ class Executor:
         run = run_dir(row["project_id"], run_id)
         self.run_path = run
         try:
-            shared.private_dir(run.parent)
-            shared.private_dir(run)
-            (run / shared.MARKER).touch(mode=0o600)
-            for name in ("source", "home", "tmp"):
-                shared.private_dir(run / name)
+            shared.prepare_run(run)
             with shared.RunLog(log_path(run_id)) as log:
                 log.write(
                     f"== iOS 构建 #{run_id} · {ORIGIN_LABEL[row['origin']]} · "
@@ -2034,7 +1851,7 @@ class Executor:
                 try:
                     self._pipeline(row, run, log)
                 except Cancelled as exc:
-                    self._abandon(run_id, run, str(exc) or "已取消")
+                    self._fail(run_id, run, str(exc) or "已取消", cancelled=True)
                 except (
                     PreviewError,
                     repair.RepairError,
@@ -2050,23 +1867,6 @@ class Executor:
             self.run_path = None
             self.run_id = 0
             _guard.update(0)
-
-    def _claim(self, run_id: int) -> dict | None:
-        with db.connect(write=True) as conn:
-            row = _run_row(conn, run_id)
-            if row is None or row["result"] != "queued":
-                return None
-            reason = _unauthorized(conn, run_id)
-            if reason:
-                stop_run(
-                    conn, row["project_id"], row["number"], run_id, reason, "Worker"
-                )
-                return None
-            changed = conn.execute(
-                "UPDATE runs SET result='building', heartbeat=? WHERE id=? AND result='queued'",
-                (int(time.time()), run_id),
-            ).rowcount
-            return row if changed else None
 
     def _pipeline(self, row: dict, run: Path, log) -> None:
         pid, started = row["project_id"], time.monotonic()
@@ -2331,9 +2131,9 @@ class Executor:
         _mark(row["id"], "export")
         self._check()
         path, size, digest = _collect(source, globs, row["id"])
-        for name in ("source", "home", "tmp"):
-            shutil.rmtree(run / name, ignore_errors=True)
-        try:
+        with shared.unbound_package(path):
+            for name in ("source", "home", "tmp"):
+                shutil.rmtree(run / name, ignore_errors=True)
             info = inspect(path, registered_repos)
             if (
                 info["bundle_id"] != cfg["package_name"]
@@ -2342,70 +2142,26 @@ class Executor:
                 raise PreviewError(
                     "构建出的 iOS 安装包与登记不符：Bundle ID 或签名证书不一致，未保留"
                 )
-        except PreviewError:
-            discard([path])
-            raise
-        with db.connect(write=True) as conn:
-            bound, woke = _bind(conn, row, info, size, digest)
-        if not bound:
-            discard([path])
-            raise Cancelled("就绪复核未通过")
+            with db.connect(write=True) as conn:
+                bound, woke = _bind(conn, row, info, size, digest)
+                if not bound:
+                    raise Cancelled("就绪复核未通过")
         _drop(run)
         if woke:
             notify.wake()
 
-    def _fail(self, run_id: int, run: Path, reason: str) -> None:
-        should_wake = False
-        with db.connect(write=True) as conn:
-            row = _run_row(conn, run_id)
-            if row and row["result"] == "building":
-                conn.execute(
-                    "UPDATE runs SET result='failed', finished_at=?, error=? WHERE id=?",
-                    (db.now(), reason[:300], run_id),
-                )
-                if row["number"] is not None:
-                    db.event(
-                        conn,
-                        row["project_id"],
-                        row["number"],
-                        "build",
-                        "Worker",
-                        f"iOS 构建 #{run_id} 失败：{reason}",
-                    )
-                    should_wake = bool(
-                        notify.enqueue(
-                            conn,
-                            "preview.ipa_failed",
-                            row["project_id"],
-                            row["number"],
-                            detail=f"iOS 构建 #{run_id} 失败：{reason}",
-                        )
-                    )
-        if should_wake:
-            notify.wake()
-        discard([ipa_path(run_id)])
+    def _fail(
+        self, run_id: int, run: Path, reason: str, *, cancelled: bool = False
+    ) -> None:
+        self._finish_failed(
+            run_id,
+            reason,
+            cancelled=cancelled,
+            kind="build",
+            event="preview.ipa_failed",
+            detail=f"iOS 构建 #{run_id} 失败：{reason}",
+        )
         _drop(run)
-
-    def _abandon(self, run_id: int, run: Path, reason: str) -> None:
-        timed_out = "时限" in reason or "超时" in reason
-        with db.connect(write=True) as conn:
-            row = _run_row(conn, run_id)
-            if not row or row["result"] != "building":
-                row = None
-            elif not timed_out:
-                stop_run(
-                    conn,
-                    row["project_id"],
-                    row["number"],
-                    run_id,
-                    reason[:300],
-                    "Worker",
-                )
-        if timed_out:
-            self._fail(run_id, run, reason)
-        else:
-            discard([ipa_path(run_id)])
-            _drop(run)
 
 
 def run() -> int:

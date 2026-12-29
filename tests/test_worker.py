@@ -268,6 +268,10 @@ class WorkerTest(unittest.TestCase):
         )
         detail = self.client.get(self.url + "/1").json()
         self.assertEqual(detail["bug"]["status"], "modified")
+        self.assertEqual(
+            (result[0]["run_id"], result[0]["project_id"], result[0]["stage"]),
+            (detail["runs"][0]["id"], info.id, "repair"),
+        )
         self.assertIn("未经独立验证", detail["runs"][0]["tests"][0])
         self.assertIn("Agent 自述 ran pytest", detail["runs"][0]["tests"][1])
         self.assertTrue(
@@ -454,6 +458,99 @@ class WorkerTest(unittest.TestCase):
             ["created", "attachment", "agent", "agent", "release", "close"],
         )
 
+    def run_auto_static(self, *, mobile=False, watch=False, busy=False, fail=False):
+        from bugpilot import notify, preview
+        from bugpilot.previews import android, static
+
+        (self.repo / "index.html").write_text("<p>demo</p>")
+        static.configure(
+            "set",
+            self.info.id,
+            mode="direct",
+            auto_preview=True,
+            watch=["elsewhere"] if watch else [],
+        )
+        number = self.submit()
+        with db.connect(write=True) as conn:
+            notify.set_enabled(conn, True)
+            conn.execute(
+                "INSERT INTO user_wecom(user_id, wecom_userid) SELECT id,'admin1' FROM users WHERE admin=1"
+            )
+            conn.execute("DELETE FROM notifications")
+            if busy:
+                conn.execute(
+                    "INSERT INTO runs(project_id,number,stage,result,started_at,heartbeat,branch) "
+                    "VALUES(?,NULL,'preview','ready',?,0,'main')",
+                    (self.info.id, db.now()),
+                )
+        outcome = worker.Outcome(
+            result="modified",
+            summary="页面已修复",
+            tests=["通过"],
+            commits=[f"{self.repo.name}: {self.baseline}"],
+        )
+        with (
+            patch.object(worker, "execute", return_value=outcome),
+            patch.object(android, "enqueue_auto", return_value=471 if mobile else None),
+            patch.object(android, "wake"),
+            patch.object(notify, "wake"),
+            patch(
+                "bugpilot.previews.shared.changed_files", return_value=["index.html"]
+            ),
+            patch.object(
+                preview, "wake", side_effect=OSError("模拟启动失败") if fail else None
+            ) as wake,
+        ):
+            worker.run()
+        self.assertEqual(wake.call_count, int(not watch and not busy))
+        with db.connect() as conn:
+            sent = conn.execute(
+                "SELECT event,content FROM notifications WHERE number=?", (number,)
+            ).fetchall()
+            messages = [
+                r[0]
+                for r in conn.execute(
+                    "SELECT text FROM events WHERE number=? AND kind='preview'",
+                    (number,),
+                )
+            ]
+        return sent, messages
+
+    def test_auto_static_watch_miss_notifies_once(self):
+        sent, messages = self.run_auto_static(watch=True)
+        self.assertEqual([r["event"] for r in sent], ["repair.modified"])
+        self.assertIn("监听路径", sent[0]["content"])
+        self.assertIn("监听路径", messages[-1])
+
+    def test_auto_static_busy_notifies_once(self):
+        sent, messages = self.run_auto_static(busy=True)
+        self.assertEqual([r["event"] for r in sent], ["repair.modified"])
+        self.assertIn("手动", sent[0]["content"])
+        self.assertIn("手动", messages[-1])
+
+    def test_other_queued_build_prevents_duplicate_completion_for_static_skip(self):
+        sent, messages = self.run_auto_static(watch=True, mobile=True)
+        self.assertEqual(sent, [])
+        self.assertIn("监听路径", messages[-1])
+
+    def test_auto_static_started_defers_to_ready_notification(self):
+        sent, messages = self.run_auto_static()
+        self.assertEqual(sent, [])
+        self.assertIn("启动队列", messages[-1])
+
+    def test_auto_static_wake_failure_releases_slot_and_notifies_once(self):
+        sent, messages = self.run_auto_static(fail=True)
+        self.assertEqual([r["event"] for r in sent], ["preview.web_failed"])
+        self.assertIn("模拟启动失败", messages[-1])
+        with db.connect() as conn:
+            self.assertEqual(
+                conn.execute(
+                    "SELECT result FROM runs WHERE stage='preview'"
+                ).fetchone()[0],
+                "failed",
+            )
+        self.assertNotEqual(worker.preview.state().get("status"), "starting")
+
     def test_start_preview_failure_enqueues_preview_web_failed(self):
         from bugpilot import notify, preview
 
@@ -487,7 +584,13 @@ class WorkerTest(unittest.TestCase):
             ),
             patch.object(notify, "wake") as wake,
         ):
-            worker._start_preview(job, outcome)
+            worker._start_preview(
+                {**job["ticket"], "id": 1},
+                job["repos"],
+                outcome,
+                recipe=None,
+                other_preview=False,
+            )
         wake.assert_called_once()
         with db.connect() as conn:
             rows = conn.execute(

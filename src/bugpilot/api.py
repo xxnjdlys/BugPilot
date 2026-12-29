@@ -1867,51 +1867,52 @@ def package_qr(pid: str, run_id: int, ctx: ReadCtx) -> Response:
     )
 
 
-@router.post("/projects/{pid}/apk")
-async def package_upload(
-    pid: str, request: Request, ctx: ReadCtx, background_tasks: BackgroundTasks
-) -> ApkUpload:
-    """Stage one package for a later release. The body streams to disk under a read
-    transaction, so the write lock is only taken for the check; a package that fails
-    verification is not kept. Admins only."""
-    ctx.require_admin()
-    ctx.require(pid)
-    cfg = android.config(ctx.conn, pid)
-    if cfg is None:
-        raise HTTPException(
-            409, "项目未登记 Android 预览，请先在 Mac 上用命令行登记包名与签名证书"
-        )
-    if not cfg["cert_sha256"]:
-        raise HTTPException(
-            422, "项目未登记签名证书指纹，请先在 Mac 上用 bugpilot android set 登记"
-        )
-    all_repos = wechat._registered(ctx.conn)
+async def _stage_package(
+    pid: str,
+    request: Request,
+    uid: int,
+    all_repos: list[str],
+    builder,
+    limit: int,
+) -> dict:
+    """Read and inspect outside SQLite. Recheck identity, scope and registration before staging."""
     handle, name = tempfile.mkstemp(
-        prefix="upload-", suffix=".part", dir=android.root()
+        prefix="upload-", suffix=".part", dir=builder.root()
     )
     path = Path(name)
+    partial = os.fstat(handle)
     digest = hashlib.sha256()
     size = 0
     try:
         with os.fdopen(handle, "wb") as out:
             async for chunk in request.stream():
                 size += len(chunk)
-                if size > android.MAX_APK:
+                if size > limit:
                     raise HTTPException(413, "安装包超过 512 MiB")
                 digest.update(chunk)
                 out.write(chunk)
         if not size:
             raise HTTPException(422, "没有收到安装包")
 
-        def verify() -> tuple[list[Path], dict]:
-            # 校验要跑 aapt2 与 apksigner 两个子进程：在写事务之外执行，不阻塞并发写。
-            info = android.inspect(path, all_repos)
+        def verify() -> dict:
+            if not os.path.samestat(path.lstat(), partial):
+                raise PreviewError("安装包暂存文件已变化，请重新上传")
+            info = builder.inspect(path, all_repos)
             with db.connect(write=True) as conn:
-                stale = android.sweep(conn)
-                return stale, android.stage(
+                current = Context(conn, request)
+                current.require_admin()
+                current.require(pid)
+                if current.user.id != uid or set(wechat._registered(conn)) != set(
+                    all_repos
+                ):
+                    raise HTTPException(409, "上传身份或登记仓库已变化，请重新上传")
+                if not os.path.samestat(path.lstat(), partial):
+                    raise PreviewError("安装包暂存文件已变化，请重新上传")
+                builder.sweep(conn)
+                return builder.stage(
                     conn,
                     pid,
-                    ctx.user.id,
+                    uid,
                     path,
                     size=size,
                     sha256=digest.hexdigest(),
@@ -1919,14 +1920,33 @@ async def package_upload(
                     info=info,
                 )
 
-        stale, uploaded = await run_in_threadpool(verify)
-        background_tasks.add_task(android.discard, stale)
-        return uploaded
+        return await run_in_threadpool(verify)
     except PreviewError as exc:
         raise HTTPException(422, str(exc)) from exc
     finally:
-        # A kept package was moved away; a refused or interrupted one is dropped here.
-        path.unlink(missing_ok=True)
+        db.unlink_owned(path, partial)
+
+
+@router.post("/projects/{pid}/apk")
+async def package_upload(pid: str, request: Request) -> ApkUpload:
+    """Stage one APK for a later release after offline sandbox verification. Admins only."""
+    with db.connect() as conn:
+        ctx = Context(conn, request)
+        ctx.require_admin()
+        ctx.require(pid)
+        cfg = android.config(ctx.conn, pid)
+        if cfg is None:
+            raise HTTPException(
+                409, "项目未登记 Android 预览，请先在 Mac 上用命令行登记包名与签名证书"
+            )
+        if not cfg["cert_sha256"]:
+            raise HTTPException(
+                422, "项目未登记签名证书指纹，请先在 Mac 上用 bugpilot android set 登记"
+            )
+        all_repos = wechat._registered(ctx.conn)
+    return await _stage_package(
+        pid, request, ctx.user.id, all_repos, android, android.MAX_APK
+    )
 
 
 @router.delete("/projects/{pid}/apk/{token}")
@@ -2099,59 +2119,27 @@ def ipa_qr(pid: str, run_id: int, ctx: ReadCtx) -> Response:
 
 
 @router.post("/projects/{pid}/ipa")
-async def ipa_upload(
-    pid: str, request: Request, ctx: ReadCtx, background_tasks: BackgroundTasks
-) -> IpaUpload:
+async def ipa_upload(pid: str, request: Request) -> IpaUpload:
     """Stage one signed `.ipa` for a later release after offline sandbox verification. Admins only."""
-    ctx.require_admin()
-    ctx.require(pid)
-    cfg = ios.config(ctx.conn, pid)
-    if not ios.is_configured(cfg):
-        raise HTTPException(
-            409, "项目未登记 iOS 预览，请先在 Mac 上用命令行登记 Bundle ID 与签名证书"
-        )
-    if not cfg["cert_sha256"]:
-        raise HTTPException(
-            422, "项目未登记签名证书指纹，请先在 Mac 上用 bugpilot ios set 登记"
-        )
-    all_repos = wechat._registered(ctx.conn)
-    handle, name = tempfile.mkstemp(prefix="upload-", suffix=".part", dir=ios.root())
-    path = Path(name)
-    digest = hashlib.sha256()
-    size = 0
-    try:
-        with os.fdopen(handle, "wb") as out:
-            async for chunk in request.stream():
-                size += len(chunk)
-                if size > ios.MAX_IPA:
-                    raise HTTPException(413, "安装包超过 512 MiB")
-                digest.update(chunk)
-                out.write(chunk)
-        if not size:
-            raise HTTPException(422, "没有收到安装包")
-
-        def verify() -> tuple[list[Path], dict]:
-            info = ios.inspect(path, all_repos)
-            with db.connect(write=True) as conn:
-                stale = ios.sweep(conn)
-                return stale, ios.stage(
-                    conn,
-                    pid,
-                    ctx.user.id,
-                    path,
-                    size=size,
-                    sha256=digest.hexdigest(),
-                    repos=all_repos,
-                    info=info,
-                )
-
-        stale, uploaded = await run_in_threadpool(verify)
-        background_tasks.add_task(ios.discard, stale)
-        return IpaUpload.model_validate(uploaded)
-    except PreviewError as exc:
-        raise HTTPException(422, str(exc)) from exc
-    finally:
-        path.unlink(missing_ok=True)
+    with db.connect() as conn:
+        ctx = Context(conn, request)
+        ctx.require_admin()
+        ctx.require(pid)
+        cfg = ios.config(ctx.conn, pid)
+        if not ios.is_configured(cfg):
+            raise HTTPException(
+                409,
+                "项目未登记 iOS 预览，请先在 Mac 上用命令行登记 Bundle ID 与签名证书",
+            )
+        if not cfg["cert_sha256"]:
+            raise HTTPException(
+                422, "项目未登记签名证书指纹，请先在 Mac 上用 bugpilot ios set 登记"
+            )
+        all_repos = wechat._registered(ctx.conn)
+    uploaded = await _stage_package(
+        pid, request, ctx.user.id, all_repos, ios, ios.MAX_IPA
+    )
+    return IpaUpload.model_validate(uploaded)
 
 
 @router.delete("/projects/{pid}/ipa/{token}")

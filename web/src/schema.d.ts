@@ -416,9 +416,7 @@ export interface paths {
         put?: never;
         /**
          * Package Upload
-         * @description Stage one package for a later release. The body streams to disk under a read
-         *     transaction, so the write lock is only taken for the check; a package that fails
-         *     verification is not kept. Admins only.
+         * @description Stage one APK for a later release after offline sandbox verification. Admins only.
          */
         post: operations["package_upload_api_projects__pid__apk_post"];
         delete?: never;

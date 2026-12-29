@@ -37,6 +37,7 @@ from .models import (
     StaticProjectPreview,
 )
 from .previews import android, ios, shared, static, wechat
+from .previews.shared import latest_repair as _latest_repair
 
 NODE_VERSION = "24.20.0"
 NODE_MIN = (24, 20, 0)
@@ -52,6 +53,14 @@ _STATIC_QUEUE_LABEL = "本机静态预览"
 _STATIC_LAN_QUEUE_LABEL = "静态预览"
 ADMIN_MERGE_NOTE = "管理员关闭时确认合入"
 PreviewError = shared.PreviewError
+
+
+class PreviewBusy(PreviewError):
+    """The shared Web preview slot is occupied."""
+
+
+class PreviewAlreadyStarted(PreviewError):
+    """Another request for this issue already owns the supervisor launch."""
 
 
 def _is_static_summary(summary: str | None) -> bool:
@@ -302,14 +311,6 @@ def is_bugpilot_source(path: Path) -> bool:
         return False
 
 
-def _latest_repair(conn, pid: str, number: int):
-    return conn.execute(
-        "SELECT * FROM runs WHERE project_id=? AND number=? AND result='modified' "
-        "ORDER BY id DESC LIMIT 1",
-        (pid, number),
-    ).fetchone()
-
-
 def _fix_oid(commits: list, repo: str = "") -> str:
     """The single repair OID recorded for a run, or "" when absent or ambiguous."""
     return repair.commit_oid(commits[0], repo) if len(commits) == 1 else ""
@@ -324,7 +325,15 @@ def _write(conn=None):
             yield owned
 
 
-def enqueue(pid: str, number: int, conn=None, *, allow_retest: bool = False) -> int:
+def enqueue(
+    pid: str,
+    number: int,
+    conn=None,
+    *,
+    allow_retest: bool = False,
+    auto_repair_id: int | None = None,
+    expected_recipe: dict | None = None,
+) -> int:
     """Persist a preview run; authorization stays in the web integration."""
     external = conn
     parent = _parent()
@@ -336,9 +345,11 @@ def enqueue(pid: str, number: int, conn=None, *, allow_retest: bool = False) -> 
             same = active.get("project_id") == pid and active.get("number") == number
             alive = _supervisor_alive(active)
             if same and (alive or not active.get("supervisor_pid")):
+                if auto_repair_id is not None:
+                    raise PreviewAlreadyStarted("该问题的预览已由其他请求启动")
                 return int(active["run_id"])
             if alive:
-                raise PreviewError("已有预览正在运行，请先完成或停止该预览")
+                raise PreviewBusy("已有预览正在运行，请先完成或停止该预览")
             pids = [
                 active.get(key)
                 for key in ("supervisor_pid", "app_pid", "caddy_pid", "child_pid")
@@ -346,7 +357,7 @@ def enqueue(pid: str, number: int, conn=None, *, allow_retest: bool = False) -> 
             if any(_pid_exists(pid) for pid in pids):
                 raise PreviewError("已有预览进程仍需人工核查，不能覆盖现场")
             if not active.get("supervisor_pid"):
-                raise PreviewError("已有预览等待启动或已中断，请先停止该预览")
+                raise PreviewBusy("已有预览等待启动或已中断，请先停止该预览")
             if active.get("run_id"):
                 mark_failed(
                     int(active["run_id"]),
@@ -360,8 +371,10 @@ def enqueue(pid: str, number: int, conn=None, *, allow_retest: bool = False) -> 
             ).fetchone()
             if existing:
                 if existing["project_id"] == pid and existing["number"] == number:
+                    if auto_repair_id is not None:
+                        raise PreviewAlreadyStarted("该问题的预览已由其他请求启动")
                     return int(existing["id"])
-                raise PreviewError("已有预览正在等待或运行，请先完成或停止该预览")
+                raise PreviewBusy("已有预览正在等待或运行，请先完成或停止该预览")
             bug = conn.execute(
                 "SELECT * FROM bugs WHERE project_id=? AND number=?", (pid, number)
             ).fetchone()
@@ -386,6 +399,15 @@ def enqueue(pid: str, number: int, conn=None, *, allow_retest: bool = False) -> 
             if not run or not fix:
                 raise PreviewError("找不到唯一的修复提交")
             static_cfg = static.config(conn, pid) if kind == static.KIND else None
+            if auto_repair_id is not None and (
+                run["id"] != auto_repair_id
+                or static_cfg != expected_recipe
+                or (
+                    kind == static.KIND
+                    and not (static_cfg and static_cfg["auto_preview"])
+                )
+            ):
+                raise PreviewError("修复或预览配置已变化，请重新核对后手动启动")
             queue_label = (
                 (
                     _STATIC_LAN_QUEUE_LABEL
@@ -2207,6 +2229,21 @@ def wake(run_id: int, *, lan_ip: str = "") -> subprocess.Popen:
             stderr=subprocess.STDOUT,
             start_new_session=True,
         )
+
+
+def fail_to_start(run_id: int, message: str) -> None:
+    """Release only the starting slot whose supervisor failed to spawn."""
+    with (_parent() / "lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        current = state()
+        if (
+            current.get("run_id") != run_id
+            or current.get("status") != "starting"
+            or current.get("supervisor_pid")
+        ):
+            return
+        mark_failed(run_id, message)
+        _save(_root(), status="failed")
 
 
 def _log_rebind_error(message: str) -> None:

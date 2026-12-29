@@ -225,6 +225,7 @@ def finish(rid: int, outcome: Outcome) -> int | None:
     "修复后自动生成预览码" authorization created one in this same transaction. Android
     and iOS builds queued by "修复后自动构建" are woken here."""
     wechat_run = android_run = ios_run = None
+    start_web = False
     retiring: list[Path] = []
     with db.connect(write=True) as conn:
         row = conn.execute(
@@ -287,12 +288,10 @@ def finish(rid: int, outcome: Outcome) -> int | None:
             queued_notify = notify.enqueue(
                 conn, "repair.more", pid, number, detail=detail
             )
-        elif (
-            outcome.result == "modified"
-            and wechat_run is None
-            and android_run is None
-            and ios_run is None
-        ):
+        elif outcome.result == "modified" and not os.getenv("BUGPILOT_PREVIEW_ID"):
+            other_preview = any(
+                run is not None for run in (wechat_run, android_run, ios_run)
+            )
             proj = conn.execute(
                 "SELECT repos FROM projects WHERE id=?", (pid,)
             ).fetchone()
@@ -305,8 +304,8 @@ def finish(rid: int, outcome: Outcome) -> int | None:
                 if not auto_web and static.eligible(conn, pid, repos_list)
                 else None
             )
-            auto_static = bool(static_cfg and static_cfg.get("auto_preview"))
-            if not auto_web and not auto_static:
+            start_web = auto_web or bool(static_cfg and static_cfg.get("auto_preview"))
+            if not start_web and not other_preview:
                 queued_notify = notify.enqueue(
                     conn,
                     "repair.modified",
@@ -328,6 +327,11 @@ def finish(rid: int, outcome: Outcome) -> int | None:
             ios.wake()
         except OSError:
             pass
+    if start_web:
+        # Git 路径匹配与启动均在写事务外进行。只有实际接手的预览才替代完成通知。
+        _start_preview(
+            row, repos_list, outcome, recipe=static_cfg, other_preview=other_preview
+        )
     return wechat_run
 
 
@@ -382,54 +386,64 @@ def execute(job: dict) -> Outcome:
         timer.join()
 
 
-def _start_preview(job: dict, outcome: Outcome) -> None:
-    if outcome.result != "modified" or os.getenv("BUGPILOT_PREVIEW_ID"):
-        return
-    repos = job["repos"]
-    if len(repos) != 1:
-        return
-    pid, number = job["ticket"]["project_id"], job["ticket"]["number"]
-    is_self = preview.is_bugpilot_source(Path(repos[0]["path"]))
-    if not is_self:
-        fix = (
-            preview._fix_oid(outcome.commits, repos[0]["name"])
-            if outcome.commits
-            else ""
-        )
+def _start_preview(
+    repair_run,
+    repos: list,
+    outcome: Outcome,
+    *,
+    recipe: dict | None,
+    other_preview: bool,
+) -> None:
+    pid, number = repair_run["project_id"], repair_run["number"]
+    label = "静态预览" if recipe else "隔离预览"
+    skip = ""
+    if recipe:
+        fix = preview._fix_oid(outcome.commits, repos[0]["name"])
         if not fix:
+            skip = "找不到唯一的修复提交，已跳过自动静态预览"
+        else:
+            with db.connect() as conn:
+                should_run, reason = static.should_auto_preview(conn, pid, repos, fix)
+            if not should_run:
+                skip = reason or "静态预览设置已变化，本次未自动启动"
+    if not skip:
+        try:
+            run_id = preview.enqueue(
+                pid, number, auto_repair_id=repair_run["id"], expected_recipe=recipe
+            )
+        except preview.PreviewAlreadyStarted:
             return
-        with db.connect() as conn:
-            should_run, skip_reason = static.should_auto_preview(conn, pid, repos, fix)
-        if not should_run:
-            if skip_reason:
+        except (preview.PreviewError, OSError) as exc:
+            if recipe and isinstance(exc, preview.PreviewBusy):
+                skip = "其他 Web 预览正在使用唯一的预览位置，本次未自动启动静态预览"
+            else:
+                reason = f"未能自动启动{label}：{exc}"
                 with db.connect(write=True) as conn:
-                    db.event(conn, pid, number, "preview", "Worker", skip_reason)
-            return
-    label = "隔离预览" if is_self else "静态预览"
-    try:
-        run_id = preview.enqueue(pid, number)
-        preview.wake(run_id)
-    except (preview.PreviewError, OSError) as exc:
-        msg = str(exc)
-        slot_busy = not is_self and ("已有预览正在" in msg or "已有预览等待" in msg)
-        reason = (
-            f"已有其他 Web 预览正在运行，本次未自动启动静态预览；可稍后在“处理问题”中手动启动（{msg}）"
-            if slot_busy
-            else f"未能自动启动{label}：{msg}"
-        )
-        with db.connect(write=True) as conn:
-            db.event(conn, pid, number, "preview", "Worker", reason)
-            should_wake = (
-                False
-                if slot_busy
-                else bool(
-                    notify.enqueue(
+                    db.event(conn, pid, number, "preview", "Worker", reason)
+                    queued = notify.enqueue(
                         conn, "preview.web_failed", pid, number, detail=reason
                     )
-                )
+                if queued:
+                    notify.wake()
+                return
+    if skip:
+        reason = f"{skip}。请核对修复分支，稍后可在问题详情手动启动预览。"
+        with db.connect(write=True) as conn:
+            db.event(conn, pid, number, "preview", "Worker", reason)
+            queued = not other_preview and notify.enqueue(
+                conn,
+                "repair.modified",
+                pid,
+                number,
+                detail=f"分支 {repair_run['branch']}：{reason} {outcome.summary or outcome.analysis}",
             )
-        if should_wake:
+        if queued:
             notify.wake()
+        return
+    try:
+        preview.wake(run_id)
+    except (preview.PreviewError, OSError) as exc:
+        preview.fail_to_start(run_id, f"未能自动启动{label}：{exc}")
         return
     with db.connect(write=True) as conn:
         db.event(
@@ -456,10 +470,12 @@ def _jobs(pid: str | None, scheduled: bool) -> list[dict]:
                 wechat.wake()
             except OSError:
                 pass
-        _start_preview(job, outcome)
         results.append(
             {
                 "task": job["task"],
+                "run_id": job["id"],
+                "project_id": job["ticket"]["project_id"],
+                "stage": "repair",
                 "number": job["ticket"]["number"],
                 **outcome.model_dump(),
             }
@@ -587,6 +603,9 @@ def _execute_merge(job: dict) -> dict:
         notify.wake()
     return {
         "task": f"merge-{job['project_id']}-{job['number']}",
+        "run_id": job["id"],
+        "project_id": job["project_id"],
+        "stage": "merge",
         "number": job["number"],
         "result": result,
         "error": "" if result == "waiting" else error,

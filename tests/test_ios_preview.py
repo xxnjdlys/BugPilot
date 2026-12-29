@@ -279,6 +279,14 @@ class IosProjectBuildTest(IosBuildCase):
 
 
 class IosExecutorTest(IosBuildCase):
+    def test_cleanup_error_after_commit_preserves_ready_package(self):
+        self.stage_fixture_ipa()
+        self.register_ios_recipe()
+        with patch.object(ios, "_drop", side_effect=[PermissionError, None]):
+            run_id = self.queue_and_run_ios()
+        self.assertEqual(self.result(run_id), ("ready", ""))
+        self.assertTrue(ios.ipa_path(run_id).is_file())
+
     def test_successful_ios_build_advances_steps_binds_ipa_and_notifies(self):
         self.stage_fixture_ipa()
         self.register_ios_recipe()

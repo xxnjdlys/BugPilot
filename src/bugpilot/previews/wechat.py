@@ -22,7 +22,6 @@ import stat
 import subprocess
 import sys
 import tempfile
-import threading
 import time
 from types import SimpleNamespace
 
@@ -30,6 +29,8 @@ from .. import db, detect, isolation, notify, projects as projects_module, repai
 from ..models import WechatPreview, WechatProject
 from . import shared
 from .shared import Cancelled, PreviewError
+from .shared import latest_repair as _latest_repair, project_repos as _repos
+from .shared import repair_fix as _fix
 
 
 WORKER = shared.WORKER
@@ -267,27 +268,9 @@ def _targets(cfg: sqlite3.Row) -> list[str]:
     return ["test", *(["prod"] if cfg["prod_script"] else [])]
 
 
-def _latest_repair(conn, pid: str, number: int):
-    return conn.execute(
-        "SELECT * FROM runs WHERE project_id=? AND number=? AND result='modified' "
-        "ORDER BY id DESC LIMIT 1",
-        (pid, number),
-    ).fetchone()
-
-
-def _fix(run, name: str = "") -> str:
-    commits = json.loads(run["commits"]) if run else []
-    return repair.commit_oid(commits[0], name) if len(commits) == 1 else ""
-
-
 def _path(repo) -> str:
     """Repo models from db.project() and plain dicts from the stored JSON alike."""
     return getattr(repo, "path", None) or repo["path"]
-
-
-def _repos(conn, pid: str) -> list[dict]:
-    row = conn.execute("SELECT repos FROM projects WHERE id=?", (pid,)).fetchone()
-    return json.loads(row["repos"]) if row else []
 
 
 def _registered(conn) -> list[str]:
@@ -940,19 +923,7 @@ def _notify(run_id: int) -> None:
 
 
 def wake() -> subprocess.Popen | None:
-    """Start a detached executor after a queue change or the minute tick."""
-    if os.getenv("BUGPILOT_PREVIEW_ID"):
-        return None
-    log = db.home() / "logs" / "wechat" / "worker.log"
-    shared.private_dir(log.parent)
-    with log.open("ab") as out:
-        return subprocess.Popen(
-            [sys.executable, "-P", "-m", "bugpilot", WORKER],
-            stdin=subprocess.DEVNULL,
-            stdout=out,
-            stderr=subprocess.STDOUT,
-            start_new_session=True,
-        )
+    return shared.wake_executor("wechat", WORKER)
 
 
 def _work() -> bool:
@@ -1219,31 +1190,21 @@ def enqueue_auto(conn, pid: str, number: int, actor: str = "Worker") -> int | No
     """Inside the transaction that records a finished repair; touches Git only when `--watch` is configured."""
     cfg = config(conn, pid)
     watch = shared.listed_json(cfg["watch"]) if cfg else []
-    if cfg and cfg["enabled"] and cfg["auto_preview"] and watch:
-        repos = _repos(conn, pid)
-        bug = conn.execute(
-            "SELECT status FROM bugs WHERE project_id=? AND number=?", (pid, number)
-        ).fetchone()
-        run = _latest_repair(conn, pid, number) if len(repos) == 1 else None
-        fix = _fix(run, repos[0]["name"]) if run else ""
-        if (
-            len(repos) == 1
-            and bug
-            and bug["status"] == "modified"
-            and fix
-            and run["branch"].startswith("bugpilot/")
-        ):
-            changed = shared.changed_files(Path(repos[0]["path"]), fix)
-            if changed is not None and not shared.matches_watch(changed, watch):
-                db.event(
-                    conn,
-                    pid,
-                    number,
-                    "wechat",
-                    actor,
-                    f"已跳过微信自动出码：本次修复未改动监听路径（{'、'.join(watch)}）",
-                )
-                return None
+    if (
+        cfg
+        and cfg["enabled"]
+        and cfg["auto_preview"]
+        and shared.repair_watch_missed(conn, pid, number, watch)
+    ):
+        db.event(
+            conn,
+            pid,
+            number,
+            "wechat",
+            actor,
+            f"已跳过微信自动出码：本次修复未改动监听路径（{'、'.join(watch)}）",
+        )
+        return None
     try:
         return enqueue(conn, pid, number, target="test", origin="auto", actor=actor)
     except PreviewError:
@@ -1946,47 +1907,12 @@ def _next() -> Task | None:
     return None
 
 
-class Executor:
+class Executor(shared.BuildExecutor):
     """Holds the WeChat lock and drains queued builds and refresh requests one at a time."""
 
     def __init__(self):
-        self.signal = threading.Event()
-        self.checked = 0.0
-        self.run_id = 0
-        self.allowed: tuple[str, ...] = ()
-
-    def on_signal(self, signum, frame):
-        self.signal.set()
-
-    def cancelled(self) -> bool:
-        """Cancel protocol: re-check at once after a signal, otherwise every two seconds —
-        the run is still active and its authorization still holds."""
-        now = time.monotonic()
-        if not self.signal.is_set() and now - self.checked < 2:
-            return False
-        self.signal.clear()
-        self.checked = now
-        if not self.run_id:
-            return False
-        with db.connect() as conn:
-            row = conn.execute(
-                "SELECT result FROM runs WHERE id=?", (self.run_id,)
-            ).fetchone()
-            gone = row is None or row["result"] not in self.allowed
-            return gone or bool(_unauthorized(conn, self.run_id))
-
-    def _check(self) -> None:
-        if self.cancelled():
-            raise Cancelled("已取消或授权已撤销")
-
-    def pulse(self) -> None:
-        """Heartbeats are informational; nothing is ever killed on wall-clock age."""
-        if self.run_id:
-            with db.connect(write=True) as conn:
-                conn.execute(
-                    "UPDATE runs SET heartbeat=? WHERE id=?",
-                    (int(time.time()), self.run_id),
-                )
+        super().__init__(_run_row, _unauthorized, _stop)
+        self.allowed = ()
 
     def _step(
         self,
@@ -2033,11 +1959,7 @@ class Executor:
         self.run_id, self.allowed = run_id, ("building", "uploading")
         run = run_dir(row["project_id"], run_id)
         try:
-            shared.private_dir(run.parent)
-            shared.private_dir(run)
-            (run / shared.MARKER).touch(mode=0o600)
-            for name in ("source", "home", "tmp"):
-                shared.private_dir(run / name)
+            shared.prepare_run(run)
             _empty_npm_config(run / "home")
             with shared.RunLog(log_path(run_id), _keys()) as log:
                 log.write(
@@ -2047,7 +1969,7 @@ class Executor:
                 try:
                     self._pipeline(row, run, log)
                 except Cancelled as exc:
-                    self._abandon(run_id, run, str(exc) or "已取消")
+                    self._fail(run_id, run, str(exc) or "已取消", cancelled=True)
                 except (
                     PreviewError,
                     repair.RepairError,
@@ -2061,22 +1983,6 @@ class Executor:
         finally:
             self.run_id, self.allowed = 0, ()
             _lock_update(0)
-
-    def _claim(self, run_id: int) -> dict | None:
-        """Re-check that the run is still queued and authorized, then advance it to building."""
-        with db.connect(write=True) as conn:
-            row = _run_row(conn, run_id)
-            if row is None or row["result"] != "queued":
-                return None
-            reason = _unauthorized(conn, run_id)
-            if reason:
-                _stop(conn, row, reason, "Worker")
-                return None
-            changed = conn.execute(
-                "UPDATE runs SET result='building', heartbeat=? WHERE id=? AND result='queued'",
-                (int(time.time()), run_id),
-            ).rowcount
-            return row if changed else None
 
     def _pipeline(self, row: dict, run: Path, log) -> None:
         pid, target = row["project_id"], row["target"]
@@ -2463,45 +2369,18 @@ class Executor:
 
     # -- 收尾 --------------------------------------------------------------------------------------------
 
-    def _fail(self, run_id: int, run: Path, reason: str) -> None:
-        should_wake = False
-        with db.connect(write=True) as conn:
-            row = _run_row(conn, run_id)
-            if row and row["result"] in ("building", "uploading"):
-                conn.execute(
-                    "UPDATE runs SET result='failed', finished_at=?, error=? WHERE id=?",
-                    (db.now(), reason[:300], run_id),
-                )
-                _issue_event(
-                    conn,
-                    row,
-                    "Worker",
-                    f"微信预览 #{run_id} 生成失败：{reason}",
-                )
-                should_wake = _issue_notification(
-                    conn,
-                    "preview.qr_failed",
-                    row,
-                    detail=f"微信预览 #{run_id} 生成失败：{reason}",
-                )
-        if should_wake:
-            notify.wake()
+    def _fail(
+        self, run_id: int, run: Path, reason: str, *, cancelled: bool = False
+    ) -> None:
+        self._finish_failed(
+            run_id,
+            reason,
+            cancelled=cancelled,
+            kind="wechat",
+            event="preview.qr_failed",
+            detail=f"微信预览 #{run_id} 生成失败：{reason}",
+        )
         _remove(run)
-
-    def _abandon(self, run_id: int, run: Path, reason: str) -> None:
-        """Cancelled or timed out: the API already wrote the target state, or a timeout is
-        recorded as a failure; the late result only cleans up after itself."""
-        timed_out = "时限" in reason or "超时" in reason
-        with db.connect(write=True) as conn:
-            row = _run_row(conn, run_id)
-            if not row or row["result"] not in ("building", "uploading"):
-                row = None
-            elif not timed_out:
-                _stop(conn, row, reason[:300], "Worker")
-        if timed_out:
-            self._fail(run_id, run, reason)
-        else:
-            _remove(run)
 
 
 def _replace_qr(run: Path, png: bytes) -> None:

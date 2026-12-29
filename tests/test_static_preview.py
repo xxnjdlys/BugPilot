@@ -223,6 +223,40 @@ class StaticPreviewTest(unittest.TestCase):
         self.assertIsInstance(static.configure("remove", "P0001"), dict)
         self.assertFalse(self.eligible())
 
+    def test_automatic_start_cannot_take_over_a_manual_request(self):
+        from bugpilot import worker
+
+        static.configure("set", "P0001", mode="node", auto_preview=True)
+        with db.connect() as conn:
+            recipe = static.config(conn, "P0001")
+            repair = preview._latest_repair(conn, "P0001", 1)
+        manual = preview.enqueue("P0001", 1)
+        outcome = worker.Outcome(
+            result="modified", commits=[f"shop: {self.fix}"], tests=["通过"]
+        )
+        with (
+            patch.object(preview, "wake") as wake,
+            patch.object(worker.notify, "enqueue") as notify,
+        ):
+            for state in (preview.state(), {}):
+                with patch.object(preview, "state", return_value=state):
+                    worker._start_preview(
+                        repair, self.repos, outcome, recipe=recipe, other_preview=False
+                    )
+            wake.assert_not_called()
+            notify.assert_not_called()
+        self.assertEqual(preview.enqueue("P0001", 1), manual)
+
+    def test_automatic_start_rechecks_the_confirmed_recipe(self):
+        static.configure("set", "P0001", mode="node", auto_preview=True)
+        with db.connect() as conn:
+            recipe = static.config(conn, "P0001")
+            rid = preview._latest_repair(conn, "P0001", 1)["id"]
+        static.configure("set", "P0001", mode="node", auto_preview=True, access="lan")
+        with self.assertRaisesRegex(PreviewError, "配置已变化"):
+            preview.enqueue("P0001", 1, auto_repair_id=rid, expected_recipe=recipe)
+        self.assertFalse(preview.state())
+
     def test_eligible_rejects_multi_repo_and_repo_path_mismatch(self):
         self.configure_enabled()
         self.assertTrue(self.eligible())

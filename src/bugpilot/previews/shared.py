@@ -8,6 +8,7 @@ from collections.abc import Callable
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 import fcntl
+from functools import partial
 import hashlib
 import io
 import json
@@ -29,7 +30,7 @@ from urllib.parse import urlparse
 
 from PIL import Image, UnidentifiedImageError
 
-from .. import db, detect, host, isolation, repair, runlog
+from .. import db, detect, host, isolation, notify, repair, runlog
 
 
 MARKER = ".bugpilot-preview"
@@ -256,11 +257,177 @@ def project_source_matches(conn, row: dict) -> bool:
     return repo.branch == row["branch"] and repo.base == row["fix"]
 
 
+def project_repos(conn, pid: str) -> list[dict]:
+    row = conn.execute("SELECT repos FROM projects WHERE id=?", (pid,)).fetchone()
+    return json.loads(row["repos"]) if row else []
+
+
+def latest_repair(conn, pid: str, number: int):
+    return conn.execute(
+        "SELECT * FROM runs WHERE project_id=? AND number=? AND result='modified' "
+        "ORDER BY id DESC LIMIT 1",
+        (pid, number),
+    ).fetchone()
+
+
+def repair_fix(run, name: str = "") -> str:
+    commits = json.loads(run["commits"]) if run else []
+    return repair.commit_oid(commits[0], name) if len(commits) == 1 else ""
+
+
 def private_dir(path: Path, mode=0o700) -> None:
     path.mkdir(mode=mode, parents=True, exist_ok=True)
     if path.is_symlink() or path.stat().st_uid != os.getuid():
         raise PreviewError(f"预览路径必须归当前用户所有且不能是符号链接：{path}")
     path.chmod(mode)
+
+
+def prepare_run(run: Path) -> None:
+    """Each executor owns a marked, private snapshot, home and scratch directory."""
+    private_dir(run.parent)
+    private_dir(run)
+    (run / MARKER).touch(mode=0o600)
+    for name in ("source", "home", "tmp"):
+        private_dir(run / name)
+
+
+def discard(paths: list[Path]) -> None:
+    """Delete packages after the transaction that gave them up has committed."""
+    for path in paths:
+        try:
+            path.unlink()
+        except OSError:
+            pass
+
+
+def _package_fd(source: Path, package: Path) -> int:
+    """The build can replace even an intermediate output directory with a link."""
+    flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_DIRECTORY
+    try:
+        folder = os.open(source, flags)
+        try:
+            for part in package.relative_to(source).parts[:-1]:
+                child = os.open(part, flags, dir_fd=folder)
+                os.close(folder)
+                folder = child
+            return os.open(
+                package.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=folder
+            )
+        finally:
+            os.close(folder)
+    except OSError as exc:
+        raise PreviewError("构建产物路径含链接或无法读取") from exc
+
+
+@contextmanager
+def unbound_package(path: Path):
+    """Compensate only until the run and its verified package commit together."""
+    info = path.lstat()
+    try:
+        yield
+    except BaseException:
+        db.unlink_owned(path, info)
+        raise
+
+
+def collect_package(
+    source: Path, globs: list[str], target: Path, limit: int, too_large: str
+) -> tuple[Path, int, str]:
+    """Copy the single declared build output for the platform's offline verifier."""
+    relative_paths(globs, "产物规则")
+    found = {
+        path
+        for pattern in globs
+        for path in source.glob(pattern)
+        if not path.is_symlink() and path.is_file()
+    }
+    if len(found) != 1:
+        raise PreviewError(
+            f"构建命令结束后按登记的产物规则找到 {len(found)} 个安装包，须恰好一个"
+        )
+    digest, size = hashlib.sha256(), 0
+    with os.fdopen(_package_fd(source, found.pop()), "rb") as origin:
+        if not stat.S_ISREG(os.fstat(origin.fileno()).st_mode):
+            raise PreviewError("构建产物必须是普通文件")
+        # Downloads require a committed package row. Reserve its name exclusively
+        # so a stale file left by an interrupted release is never overwritten.
+        try:
+            fd = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        except FileExistsError as exc:
+            raise PreviewError("安装包目标已被占用，请重新构建") from exc
+        with unbound_package(target):
+            with os.fdopen(fd, "wb") as out:
+                while chunk := origin.read(1 << 20):
+                    size += len(chunk)
+                    if size > limit:
+                        raise PreviewError(too_large)
+                    digest.update(chunk)
+                    out.write(chunk)
+    return target, size, digest.hexdigest()
+
+
+def link_package(conn, source: Path, target: Path, size: int) -> None:
+    """Publish a private file without consuming the staged token before commit.
+
+    Both names live in the same managed directory. A failed second package or a
+    failed COMMIT must leave the original file available for a retry.
+    """
+    info = source.lstat()
+    if (
+        source.parent != target.parent
+        or not stat.S_ISREG(info.st_mode)
+        or info.st_uid != os.getuid()
+        or info.st_mode & 0o077
+        or info.st_size != size
+    ):
+        raise PreviewError("安装包文件状态已变化，请重新上传")
+    try:
+        os.link(source, target, follow_symlinks=False)
+    except FileExistsError:
+        # The executor may have died between link and COMMIT. Never overwrite a
+        # different file, including a reused run ID or a symbolic link.
+        pass
+    if not os.path.samestat(target.lstat(), info):
+        raise PreviewError("安装包目标已被占用，请重新上传")
+    db.on_rollback(conn, lambda: db.unlink_owned(target, info))
+    db.on_commit(conn, lambda: db.unlink_owned(source, info))
+
+
+def sweep_packages(
+    conn, root: Path, suffix: str, known: set[str], cutoff: float
+) -> None:
+    """Sweep uploads under the write lock, leaving active partials and runs alone."""
+    staged_links = set()
+    for path in root.iterdir():
+        name = path.name
+        staged = name.startswith("staged-") and name.endswith(suffix)
+        if not staged and not (name.startswith("upload-") and name.endswith(".part")):
+            continue
+        try:
+            info = path.lstat()
+        except FileNotFoundError:
+            # Another request finished its partial upload or post-commit cleanup.
+            continue
+        if staged and stat.S_ISREG(info.st_mode) and info.st_nlink > 1:
+            staged_links.add((info.st_dev, info.st_ino))
+        stale = path.stem[7:] not in known if staged else info.st_mtime < cutoff
+        if stale:
+            db.on_commit(conn, partial(db.unlink_owned, path, info))
+    if not staged_links:
+        return
+    for path in root.glob(f"*{suffix}"):
+        if not re.fullmatch(r"[1-9][0-9]{0,18}", path.stem):
+            continue
+        try:
+            info = path.lstat()
+        except FileNotFoundError:
+            continue
+        # A crash before COMMIT leaves two names for the staged package. A raw ID
+        # is not evidence of ownership. Remove this link before IDs can be reused.
+        if (info.st_dev, info.st_ino) in staged_links and not conn.execute(
+            "SELECT 1 FROM runs WHERE id=?", (path.stem,)
+        ).fetchone():
+            db.unlink_owned(path, info)
 
 
 def json_write(path: Path, value: dict) -> None:
@@ -661,6 +828,205 @@ class Guard:
                 os.kill(state["pid"], signal.SIGUSR1)
             except (OSError, KeyError, TypeError):
                 pass
+
+
+def wake_executor(platform: str, worker: str) -> subprocess.Popen | None:
+    """Start one detached executor after a queue change or the minute tick."""
+    if os.getenv("BUGPILOT_PREVIEW_ID"):
+        return None
+    log = db.home() / "logs" / platform / "worker.log"
+    private_dir(log.parent)
+    with log.open("ab") as out:
+        return subprocess.Popen(
+            [sys.executable, "-P", "-m", "bugpilot", worker],
+            stdin=subprocess.DEVNULL,
+            stdout=out,
+            stderr=subprocess.STDOUT,
+            start_new_session=True,
+        )
+
+
+def next_build(platform: str) -> int | None:
+    with db.connect() as conn:
+        row = conn.execute(
+            "SELECT r.id FROM runs r JOIN build_runs b ON b.run_id=r.id "
+            "WHERE r.stage='build' AND b.platform=? AND r.result='queued' "
+            "ORDER BY r.id LIMIT 1",
+            (platform,),
+        ).fetchone()
+    return row["id"] if row else None
+
+
+def has_build_work(platform: str) -> bool:
+    with db.connect() as conn:
+        return bool(
+            conn.execute(
+                "SELECT 1 FROM runs r JOIN build_runs b ON b.run_id=r.id "
+                "WHERE r.stage='build' AND b.platform=? "
+                "AND r.result IN ('queued','building','uploading') LIMIT 1",
+                (platform,),
+            ).fetchone()
+        )
+
+
+def recover_builds(
+    conn, platform: str, name: str, package: Callable[[int], Path]
+) -> None:
+    """Under this platform's lock, fail interrupted builds and leave queued work alone."""
+    reason = "执行器中断，本轮未完成；请新建运行重试"
+    for row in conn.execute(
+        "SELECT r.project_id, r.number, r.id, b.step FROM runs r JOIN build_runs b ON b.run_id=r.id "
+        "WHERE r.stage='build' AND b.platform=? AND r.result IN ('building','uploading')",
+        (platform,),
+    ).fetchall():
+        conn.execute(
+            "UPDATE runs SET result='failed', finished_at=?, error=? WHERE id=?",
+            (db.now(), reason, row["id"]),
+        )
+        if (
+            row["step"] in ("pack", "export")
+            and not conn.execute(
+                "SELECT 1 FROM apks WHERE run_id=? UNION ALL SELECT 1 FROM ipas WHERE run_id=?",
+                (row["id"], row["id"]),
+            ).fetchone()
+        ):
+            target = package(row["id"])
+            for path in (target, *target.parent.glob(f".{target.name}.*.part")):
+                try:
+                    info = path.lstat()
+                except FileNotFoundError:
+                    continue
+                if (
+                    stat.S_ISREG(info.st_mode)
+                    and info.st_uid == os.getuid()
+                    and info.st_nlink == 1
+                    and not info.st_mode & 0o077
+                ):
+                    db.on_commit(conn, partial(db.unlink_owned, path, info))
+        if row["number"] is not None:
+            db.event(
+                conn,
+                row["project_id"],
+                row["number"],
+                "build",
+                "Worker",
+                f"{name} 构建 #{row['id']} {reason}",
+            )
+
+
+def build_run(conn, run_id: int, platform: str) -> dict | None:
+    row = conn.execute(
+        "SELECT r.*, b.origin FROM runs r JOIN build_runs b ON b.run_id=r.id "
+        "WHERE r.id=? AND b.platform=?",
+        (run_id, platform),
+    ).fetchone()
+    if row is None:
+        return None
+    value = dict(row)
+    repos = project_repos(conn, value["project_id"])
+    commits = json.loads(value["commits"] or "[]")
+    value["fix"] = (
+        repair.commit_oid(commits[0], repos[0]["name"])
+        if len(repos) == 1 and commits
+        else ""
+    )
+    return value
+
+
+def mark_build_step(run_id: int, step: str) -> None:
+    with db.connect(write=True) as conn:
+        conn.execute("UPDATE build_runs SET step=? WHERE run_id=?", (step, run_id))
+
+
+class BuildExecutor:
+    """Queue and cancellation protocol. Each platform supplies its own authorization
+    and stop operations, and holds its own lock while using this executor."""
+
+    def __init__(self, row_for: Callable, unauthorized: Callable, stop: Callable):
+        self._row_for = row_for
+        self._unauthorized = unauthorized
+        self._stop = stop
+        self.signal = threading.Event()
+        self.checked = 0.0
+        self.run_id = 0
+        self.allowed: tuple[str, ...] = ("building",)
+
+    def _claim(self, run_id: int) -> dict | None:
+        with db.connect(write=True) as conn:
+            row = self._row_for(conn, run_id)
+            if row is None or row["result"] != "queued":
+                return None
+            reason = self._unauthorized(conn, run_id)
+            if reason:
+                self._stop(conn, row, reason, "Worker")
+                return None
+            changed = conn.execute(
+                "UPDATE runs SET result='building', heartbeat=? WHERE id=? AND result='queued'",
+                (int(time.time()), run_id),
+            ).rowcount
+            return row if changed else None
+
+    def on_signal(self, signum, frame):
+        self.signal.set()
+
+    def cancelled(self) -> bool:
+        """Check authorization immediately on signal and at least every two seconds."""
+        now = time.monotonic()
+        if not self.signal.is_set() and now - self.checked < 2:
+            return False
+        self.signal.clear()
+        self.checked = now
+        if not self.run_id:
+            return False
+        with db.connect() as conn:
+            row = conn.execute(
+                "SELECT result FROM runs WHERE id=?", (self.run_id,)
+            ).fetchone()
+            gone = row is None or row["result"] not in self.allowed
+            return gone or bool(self._unauthorized(conn, self.run_id))
+
+    def _check(self) -> None:
+        if self.cancelled():
+            raise Cancelled("已取消或授权已撤销")
+
+    def pulse(self) -> None:
+        """The heartbeat is informational. Time limits use a monotonic clock."""
+        if self.run_id:
+            with db.connect(write=True) as conn:
+                conn.execute(
+                    "UPDATE runs SET heartbeat=? WHERE id=?",
+                    (int(time.time()), self.run_id),
+                )
+
+    def _finish_failed(
+        self,
+        run_id: int,
+        reason: str,
+        *,
+        cancelled: bool,
+        kind: str,
+        event: str,
+        detail: str,
+    ) -> None:
+        """A timeout fails the build. Never overwrite a concurrent stop or replacement."""
+        with db.connect(write=True) as conn:
+            row = self._row_for(conn, run_id)
+            if not row or row["result"] not in self.allowed:
+                return
+            if cancelled and "时限" not in reason and "超时" not in reason:
+                self._stop(conn, row, reason[:300], "Worker")
+                return
+            conn.execute(
+                "UPDATE runs SET result='failed', finished_at=?, error=? WHERE id=?",
+                (db.now(), reason[:300], run_id),
+            )
+            if row["number"] is None:
+                return
+            pid, number = row["project_id"], row["number"]
+            db.event(conn, pid, number, kind, "Worker", detail)
+            should_wake = notify.enqueue(conn, event, pid, number, detail=detail)
+        if should_wake:
+            notify.wake()
 
 
 def default_deny(repos: list[str] = ()) -> list[Path]:
@@ -1477,6 +1843,34 @@ def matches_watch(changed: list[str], prefixes: list[str]) -> bool:
             if path == prefix or path.startswith(prefix + "/"):
                 return True
     return False
+
+
+def watch_missed(repo: Path, fix: str, watch: list[str]) -> bool:
+    """An unavailable diff never suppresses an otherwise eligible automatic preview."""
+    changed = changed_files(repo, fix) if watch else None
+    return changed is not None and not matches_watch(changed, watch)
+
+
+def repair_watch_missed(conn, pid: str, number: int, watch: list[str]) -> bool:
+    """Only a current single-repository repair can be skipped for a watch miss.
+
+    The caller still runs its own enqueue checks in every other case.
+    """
+    if not watch:
+        return False
+    repos = project_repos(conn, pid)
+    if len(repos) != 1:
+        return False
+    bug = conn.execute(
+        "SELECT status FROM bugs WHERE project_id=? AND number=?", (pid, number)
+    ).fetchone()
+    if not bug or bug["status"] != "modified":
+        return False
+    run = latest_repair(conn, pid, number)
+    fix = repair_fix(run, repos[0]["name"])
+    if not fix or not run["branch"].startswith("bugpilot/"):
+        return False
+    return watch_missed(Path(repos[0]["path"]), fix, watch)
 
 
 def _unquote_yaml_scalar(raw: str) -> str:
