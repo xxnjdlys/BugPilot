@@ -266,12 +266,23 @@ class NotifyStatus(BaseModel):
     queued: int = 0
     sent_24h: int = 0
     failed_24h: int = 0
+    last_attempt_at: str = ""
+    last_success_at: str = ""
+    last_failure_at: str = ""
     last_error: str = ""
+    next_retry_at: str = ""
+    cooldown_reason: str = ""
+    group_warning: str = ""
     mail_enabled: bool = False
     mail_queued: int = 0
     mail_sent_24h: int = 0
     mail_failed_24h: int = 0
+    mail_last_attempt_at: str = ""
+    mail_last_success_at: str = ""
+    mail_last_failure_at: str = ""
     mail_last_error: str = ""
+    mail_next_retry_at: str = ""
+    mail_cooldown_reason: str = ""
 
 
 class NotifyUpdate(Input):

@@ -107,7 +107,7 @@ if args[:2] == ["media", "upload"]:
     sys.exit(0)
 if args[:3] == ["message", "aibot", "send"]:
     if mode == "send_fail":
-        print("send failed", file=sys.stderr)
+        print(json.dumps({"success": False}), file=sys.stderr)
         sys.exit(1)
     print(json.dumps({"success": True}, ensure_ascii=False))
     sys.exit(0)
@@ -362,11 +362,27 @@ class NotifyTests(unittest.TestCase):
         notify.drain()
 
         # 4. 隔离预览副本禁止入队与发送
+        with db.connect(write=True) as conn:
+            notify.enqueue(conn, "repair.manual", "P1", 1)
+        self.stub_log.unlink(missing_ok=True)
         os.environ["BUGPILOT_PREVIEW_ID"] = "99"
         with db.connect(write=True) as conn:
             self.assertEqual(notify.enqueue(conn, "bug.closed", "P1", 1), 0)
         with self.assertRaises(notify.NotifyError):
             notify.send_test("woar_member_001")
+        self.assertEqual(notify.drain(), {"sent": 0, "failed": 0})
+        for send, args in (
+            (notify._send_markdown, ("member", "stub")),
+            (notify._send_image, ("member", "image")),
+            (notify._upload_image, (qr_file,)),
+            (notify._send_mail, (["member"], "stub", "stub")),
+        ):
+            with (
+                self.subTest(send=send.__name__),
+                self.assertRaises(notify.NotifyError),
+            ):
+                send(*args)
+        self.assertEqual(self._stub_calls(), [])
         os.environ.pop("BUGPILOT_PREVIEW_ID", None)
 
     def _mail_payloads(self) -> list[dict]:
@@ -658,6 +674,35 @@ class NotifyTests(unittest.TestCase):
         self.assertEqual(notify.drain(), {"sent": 0, "failed": 0})
         self.assertEqual(self._stub_calls(), [])
 
+    def test_recheck_after_claim_cancels_messages_and_shrinks_mail(self):
+        uid = self._bound_reporter()
+        with db.connect(write=True) as conn:
+            notify.enqueue(conn, "bug.closed", "P1", 1)
+
+        def revoke(table):
+            with db.connect(write=True) as conn:
+                if table == "notifications":
+                    notify.set_enabled(conn, False)
+                else:
+                    notify.clear_user_wecom(conn, uid)
+
+        delivery_row = notify._delivery_row
+
+        def after_claim(conn, table, row_id, status):
+            row = delivery_row(conn, table, row_id, status)
+            if status == "queued" and row:
+                db.on_commit(conn, lambda: revoke(table))
+            return row
+
+        with patch.object(notify, "_delivery_row", side_effect=after_claim):
+            self.assertEqual(notify.drain(), {"sent": 1, "failed": 0})
+        self.assertEqual(self._chat_ids(), [])
+        self.assertEqual(
+            [m["to"]["userids"] for m in self._mail_payloads()], [["admin"]]
+        )
+        with db.connect() as conn:
+            self.assertFalse(notify.status(conn, probe=False).last_attempt_at)
+
     def test_mixed_mail_retry_never_readds_a_revoked_recipient(self):
         uid = self._bound_reporter()
         with db.connect(write=True) as conn:
@@ -819,7 +864,7 @@ class NotifyTests(unittest.TestCase):
             [["woar_member_001"], ["woar_member_001"]],
         )
 
-        # 发送失败进入重试；wecom-cli 报错原文保留在队列里（微信侧 2 条照常发出）
+        # 发送失败进入重试，队列只保存脱敏原因与错误码（微信侧 2 条照常发出）
         os.environ["STUB_MODE"] = "mail_fail"
         self.assertEqual(notify.drain(), {"sent": 2, "failed": 2})
         rows = self._mail_rows()
@@ -862,12 +907,278 @@ class NotifyTests(unittest.TestCase):
             self.assertEqual(row["status"], "queued")
             self.assertEqual(row["attempts"], 1)
             self.assertIn("850003", row["error"])
-            self.assertIn("https://work.weixin.qq.com/stub", row["error"])
+            self.assertNotIn("https://work.weixin.qq.com/stub", row["error"])
+            self.assertNotIn("https://", row["error"])
+        self.assertNotIn("https://", self.client.get("/api/notify/status").text)
 
         # UTF-8 截断不超 20480 字节
         long_text = "中" * 10000
         cut = notify._truncate_utf8(long_text)
         self.assertLessEqual(len(cut.encode("utf-8")), 20480)
+
+    def test_cli_errors_on_either_stream_before_redaction(self):
+        private = "private@example.org https://example.org/token " + "x" * 1200
+        for code, body, daily in (
+            (850003, {"errcode": 850003, "help_message": private}, False),
+            (853004, {"errcode": 0, "error": {"code": "853004"}}, False),
+            (93001, {"error": {"code": 93001, "message": private}}, False),
+            (45009, {"errcode": "45009", "errmsg": private + "每日发送次数超限"}, True),
+            (
+                45009,
+                {
+                    "error": {
+                        "code": 45009,
+                        "message": "daily quota exceeded",
+                        "retry_after": 7200,
+                    }
+                },
+                True,
+            ),
+            (
+                45009,
+                {"error": {"code": 45009, "message": "api freq out of limit"}},
+                False,
+            ),
+            (45009, {"errcode": 45009, "errmsg": "已超出日调用次数限制"}, True),
+            (45009, {"errcode": 45009, "errmsg": "daily_limit_exceeded"}, True),
+            (45009, {"errcode": 45009, "errmsg": "每日发送邮件数量达到限制"}, True),
+            (
+                45009,
+                {"errcode": 45009, "errmsg": "freq limit: daily@example.org"},
+                False,
+            ),
+        ):
+            raw = "warning\n" + json.dumps(body) + "\n" + private
+            for out, err in ((raw, ""), ("{}", raw), ("", '{"log":"info"}\n' + raw)):
+                for rc in (0, 1):
+                    proc = subprocess.CompletedProcess([], rc, out, err)
+                    with (
+                        self.subTest(code=code, rc=rc, stderr=bool(err)),
+                        patch.object(notify.subprocess, "run", return_value=proc),
+                    ):
+                        with self.assertRaises(notify.NotifyError) as raised:
+                            notify._send_markdown("member", "示例")
+                        exc = raised.exception
+                        self.assertEqual(exc.errcode, code)
+                        self.assertEqual(exc.daily_limit, daily)
+                        self.assertEqual(
+                            exc.retry_after, body.get("error", {}).get("retry_after")
+                        )
+                        self.assertFalse(exc.unknown)
+                        self.assertNotIn("example.org", str(exc))
+                        self.assertLess(len(str(exc)), 100)
+
+    def test_cli_combines_error_details_across_streams_and_layers(self):
+        short = '{"errcode":45009,"errmsg":"api freq out of limit","retry_after":60}'
+        daily = (
+            '{"error":{"code":45009,"message":"每日发送次数超限","retry_after":7200}}'
+        )
+        for out, err, code in (
+            (short, daily, 45009),
+            (daily, short, 45009),
+            (
+                '{"errcode":45009}',
+                '{"message":"每日发送次数超限","retry_after":7200}',
+                45009,
+            ),
+            (
+                '{"error":{"message":"daily quota exceeded","retry_after":7200}}',
+                '{"errcode":45009}',
+                45009,
+            ),
+            (
+                "",
+                '{"log":"info"}\n' + json.dumps({"error": {"code": 850003}}, indent=2),
+                850003,
+            ),
+            ('{"errcode":1,"error":{"code":850003}}', "", 850003),
+            ('{"errcode":1}', '{"error":{"code":"850003"}}', 850003),
+            ('{"errcode":850003}', "[12:00:01] warning", 850003),
+            ("", '[2026-12-30 12:00:00] warning\n{"error":{"code":850003}}', 850003),
+            ("", '\x1b[31merror\x1b[0m {"errcode":850003}', 850003),
+        ):
+            proc = subprocess.CompletedProcess([], 1, out, err)
+            with (
+                self.subTest(out=out),
+                patch.object(notify.subprocess, "run", return_value=proc),
+            ):
+                with self.assertRaises(notify.NotifyError) as raised:
+                    notify._send_mail(["member"], "标题", "示例")
+                exc = raised.exception
+                self.assertEqual(exc.errcode, code)
+                self.assertEqual(exc.daily_limit, code == 45009)
+                self.assertEqual(exc.retry_after, 7200 if code == 45009 else None)
+
+    def test_cli_requires_an_unambiguous_send_receipt(self):
+        for send, args, receipt in (
+            (notify._send_markdown, ("member", "示例"), '{"success":true}'),
+            (notify._send_image, ("member", "media"), '{"success":true}'),
+            (notify._send_mail, (["member"], "标题", "示例"), '{"mail_id":"m"}'),
+        ):
+            for out, rc, err in (
+                ("", 0, ""),
+                ("{}", 0, ""),
+                ("invalid " + receipt, 0, ""),
+                ('invalid {"success":false}', 0, ""),
+                ('{"success":false,"errcode":true}', 0, ""),
+                ('{"success":1,"mail_id":true}', 0, ""),
+                ('{"success":"true","mail_id":" "}', 0, ""),
+                (receipt, -9, ""),
+                (receipt, 1, ""),
+                (receipt, 0, '{"error":{"code":850003}}'),
+                (
+                    receipt,
+                    0,
+                    '{"log":"info"}\n'
+                    + json.dumps({"error": {"code": 850003}}, indent=2),
+                ),
+                (receipt, 0, "DNS error: failed"),
+                (receipt, 0, '{"success":"false"}'),
+                ('{"mail_id":"m","success":"false"}', 0, ""),
+                ('{"mail_id":"m"}', 0, '{"mail_id":"other"}'),
+                (receipt, 0, '{"errcode":850003,"errcode":0}'),
+                (
+                    '{"log":"info"}\n' + json.dumps(json.loads(receipt), indent=2),
+                    1,
+                    '{"errcode":850003}',
+                ),
+                ('{"errcode":93001}', 1, '{"error":{"code":850003}}'),
+                ('{"errcode":850003}', 0, '{"error":{"code":93001}}'),
+                ('{"errcode":93001,"error":{"code":850003}}', 1, ""),
+                ("", 1, json.dumps([{"error": {"code": 93001}}], indent=2)),
+                (receipt, 0, '{"errcode":true}'),
+                (receipt, 0, '{"error":{"code":"not-a-number"}}'),
+                (receipt, 1, '{"errcode":45009}'),
+                (receipt + '\n{"errcode":850003}', 0, ""),
+                (receipt[:-1] + ',"errcode":850003}', 0, ""),
+                (receipt[:-1] + ',"invalid":NaN}', 0, ""),
+                (receipt[:-1] + ',"errcode":1,"errcode":0}', 0, ""),
+                ("", 1, "send failed"),
+                ("", 1, "消息正文含 DNS error: private@example.org"),
+                ("", 1, '{"request":{"content":"getaddrinfo ENOTFOUND"}}'),
+                ("", 1, "https://example.org/freq private@example.org"),
+            ):
+                proc = subprocess.CompletedProcess([], rc, out, err)
+                with (
+                    self.subTest(send=send.__name__, out=out, rc=rc),
+                    patch.object(notify.subprocess, "run", return_value=proc),
+                ):
+                    with self.assertRaises(notify.NotifyError) as raised:
+                        send(*args)
+                    self.assertTrue(raised.exception.unknown)
+                    self.assertNotIn("example.org", str(raised.exception))
+            with (
+                patch.object(
+                    notify.subprocess,
+                    "run",
+                    side_effect=subprocess.TimeoutExpired(["private@example.org"], 20),
+                ),
+                self.assertRaises(notify.NotifyError) as raised,
+            ):
+                send(*args)
+            self.assertTrue(raised.exception.unknown)
+            self.assertNotIn("example.org", str(raised.exception))
+
+    def test_cli_dns_failure_is_retryable_without_echoing_stderr(self):
+        for rc, out, err in (
+            (1, "", "DNS error: private@example.org"),
+            (0, '{"errmsg":"DNS error: private@example.org"}', ""),
+        ):
+            proc = subprocess.CompletedProcess([], rc, out, err)
+            with (
+                patch.object(notify.subprocess, "run", return_value=proc),
+                self.assertRaises(notify.NotifyError) as raised,
+            ):
+                notify._send_mail(["member"], "标题", "示例")
+            self.assertFalse(raised.exception.unknown)
+            self.assertIn("DNS", str(raised.exception))
+            self.assertNotIn("example.org", str(raised.exception))
+
+    def test_cli_auth_status_is_exact_and_private(self):
+        for status in (
+            "AUTHORIZED",
+            "unauthorized",
+            "not authorized",
+            "authorized expired",
+            "",
+        ):
+            with (
+                self.subTest(status=status),
+                patch.object(
+                    notify,
+                    "_run_cli",
+                    side_effect=[
+                        ({}, "wecom-cli 1.3.6 private@example.org"),
+                        ({}, f"Status: {status}\nBot ID: private@example.org"),
+                    ],
+                ),
+            ):
+                ready, version, authorized, detail = notify.probe_cli()
+                self.assertTrue(ready)
+                self.assertIn("1.3.6", version)
+                self.assertEqual(authorized, status == "AUTHORIZED")
+                self.assertNotIn("example.org", version + detail)
+
+        conflict = subprocess.CompletedProcess(
+            [], 0, "Status: authorized", "Status: unauthorized"
+        )
+        with patch.object(notify.subprocess, "run", return_value=conflict):
+            self.assertFalse(notify.probe_cli()[2])
+
+    def test_bind_requires_a_valid_session_baseline(self):
+        for raw in (
+            "",
+            "invalid",
+            "{}",
+            '{"sessions":null}',
+            '{"sessions":[null]}',
+            '{"sessions":[{"chat_id":"member"}]}',
+            '{"sessions":[{"chat_id":"member","chat_type":"single"}]}',
+            '{"success":false,"sessions":[]}',
+        ):
+            with (
+                self.subTest(raw=raw),
+                patch.object(
+                    subprocess,
+                    "run",
+                    return_value=subprocess.CompletedProcess([], 0, raw, ""),
+                ),
+                self.assertRaises(notify.NotifyError),
+            ):
+                notify.start_bind(1)
+        with db.connect() as conn:
+            self.assertEqual(
+                conn.execute("SELECT count(*) FROM wecom_binds").fetchone()[0], 0
+            )
+        with patch.object(notify, "_run_cli", return_value=({"sessions": []}, "")):
+            self.assertEqual(notify.list_sessions(), [])
+
+    def test_bind_poll_ignores_stale_activity_and_expiry_during_lookup(self):
+        from datetime import timedelta
+
+        clock = self._delivery_clock()
+        os.environ["STUB_NEW_SINGLE"] = "1"
+        single = notify.list_sessions()[0]
+        older = single.model_copy(update={"last_msg_time": "2026-12-22 15:29:00"})
+        newer = single.model_copy(update={"last_msg_time": "2026-12-22 15:31:00"})
+        with patch.object(notify, "list_sessions", return_value=[single, older]):
+            started = self.client.post("/api/me/wecom/bind/start").json()
+        url = f"/api/me/wecom/bind/{started['bind_id']}/poll"
+
+        def slow_lookup():
+            clock.now.return_value += timedelta(minutes=3)
+            return [newer]
+
+        with patch.object(notify, "_send_markdown") as send:
+            with patch.object(
+                notify, "_list_sessions_cached", return_value=[single, older]
+            ):
+                self.assertEqual(self.client.post(url).json()["status"], "waiting")
+            with patch.object(notify, "_list_sessions_cached", return_value=[older]):
+                self.assertEqual(self.client.post(url).json()["status"], "waiting")
+            with patch.object(notify, "_list_sessions_cached", side_effect=slow_lookup):
+                self.assertEqual(self.client.post(url).json()["status"], "expired")
+            send.assert_not_called()
 
     def test_self_service_scan_bind_and_bot_qr_upload(self):
         import io
@@ -1027,9 +1338,287 @@ class NotifyTests(unittest.TestCase):
         self.assertEqual(closed_row["chat_id"], "woar_admin_001")
         self.assertNotIn("未绑定企业微信", closed_row["content"])
 
+    def test_expiry_precedes_claim_retry_and_interrupted_delivery(self):
+        from datetime import timedelta
+
+        self._bound_reporter()
+        clock = self._delivery_clock()
+        with db.connect(write=True) as conn:
+            for _ in range(3):
+                notify.enqueue(conn, "repair.more", "P1", 1)
+            for table in ("notifications", "mail_notifications"):
+                conn.execute(
+                    f"UPDATE {table} SET next_retry_at=?, attempts=1 WHERE id=2",
+                    ((clock.now.return_value + timedelta(days=2)).isoformat(),),
+                )
+                conn.execute(
+                    f"UPDATE {table} SET status='sending', attempts=1 WHERE id=3"
+                )
+        clock.now.return_value += timedelta(hours=24)
+        self.assertEqual(notify.drain(), {"sent": 0, "failed": 6})
+        self.assertEqual(self._stub_calls(), [])
+        with db.connect() as conn:
+            for table in ("notifications", "mail_notifications"):
+                rows = conn.execute(
+                    f"SELECT status, attempts, next_retry_at FROM {table} ORDER BY id"
+                )
+                self.assertEqual(
+                    list(map(tuple, rows)), [("failed", n, "") for n in (0, 1, 1)]
+                )
+            status = notify.status(conn, probe=False)
+            self.assertEqual(
+                (status.last_attempt_at, status.mail_last_attempt_at), ("", "")
+            )
+            self.assertIn("24 小时", status.last_error)
+            self.assertEqual(status.failed_24h, 3)
+
+    def test_expiry_at_claim_commit_prevents_the_first_call(self):
+        from datetime import timedelta
+
+        self._bound_reporter()
+        clock = self._delivery_clock()
+        with db.connect(write=True) as conn:
+            notify.enqueue(conn, "repair.more", "P1", 1)
+        clock.now.return_value += timedelta(days=1, milliseconds=-1)
+        delivery_row = notify._delivery_row
+
+        def expire():
+            clock.now.return_value += timedelta(milliseconds=1)
+
+        def after_claim(conn, table, row_id, status):
+            row = delivery_row(conn, table, row_id, status)
+            if status == "queued" and row:
+                db.on_commit(conn, expire)
+            return row
+
+        with patch.object(notify, "_delivery_row", side_effect=after_claim):
+            self.assertEqual(notify.drain(), {"sent": 0, "failed": 2})
+        self.assertEqual(self._stub_calls(), [])
+        with db.connect() as conn:
+            self.assertFalse(notify.status(conn, probe=False).last_attempt_at)
+            self.assertEqual(
+                conn.execute("SELECT attempts FROM notifications").fetchone()[0], 0
+            )
+
+    def test_expiry_during_upload_and_before_next_send(self):
+        from datetime import timedelta
+
+        self._bound_reporter()
+        clock = self._delivery_clock()
+        qr = self.home / "wechat" / "qr.png"
+        qr.write_bytes(b"stub")
+        with db.connect(write=True) as conn:
+            notify.enqueue(conn, "preview.qr_ready", "P1", 1, image_path=qr)
+            notify.enqueue(conn, "repair.manual", "P1", 1)
+
+        def upload(_):
+            clock.now.return_value += timedelta(hours=24)
+            return "media"
+
+        with patch.object(notify, "_upload_image", side_effect=upload) as upload_image:
+            result = notify.drain()
+        upload_image.assert_called_once()
+        self.assertEqual(result, {"sent": 1, "failed": 4})
+        self.assertEqual(self._chat_ids(), ["member"])
+        self.assertEqual(self._mail_payloads(), [])
+        with db.connect() as conn:
+            self.assertEqual(
+                [
+                    r[0]
+                    for r in conn.execute(
+                        "SELECT status FROM notifications ORDER BY id"
+                    )
+                ],
+                ["sent", "failed", "failed"],
+            )
+
+    def test_missing_image_and_upload_rejection_do_not_block_a_group(self):
+        self._bound_reporter()
+        qr = self.home / "wechat" / "qr.png"
+        self.client.patch("/api/projects/P1", json={"wecom_chatid": "active"})
+        for missing in (True, False):
+            qr.write_bytes(b"stub")
+            with db.connect(write=True) as conn:
+                notify.set_mail_enabled(conn, False)
+                notify.enqueue(conn, "preview.qr_ready", "P1", 1, image_path=qr)
+                conn.execute(
+                    "DELETE FROM notifications WHERE msg_type!='image' OR chat_id!='active'"
+                )
+            if missing:
+                qr.unlink()
+            with patch.object(
+                notify,
+                "_upload_image",
+                side_effect=notify.NotifyError("上传失败", errcode=93001),
+            ) as upload:
+                notify.drain()
+            with db.connect() as conn:
+                status = notify.status(conn, probe=False)
+                self.assertFalse(status.group_warning)
+                if missing:
+                    upload.assert_not_called()
+                    self.assertFalse(status.last_attempt_at)
+                    self.assertEqual(
+                        conn.execute("SELECT attempts FROM notifications").fetchone()[
+                            0
+                        ],
+                        0,
+                    )
+                else:
+                    upload.assert_called_once()
+        self.assertEqual(self._stub_calls(), [])
+
+    def test_migrate_delivery_state_once_and_keep_retry_visible(self):
+        from datetime import timedelta
+
+        self._bound_reporter()
+        clock = self._delivery_clock()
+        retry = (clock.now.return_value + timedelta(seconds=30)).isoformat(
+            timespec="milliseconds"
+        )
+        with db.connect(write=True) as conn:
+            for _ in range(2):
+                notify.enqueue(conn, "repair.more", "P1", 1)
+            conn.execute("ALTER TABLE project_notify DROP COLUMN group_rejected")
+            for table in ("notifications", "mail_notifications"):
+                conn.execute(f"ALTER TABLE {table} DROP COLUMN normal_failures")
+                conn.execute(f"ALTER TABLE {table} DROP COLUMN failed_at")
+                conn.execute(
+                    f"UPDATE {table} SET next_retry_at=?,attempts=5 WHERE id=1",
+                    (retry,),
+                )
+        with db.read_only(), db.connect() as conn:
+            self.assertEqual(notify.status(conn, probe=False).next_retry_at, retry)
+        db.setup()
+        db.setup()
+        with db.connect() as conn:
+            st = notify.status(conn, probe=False)
+            self.assertEqual((st.queued, st.mail_queued), (2, 2))
+            self.assertEqual((st.next_retry_at, st.mail_next_retry_at), (retry, retry))
+        self.assertEqual(notify.drain(), {"sent": 2, "failed": 0})
+        self.assertEqual(self._mail_rows()[0]["attempts"], 5)
+        self.assertEqual(self._mail_rows()[0]["normal_failures"], 0)
+
+    def test_delivery_interruption_never_replays_an_unconfirmed_send(self):
+        from datetime import timedelta
+
+        self._bound_reporter()
+        clock = self._delivery_clock()
+        with db.connect(write=True) as conn:
+            for _ in range(2):
+                notify.enqueue(conn, "repair.more", "P1", 1)
+        with (
+            patch.object(notify, "_send_markdown", side_effect=SystemExit),
+            self.assertRaises(SystemExit),
+        ):
+            notify.drain()
+        db.setup()
+        clock.now.return_value += timedelta(minutes=3)
+        notify.drain()
+        self.assertEqual(self._chat_ids(), ["member"])
+        self.assertEqual(len(self._mail_payloads()), 2)
+        with db.connect() as conn:
+            first = conn.execute("SELECT * FROM notifications WHERE id=1").fetchone()
+            self.assertEqual((first["status"], first["attempts"]), ("failed", 1))
+            self.assertIn("未知", first["error"])
+            self.assertIn("未知", notify.status(conn, probe=False).last_error)
+
+    def test_unknown_receipts_stop_without_leaking_or_replaying(self):
+        from datetime import timedelta
+
+        self._bound_reporter()
+        clock = self._delivery_clock()
+        with db.connect(write=True) as conn:
+            notify.enqueue(conn, "repair.more", "P1", 1)
+        secret = "private@example.invalid https://example.invalid/token"
+        with patch.object(
+            subprocess,
+            "run",
+            side_effect=[
+                subprocess.CompletedProcess([], 0, "", secret),
+                subprocess.CompletedProcess([], 0, "invalid", secret),
+            ],
+        ) as run:
+            self.assertEqual(notify.drain(), {"sent": 0, "failed": 2})
+        self.assertEqual(run.call_count, 2)
+        clock.now.return_value += timedelta(minutes=20)
+        db.setup()
+        self.assertEqual(notify.drain(), {"sent": 0, "failed": 0})
+        self.assertEqual(self._stub_calls(), [])
+        with db.connect() as conn:
+            status = notify.status(conn, probe=False)
+            for prefix in ("", "mail_"):
+                self.assertEqual(getattr(status, prefix + "failed_24h"), 1)
+                self.assertIn("未知", getattr(status, prefix + "last_error"))
+                self.assertTrue(getattr(status, prefix + "last_attempt_at"))
+                self.assertFalse(getattr(status, prefix + "last_success_at"))
+                self.assertFalse(getattr(status, prefix + "next_retry_at"))
+            self.assertNotIn("example.invalid", status.model_dump_json())
+            self.assertNotIn("example.invalid", " ".join(conn.iterdump()))
+
+    def test_diagnostics_track_real_attempts_and_hide_legacy_errors(self):
+        from argparse import Namespace
+        from contextlib import redirect_stdout
+        from datetime import timedelta
+        from io import StringIO
+        from unittest.mock import Mock
+
+        from bugpilot import __main__ as cli
+
+        self._bound_reporter()
+        clock = self._delivery_clock()
+        with db.connect(write=True) as conn:
+            notify.enqueue(conn, "repair.more", "P1", 1)
+            notify.enqueue(conn, "repair.more", "P1", 1)
+            conn.execute(
+                "UPDATE notifications SET status='sent',sent_at='bad@example.invalid' WHERE id=2"
+            )
+            conn.execute(
+                "UPDATE mail_notifications SET next_retry_at='https://example.invalid/token' WHERE id=2"
+            )
+            conn.execute(
+                "UPDATE notifications SET error='https://example.invalid/private'"
+            )
+            self.assertNotIn(
+                "example.invalid", notify.status(conn, probe=False).model_dump_json()
+            )
+            conn.execute("DELETE FROM mail_notifications WHERE id=2")
+        with patch.object(
+            notify,
+            "_send_mail",
+            side_effect=notify.NotifyError("private@example.invalid", errcode=850003),
+        ):
+            self.assertEqual(notify.drain(), {"sent": 1, "failed": 1})
+        attempted = db.now()
+        clock.now.return_value += timedelta(seconds=1)
+        self.assertEqual(notify.drain(), {"sent": 0, "failed": 0})
+        result = self.client.get("/api/notify/status").json()
+        self.assertEqual(result["last_success_at"], attempted)
+        self.assertEqual(result["mail_last_attempt_at"], attempted)
+        self.assertEqual(result["mail_last_failure_at"], attempted)
+        self.assertIn("850003", result["mail_last_error"])
+        self.assertNotIn("example.invalid", json.dumps(result))
+        self.assertEqual(result["mail_queued"], 1)
+        self.assertTrue(result["mail_next_retry_at"])
+        out = StringIO()
+        with redirect_stdout(out):
+            cli._run_notify_cli(Namespace(notify_action="status"), Mock())
+        self.assertIn("850003", out.getvalue())
+        self.assertNotIn("example.invalid", out.getvalue())
+        self.assertNotIn("admin", out.getvalue())
+        clock.now.return_value += timedelta(minutes=15)
+        self.assertEqual(notify.drain(), {"sent": 1, "failed": 0})
+        with db.connect() as conn:
+            st = notify.status(conn, probe=False)
+            self.assertEqual(st.mail_last_attempt_at, db.now())
+            self.assertEqual(st.mail_last_success_at, db.now())
+            self.assertEqual(st.mail_last_failure_at, attempted)
+            self.assertEqual((st.mail_next_retry_at, st.mail_cooldown_reason), ("", ""))
+
     def test_channel_errors_circuit_breaker_and_ttl(self):
         from datetime import UTC, datetime, timedelta
 
+        clock = self._delivery_clock()
         self.client.patch(
             "/api/notify",
             json={"enabled": True, "admin_wecom_userid": "woar_admin_001"},
@@ -1054,6 +1643,7 @@ class NotifyTests(unittest.TestCase):
         self.assertTrue(all(r["next_retry_at"] for r in rows))
 
         # 2. 853004 即使 attempts 已达 3 次，24h 内仍不标 failed；超 24h 后标 failed
+        clock.now.return_value += timedelta(minutes=15)
         os.environ["STUB_MODE"] = "853004"
         with db.connect(write=True) as conn:
             conn.execute(
@@ -1089,6 +1679,7 @@ class NotifyTests(unittest.TestCase):
         self.assertEqual(r0["status"], "failed")
 
         # 3. 45009 频控：保留 queued 并熔断同批剩余
+        clock.now.return_value += timedelta(minutes=15)
         with db.connect(write=True) as conn:
             notify.enqueue(conn, "merge.waiting", "P1", 1, detail="等待本地改动")
             conn.execute(
@@ -1101,6 +1692,7 @@ class NotifyTests(unittest.TestCase):
         self.assertEqual(len(sends), 1)
 
         # 4. 853006 企业无权：立即标 failed 并熔断同批剩余
+        clock.now.return_value += timedelta(minutes=1)
         with db.connect(write=True) as conn:
             conn.execute(
                 "UPDATE notifications SET next_retry_at='' WHERE status='queued'"
@@ -1118,6 +1710,269 @@ class NotifyTests(unittest.TestCase):
                 ).fetchall()
             ]
         self.assertEqual(statuses, ["failed", "failed", "queued"])
+
+    def _delivery_clock(self):
+        from datetime import UTC, datetime
+
+        clock = self.enterContext(patch.object(notify, "datetime", wraps=datetime))
+        clock.now.return_value = datetime.now(UTC).replace(microsecond=0)
+        self.enterContext(patch.object(db, "datetime", clock))
+        return clock
+
+    def test_channel_cooldown_covers_next_batch_new_events_and_restart(self):
+        import fcntl
+        import sys
+        from datetime import timedelta
+        from bugpilot import worker
+
+        self._bound_reporter()
+        with db.connect(write=True) as conn:
+            notify.set_mail_enabled(conn, False)
+            for _ in range(51):
+                self.assertEqual(notify.enqueue(conn, "repair.manual", "P1", 1), 1)
+        os.environ["STUB_MODE"] = "850003"
+        self.assertEqual(notify.drain(), {"sent": 0, "failed": 1})
+        self.assertEqual(self._chat_ids(), ["admin"])
+
+        # 新进程仅继承临时数据目录与假 CLI，第 51 条和新消息都必须遵守冷却。
+        with db.connect(write=True) as conn:
+            notify.set_mail_enabled(conn, True)
+            self.assertEqual(notify.enqueue(conn, "repair.more", "P1", 1), 2)
+        subprocess.run(
+            [
+                sys.executable,
+                "-c",
+                "from bugpilot import db, notify; db.setup(); notify.drain()",
+            ],
+            cwd=self.root,
+            env={
+                "HOME": str(self.root),
+                "PATH": f"{Path(sys.executable).parent}:/usr/bin:/bin",
+                "PYTHONPATH": str(Path(notify.__file__).resolve().parents[1]),
+                "BUGPILOT_HOME": str(self.home),
+                "BUGPILOT_WECOM_CLI": str(self.stub_bin),
+                "BUGPILOT_NOTIFY_NO_WAKE": "1",
+                "STUB_LOG": str(self.stub_log),
+            },
+            check=True,
+            timeout=20,
+        )
+        # 下一分钟定时兜底仍执行派发，不启动预览、证书维护、合入或修复。
+        clock = self._delivery_clock()
+        clock.now.return_value += timedelta(minutes=1)
+        with (
+            (self.home / "worker.lock").open("a") as lock,
+            patch.object(worker.wechat, "tick"),
+            patch.object(worker.android, "tick"),
+            patch.object(worker.ios, "tick"),
+            patch.object(worker.domain, "maintain_if_needed"),
+            patch.object(worker, "drain_merges", return_value=[]),
+            patch.object(notify, "drain", wraps=notify.drain) as drain,
+        ):
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            self.assertEqual(worker.run(scheduled=True), [])
+            drain.assert_called_once()
+        self.assertEqual(self._chat_ids(), ["admin"])
+        self.assertEqual(
+            [p["to"] for p in self._mail_payloads()], [{"userids": ["member"]}]
+        )
+        with db.connect() as conn:
+            attempts = conn.execute(
+                "SELECT attempts FROM notifications WHERE status='queued' ORDER BY id"
+            )
+            self.assertEqual([r[0] for r in attempts], [1] + [0] * 51)
+
+    def test_daily_mail_quota_and_short_message_limit_are_independent(self):
+        from datetime import datetime, timedelta
+
+        self._bound_reporter()
+        clock = self._delivery_clock()
+        with db.connect(write=True) as conn:
+            notify.enqueue(conn, "repair.more", "P1", 1)
+        short = json.dumps({"errcode": 45009, "errmsg": "api freq out of limit"})
+        daily = json.dumps({"error": {"code": 45009, "message": "每日发送次数超限"}})
+        with patch.object(
+            subprocess,
+            "run",
+            side_effect=[
+                subprocess.CompletedProcess([], 0, short, ""),
+                subprocess.CompletedProcess([], 1, "", daily),
+            ],
+        ):
+            self.assertEqual(notify.drain(), {"sent": 0, "failed": 2})
+        with db.connect() as conn:
+            status = notify.status(conn, probe=False)
+        now = clock.now.return_value
+        self.assertTrue(status.next_retry_at)
+        self.assertEqual(
+            datetime.fromisoformat(status.next_retry_at), now + timedelta(minutes=1)
+        )
+        self.assertIn("日", status.mail_cooldown_reason)
+        retry = datetime.fromisoformat(status.mail_next_retry_at)
+        self.assertGreater(retry, now + timedelta(minutes=15))
+        self.assertLess(retry, now + timedelta(hours=24))
+
+        clock.now.return_value += timedelta(seconds=61)
+        with db.connect(write=True) as conn:
+            notify.enqueue(conn, "repair.more", "P1", 1)
+        self.assertEqual(notify.drain(), {"sent": 2, "failed": 0})
+        self.assertEqual(self._chat_ids(), ["member", "member"])
+        self.assertEqual(self._mail_payloads(), [])
+        clock.now.return_value = retry
+        self.assertEqual(notify.drain(), {"sent": 2, "failed": 0})
+        self.assertEqual(len(self._mail_payloads()), 2)
+
+    def test_status_uses_first_eligible_row_during_cooldown(self):
+        from datetime import timedelta
+
+        self._bound_reporter()
+        clock = self._delivery_clock()
+        deadline = (clock.now.return_value + timedelta(minutes=1)).isoformat(
+            timespec="milliseconds"
+        )
+        later = (clock.now.return_value + timedelta(minutes=2)).isoformat(
+            timespec="milliseconds"
+        )
+        with db.connect(write=True) as conn:
+            notify.enqueue(conn, "repair.manual", "P1", 1)
+            for table in ("notifications", "mail_notifications"):
+                conn.execute(f"UPDATE {table} SET next_retry_at=?", (later,))
+                db.save_setting(conn, f"{table}:cooldown_until", deadline)
+                db.save_setting(conn, f"{table}:cooldown_reason", "短时频控")
+            notify.enqueue(conn, "repair.more", "P1", 1)
+            status = notify.status(conn, probe=False)
+            self.assertEqual(
+                (status.next_retry_at, status.mail_next_retry_at), (deadline, deadline)
+            )
+            notify.set_enabled(conn, False)
+            status = notify.status(conn, probe=False)
+            self.assertEqual((status.next_retry_at, status.cooldown_reason), ("", ""))
+            notify.set_enabled(conn, True)
+            notify.enqueue(conn, "repair.more", "P1", 1)
+        self.assertEqual(notify.drain(), {"sent": 0, "failed": 0})
+        clock.now.return_value += timedelta(minutes=1)
+        self.assertEqual(notify.drain(), {"sent": 3, "failed": 0})
+        self.assertEqual(self._chat_ids(), ["member"])
+
+    def test_group_denial_is_scoped_and_old_messages_never_move(self):
+        self._bound_reporter()
+        with db.connect(write=True) as conn:
+            conn.execute(
+                "INSERT INTO projects(id,name,root,access,repos) "
+                "VALUES('P2','另一项目',?,'lan','[]')",
+                (str(self.root / "other"),),
+            )
+            conn.execute(
+                "INSERT INTO bugs(project_id,number,reporter_id,reporter,description,"
+                "priority,module,device,version,steps,expected,created_at,updated_at) "
+                "SELECT 'P2',1,id,name,'另一问题',1,'','','','','',?,? FROM users WHERE admin=1",
+                (db.now(), db.now()),
+            )
+            conn.execute(
+                "INSERT INTO project_notify(project_id,wecom_chatid) "
+                "VALUES('P1','removed'),('P2','active')"
+            )
+            for pid in ("P1", "P1", "P2"):
+                self.assertEqual(notify.enqueue(conn, "repair.more", pid, 1), 3)
+
+        denied = 0
+        run_stub = subprocess.run
+
+        def send(args, **kwargs):
+            nonlocal denied
+            if args[1] == "message" and json.loads(args[-1])["chat_id"] == "removed":
+                denied += 1
+                error = json.dumps({"error": {"code": 93001, "message": "拒绝发送"}})
+                return subprocess.CompletedProcess(args, 1, "", error)
+            return run_stub(args, **kwargs)
+
+        with patch.object(subprocess, "run", side_effect=send):
+            notify.drain()
+            response = self.client.patch(
+                "/api/projects/P1",
+                json={"wecom_chatid": "removed", "notify_events": ["repair.more"]},
+            )
+            self.assertEqual(response.status_code, 200)
+            with db.connect(write=True) as conn:
+                self.assertEqual(notify._project_notify(conn, "P1")[0], "removed")
+                status = notify.status(conn, probe=False)
+                notify.enqueue(conn, "repair.more", "P1", 1)
+            notify.drain()
+        self.assertEqual(denied, 1)
+        self.assertIn("93001", status.last_error)
+        self.assertIn("群", status.group_warning)
+        self.assertNotIn("removed", status.group_warning)
+        self.assertEqual(
+            self._chat_ids(), ["member", "member", "admin", "active", "member"]
+        )
+        self.assertEqual(len(self._mail_payloads()), 4)
+        with db.connect() as conn:
+            self.assertFalse(
+                conn.execute(
+                    "SELECT 1 FROM notifications WHERE chat_id='removed' "
+                    "AND status IN ('queued','sending')"
+                ).fetchone()
+            )
+        self.client.patch("/api/projects/P1", json={"wecom_chatid": "replacement"})
+        self.assertEqual(notify.drain(), {"sent": 0, "failed": 0})
+        with db.connect(write=True) as conn:
+            self.assertFalse(notify.status(conn, probe=False).group_warning)
+            self.assertEqual(notify.enqueue(conn, "repair.more", "P1", 1), 3)
+        self.assertEqual(notify.drain(), {"sent": 3, "failed": 0})
+        self.assertEqual(self._chat_ids().count("replacement"), 1)
+
+    def test_group_denial_survives_event_cancellation_during_send(self):
+        self._bound_reporter()
+        with db.connect(write=True) as conn:
+            notify.set_project_notify(conn, "P1", "group", "项目群")
+            for event in ("repair.more", "bug.closed"):
+                notify.enqueue(conn, event, "P1", 1)
+
+        denied = []
+
+        def send(chat, _):
+            if chat == "group":
+                denied.append(chat)
+                with db.connect(write=True) as conn:
+                    notify.set_project_notify(
+                        conn, "P1", "group", "改名", '["bug.closed"]'
+                    )
+                raise notify.NotifyError("拒收", errcode=93001)
+
+        with patch.object(notify, "_send_markdown", side_effect=send):
+            notify.drain()
+        self.assertEqual(denied, ["group"])
+        with db.connect() as conn:
+            self.assertTrue(notify.status(conn, probe=False).group_warning)
+
+    def test_channel_backoff_does_not_spend_dns_retries(self):
+        from datetime import datetime, timedelta
+
+        self._bound_reporter()
+        clock = self._delivery_clock()
+        with db.connect(write=True) as conn:
+            notify.set_enabled(conn, False)
+            notify.enqueue(conn, "repair.more", "P1", 1)
+        os.environ["STUB_MODE"] = "850003"
+        for _ in range(4):
+            self.assertEqual(notify.drain(), {"sent": 0, "failed": 1})
+            clock.now.return_value += timedelta(minutes=15)
+        os.environ["STUB_MODE"] = "ok"
+        dns = subprocess.CompletedProcess(
+            [], 1, "", "getaddrinfo ENOTFOUND mail.invalid"
+        )
+        with patch.object(subprocess, "run", return_value=dns):
+            for seconds in (30, 120):
+                self.assertEqual(notify.drain(), {"sent": 0, "failed": 1})
+                row = self._mail_rows()[0]
+                self.assertEqual(row["status"], "queued")
+                self.assertIn("DNS", row["error"])
+                clock.now.return_value += timedelta(seconds=seconds)
+                self.assertEqual(
+                    datetime.fromisoformat(row["next_retry_at"]), clock.now.return_value
+                )
+        self.assertEqual(notify.drain(), {"sent": 1, "failed": 0})
+        self.assertEqual(self._mail_rows()[0]["attempts"], 7)
 
     def test_drain_bounded_loop_picks_up_newly_enqueued(self):
         from unittest.mock import patch
@@ -1146,6 +2001,48 @@ class NotifyTests(unittest.TestCase):
         with patch.object(notify, "_send_markdown", side_effect=send_and_enqueue):
             res = notify.drain()
         self.assertEqual(res, {"sent": 2, "failed": 0})
+
+    def test_poll_bind_stops_automatic_retry_after_explicit_refusal(self):
+        for code in (850003, 853006, 45009, 93001):
+            os.environ["STUB_NEW_SINGLE"] = "0"
+            bind_id = self.client.post("/api/me/wecom/bind/start").json()["bind_id"]
+            os.environ["STUB_NEW_SINGLE"] = "1"
+            url = f"/api/me/wecom/bind/{bind_id}/poll"
+            with (
+                self.subTest(code=code),
+                patch.object(
+                    notify,
+                    "_send_markdown",
+                    side_effect=notify.NotifyError("private@example.org", errcode=code),
+                ) as send,
+            ):
+                for _ in range(2):
+                    res = self.client.post(url)
+                    self.assertEqual(res.json().get("status"), "expired")
+                    self.assertNotIn("private@example.org", res.text)
+                send.assert_called_once()
+
+    def test_poll_bind_unknown_does_not_send_a_second_code(self):
+        bind_id = self.client.post("/api/me/wecom/bind/start").json()["bind_id"]
+        os.environ["STUB_NEW_SINGLE"] = "1"
+        with (
+            patch.object(
+                notify,
+                "_send_markdown",
+                side_effect=notify.NotifyError("未知", unknown=True),
+            ) as send,
+            patch.object(notify.secrets, "randbelow", return_value=123456),
+        ):
+            url = f"/api/me/wecom/bind/{bind_id}"
+            poll = self.client.post(f"{url}/poll").json()
+            self.assertEqual(poll["status"], "code_sent")
+            self.assertIn("未确认", poll["detail"])
+            self.assertEqual(
+                self.client.post(f"{url}/poll").json()["status"], "code_sent"
+            )
+            send.assert_called_once()
+        verified = self.client.post(f"{url}/verify", json={"code": "123456"})
+        self.assertTrue(verified.json()["bound"])
 
     def test_poll_bind_rollback_and_cli_runs_outside_write_lock(self):
         from unittest.mock import patch

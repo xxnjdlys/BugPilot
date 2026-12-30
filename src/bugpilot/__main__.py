@@ -5747,32 +5747,44 @@ def _run_notify_cli(args: argparse.Namespace, ui: UI) -> int:
     if action == "status":
         with db.connect() as conn:
             st = notify.status(conn, probe=True)
-        print(f"全局开关：{'已开启' if st.enabled else '未开启'}")
         print(
             f"wecom-cli：{'就绪' if st.cli_ready else '未就绪'}"
             + (f"（{st.cli_version}）" if st.cli_version else "")
         )
         print(
-            f"授权状态：{'已授权' if st.auth_ready else '未就绪'}（{st.auth_detail}）"
+            f"本机授权：{'已授权' if st.auth_ready else st.auth_detail or '未就绪'}"
+            "（发送权限和额度以实际派发结果为准）"
         )
-        admin_disp = (
-            f"{st.admin_wecom_name or st.admin_wecom_userid} ({st.admin_wecom_userid})"
-            if st.admin_wecom_userid
-            else "未绑定"
-        )
-        print(f"管理员企业微信：{admin_disp}")
+        print(f"管理员企业微信：{'已绑定' if st.admin_wecom_userid else '未绑定'}")
         print(
-            f"派发统计：待发 {st.queued} · 近 24h 成功 {st.sent_24h} · 近 24h 失败 {st.failed_24h}"
+            f"企业微信通知：{'已开启' if st.enabled else '未开启'}"
+            f" · 待发 {st.queued} · 近 24h 成功 {st.sent_24h} · 近 24h 失败 {st.failed_24h}"
+        )
+        print(
+            f"  最近尝试 {st.last_attempt_at or '—'} · 最近成功 {st.last_success_at or '—'}"
         )
         if st.last_error:
-            print(f"最近错误：{st.last_error}")
+            print(f"  最近失败 {st.last_failure_at or '—'}  {st.last_error}")
+        if st.next_retry_at or st.cooldown_reason:
+            print(
+                f"  下次可尝试 {st.next_retry_at or '—'}  {st.cooldown_reason}".rstrip()
+            )
+        if st.group_warning:
+            print(f"  {st.group_warning}")
         print(
             f"企业邮箱通知：{'已开启' if st.mail_enabled else '未开启'}"
             f" · 待发 {st.mail_queued} · 近 24h 成功 {st.mail_sent_24h}"
             f" · 近 24h 失败 {st.mail_failed_24h}"
         )
+        print(
+            f"  最近尝试 {st.mail_last_attempt_at or '—'} · 最近成功 {st.mail_last_success_at or '—'}"
+        )
         if st.mail_last_error:
-            print(f"邮件最近错误：{st.mail_last_error}")
+            print(f"  最近失败 {st.mail_last_failure_at or '—'}  {st.mail_last_error}")
+        if st.mail_next_retry_at or st.mail_cooldown_reason:
+            print(
+                f"  下次可尝试 {st.mail_next_retry_at or '—'}  {st.mail_cooldown_reason}".rstrip()
+            )
         return 0
     if action in {"enable", "disable"}:
         enabled = action == "enable"
@@ -5876,11 +5888,7 @@ def _run_notify_cli(args: argparse.Namespace, ui: UI) -> int:
             )
         if args.clear:
             with db.connect(write=True) as conn:
-                conn.execute(
-                    "UPDATE project_notify SET wecom_chatid='', wecom_chat_name='' WHERE project_id=?",
-                    (pid,),
-                )
-                notify.recheck_pending(conn, pid=pid)
+                notify.set_project_notify(conn, pid, "", "")
             print(f"已取消项目 {pid} 的企业微信群抄送。")
             return 0
         sessions = [s for s in notify.list_sessions() if s.chat_type == "group"]
@@ -5903,20 +5911,7 @@ def _run_notify_cli(args: argparse.Namespace, ui: UI) -> int:
         ):
             return 0
         with db.connect(write=True) as conn:
-            existing = conn.execute(
-                "SELECT notify_events FROM project_notify WHERE project_id=?", (pid,)
-            ).fetchone()
-            conn.execute(
-                "INSERT OR REPLACE INTO project_notify(project_id, wecom_chatid, wecom_chat_name, notify_events) "
-                "VALUES(?,?,?,?)",
-                (
-                    pid,
-                    picked.chat_id,
-                    picked.chat_name,
-                    existing["notify_events"] if existing else "",
-                ),
-            )
-            notify.recheck_pending(conn, pid=pid)
+            notify.set_project_notify(conn, pid, picked.chat_id, picked.chat_name)
         print(f"已将项目 {pid} 绑定到群聊：{picked.chat_name} ({picked.chat_id})")
         if ui.confirm("是否立即向该群发送一条测试消息验证？", default=False):
             print(notify.send_test(picked.chat_id, picked.chat_name))

@@ -27,7 +27,41 @@ const mailTestError = shallowRef('')
 
 const botQrUrl = computed(() => `/api/me/wecom/bot-qr?v=${qrVersion.value}`)
 
-// 开关只同步自己的值：整体重载会让上方二维码面板回到加载态而塌缩。
+// 普通重试可能只相隔 30 秒，显示到秒以区分连续尝试。
+const timestamp = new Intl.DateTimeFormat('zh-CN', {
+  dateStyle: 'short',
+  timeStyle: 'medium',
+  hour12: false,
+})
+function localTime(value: string) {
+  const time = Date.parse(value)
+  return Number.isNaN(time) ? '—' : timestamp.format(time)
+}
+
+function deliveryRows(prefix: '' | 'mail_') {
+  return computed(() => {
+    const status = adminNotify.data.value
+    if (!status) return []
+    return [
+      { label: '最近尝试', at: status[`${prefix}last_attempt_at`] },
+      { label: '最近成功', at: status[`${prefix}last_success_at`] },
+      {
+        label: '最近失败',
+        at: status[`${prefix}last_failure_at`],
+        detail: status[`${prefix}last_error`],
+      },
+      {
+        label: '下次可尝试',
+        at: status[`${prefix}next_retry_at`],
+        detail: status[`${prefix}cooldown_reason`],
+      },
+    ]
+  })
+}
+const messageRows = deliveryRows('')
+const mailRows = deliveryRows('mail_')
+
+// 仅同步本渠道的开关和队列，保留 GET 探测的授权信息，避免重新加载名片。
 function patchStatus(changes: Partial<NotifyStatus>) {
   const current = adminNotify.data.value
   if (current) adminNotify.data.value = { ...current, ...changes }
@@ -35,27 +69,54 @@ function patchStatus(changes: Partial<NotifyStatus>) {
 
 function toggleGlobalEnabled(event: Event) {
   const target = event.target as HTMLInputElement
+  const enabled = target.checked
+  target.checked = Boolean(adminNotify.data.value?.enabled)
   void updateGlobal.run(async () => {
-    await checked(
+    const status = await checked(
       api.PATCH('/api/notify', {
-        body: { enabled: target.checked },
+        body: { enabled },
         signal: AbortSignal.timeout(20_000),
       }),
     )
-    patchStatus({ enabled: target.checked })
+    patchStatus({
+      enabled: status.enabled,
+      queued: status.queued ?? 0,
+      sent_24h: status.sent_24h ?? 0,
+      failed_24h: status.failed_24h ?? 0,
+      last_attempt_at: status.last_attempt_at ?? '',
+      last_success_at: status.last_success_at ?? '',
+      last_failure_at: status.last_failure_at ?? '',
+      last_error: status.last_error ?? '',
+      next_retry_at: status.next_retry_at ?? '',
+      cooldown_reason: status.cooldown_reason ?? '',
+      group_warning: status.group_warning ?? '',
+    })
   })
 }
 
 function toggleMailEnabled(event: Event) {
   const target = event.target as HTMLInputElement
+  const enabled = target.checked
+  target.checked = Boolean(adminNotify.data.value?.mail_enabled)
   void updateMail.run(async () => {
-    await checked(
+    const status = await checked(
       api.PATCH('/api/notify', {
-        body: { mail_enabled: target.checked },
+        body: { mail_enabled: enabled },
         signal: AbortSignal.timeout(20_000),
       }),
     )
-    patchStatus({ mail_enabled: target.checked })
+    patchStatus({
+      mail_enabled: status.mail_enabled ?? false,
+      mail_queued: status.mail_queued ?? 0,
+      mail_sent_24h: status.mail_sent_24h ?? 0,
+      mail_failed_24h: status.mail_failed_24h ?? 0,
+      mail_last_attempt_at: status.mail_last_attempt_at ?? '',
+      mail_last_success_at: status.mail_last_success_at ?? '',
+      mail_last_failure_at: status.mail_last_failure_at ?? '',
+      mail_last_error: status.mail_last_error ?? '',
+      mail_next_retry_at: status.mail_next_retry_at ?? '',
+      mail_cooldown_reason: status.mail_cooldown_reason ?? '',
+    })
   })
 }
 
@@ -132,7 +193,7 @@ async function removeBotQr() {
     <div class="panel-head">
       <div>
         <h2 id="admin-notify-title">企业微信通知全局设置</h2>
-        <p class="quiet small">管理全局推送总开关与机器人名片二维码。</p>
+        <p class="quiet small">本机授权仅反映登录状态，发送权限和额度以实际派发结果为准。</p>
       </div>
       <Bell :size="19" class="quiet" />
     </div>
@@ -159,13 +220,14 @@ async function removeBotQr() {
                     ? adminNotify.data.value.cli_version || '已就绪'
                     : '未检测到'
                 }}
-                · 授权：{{
+                · 本机授权：{{
                   adminNotify.data.value.auth_ready
                     ? '已授权'
                     : adminNotify.data.value.auth_detail || '未就绪'
                 }}
-                · 近 24h 成功 {{ adminNotify.data.value.sent_24h }} / 失败
-                {{ adminNotify.data.value.failed_24h }}
+                · 待发 {{ adminNotify.data.value.queued ?? 0 }} · 近 24h 成功
+                {{ adminNotify.data.value.sent_24h ?? 0 }} / 失败
+                {{ adminNotify.data.value.failed_24h ?? 0 }}
               </small>
             </span>
           </label>
@@ -174,8 +236,18 @@ async function removeBotQr() {
             <code class="mono">@wecom/cli</code>
             投递；未安装或不使用企业微信的团队保持关闭即可，不影响问题提报、自动修复与多端预览。
           </p>
-          <p v-if="adminNotify.data.value.last_error" class="inline-error" role="alert">
-            最近失败：{{ adminNotify.data.value.last_error }}
+          <dl class="delivery small">
+            <template v-for="row in messageRows" :key="row.label">
+              <dt class="quiet">{{ row.label }}</dt>
+              <dd>
+                <time v-if="row.at" :datetime="row.at">{{ localTime(row.at) }}</time>
+                <span v-else>—</span>
+                <span v-if="row.detail"> · {{ row.detail }}</span>
+              </dd>
+            </template>
+          </dl>
+          <p v-if="adminNotify.data.value.group_warning" class="inline-error" role="alert">
+            {{ adminNotify.data.value.group_warning }}
           </p>
           <p v-if="updateGlobal.error.value" class="inline-error" role="alert">
             {{ updateGlobal.error.value }}
@@ -244,15 +316,23 @@ async function removeBotQr() {
         <span>
           <strong>开启企业邮箱通知</strong>
           <small class="quiet">
-            收件人跟随企业微信（管理员与提报人），项目群不抄送 · 近 24h 成功
-            {{ adminNotify.data.value.mail_sent_24h }} / 失败
-            {{ adminNotify.data.value.mail_failed_24h }}
+            收件人跟随企业微信（管理员与提报人），项目群不抄送 · 待发
+            {{ adminNotify.data.value.mail_queued ?? 0 }} · 近 24h 成功
+            {{ adminNotify.data.value.mail_sent_24h ?? 0 }} / 失败
+            {{ adminNotify.data.value.mail_failed_24h ?? 0 }}
           </small>
         </span>
       </label>
-      <p v-if="adminNotify.data.value.mail_last_error" class="inline-error" role="alert">
-        最近失败：{{ adminNotify.data.value.mail_last_error }}
-      </p>
+      <dl class="delivery small">
+        <template v-for="row in mailRows" :key="row.label">
+          <dt class="quiet">{{ row.label }}</dt>
+          <dd>
+            <time v-if="row.at" :datetime="row.at">{{ localTime(row.at) }}</time>
+            <span v-else>—</span>
+            <span v-if="row.detail"> · {{ row.detail }}</span>
+          </dd>
+        </template>
+      </dl>
       <p v-if="updateMail.error.value" class="inline-error" role="alert">
         {{ updateMail.error.value }}
       </p>
@@ -286,6 +366,14 @@ async function removeBotQr() {
 </template>
 
 <style scoped lang="scss">
+.delivery {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  gap: 4px 16px;
+}
+.delivery dd {
+  overflow-wrap: anywhere;
+}
 .setting-section {
   border-top: 1px solid var(--border);
   padding-top: 13px;

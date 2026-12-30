@@ -303,6 +303,94 @@ describe('企业微信通知全局设置', () => {
     return view.findAll('section').find((panel) => panel.find('#admin-mail-title').exists())!
   }
 
+  it('按渠道显示最近派发与退避，关停后只更新本渠道的待发状态', async () => {
+    signIn(admin)
+    const status = {
+      enabled: true,
+      cli_ready: true,
+      auth_ready: true,
+      queued: 2,
+      last_attempt_at: '2026-12-20T01:20:00Z',
+      last_success_at: '2026-12-20T01:00:00Z',
+      last_failure_at: '2026-12-20T01:20:01Z',
+      last_error: '机器人权限已过期（850003）',
+      next_retry_at: '2026-12-20T01:35:01Z',
+      cooldown_reason: '授权异常，暂停 15 分钟',
+      group_warning: '有 1 个项目群拒绝消息（93001），请核对或解除绑定',
+      mail_enabled: true,
+      mail_queued: 7,
+      mail_last_attempt_at: '2026-12-20T01:24:00Z',
+      mail_last_success_at: '2026-12-20T01:10:00Z',
+      mail_last_failure_at: '2026-12-20T01:24:01Z',
+      mail_last_error: '每日配额已用尽（45009）',
+      mail_next_retry_at: '2026-12-20T16:30:00Z',
+      mail_cooldown_reason: '按日限额退避',
+    }
+    vi.spyOn(api, 'GET').mockResolvedValue(response(status))
+    vi.spyOn(api, 'PATCH').mockResolvedValue(
+      response({
+        ...status,
+        enabled: false,
+        queued: 0,
+        sent_24h: 4,
+        last_success_at: '2026-12-20T01:36:12Z',
+        next_retry_at: '',
+        cooldown_reason: '',
+        mail_queued: 8,
+      }),
+    )
+    const view = mount(SettingsGlobalNotifyView)
+    await flushPromises()
+    const messages = view.get('section[aria-labelledby="admin-notify-title"]')
+    const mail = mailPanel(view)
+    expect(messages.text()).toContain(status.group_warning)
+    expect(mail.text()).not.toContain(status.group_warning)
+    for (const [panel, prefix] of [
+      [messages, ''],
+      [mail, 'mail_'],
+    ] as const) {
+      expect(panel.text()).toContain(`待发 ${status[`${prefix}queued`]}`)
+      expect(panel.text()).toContain(status[`${prefix}last_error`])
+      expect(panel.text()).toContain(status[`${prefix}cooldown_reason`])
+      expect(panel.findAll('time').map((item) => item.attributes('datetime'))).toEqual([
+        status[`${prefix}last_attempt_at`],
+        status[`${prefix}last_success_at`],
+        status[`${prefix}last_failure_at`],
+        status[`${prefix}next_retry_at`],
+      ])
+    }
+    await messages.get('input[type=checkbox]').setValue(false)
+    await flushPromises()
+    expect(messages.text()).toContain('待发 0')
+    expect(messages.text()).toContain('近 24h 成功 4')
+    expect(messages.find('time[datetime="2026-12-20T01:36:12Z"]').exists()).toBe(true)
+    expect(messages.text()).not.toContain(status.cooldown_reason)
+    expect(mail.text()).toContain(status.mail_cooldown_reason)
+    expect(mail.text()).toContain('待发 7')
+  })
+
+  it('关停请求失败时，两个渠道都保留已确认的开关和队列状态', async () => {
+    signIn(admin)
+    vi.spyOn(api, 'GET').mockResolvedValue(
+      response({ enabled: true, queued: 2, mail_enabled: true, mail_queued: 3 }),
+    )
+    vi.spyOn(api, 'PATCH').mockRejectedValue(new Error('offline'))
+    const view = mount(SettingsGlobalNotifyView)
+    await flushPromises()
+    const messages = view.get('section[aria-labelledby="admin-notify-title"]')
+    for (const [section, queued] of [
+      [messages, 2],
+      [mailPanel(view), 3],
+    ] as const) {
+      const toggle = section.get<HTMLInputElement>('input[type=checkbox]')
+      await toggle.setValue(false)
+      await flushPromises()
+      expect(section.get('[role=alert]').text()).toContain('请检查网络')
+      expect(toggle.element.checked).toBe(true)
+      expect(section.text()).toContain(`待发 ${queued}`)
+    }
+  })
+
   it('读取状态后切换总开关，只提交开关值', async () => {
     signIn(admin)
     const get = vi.spyOn(api, 'GET').mockResolvedValue(

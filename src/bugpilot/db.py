@@ -329,7 +329,9 @@ CREATE TABLE IF NOT EXISTS project_notify (
     -- 可选项目群展示名
     wecom_chat_name TEXT NOT NULL DEFAULT '',
     -- 项目级通知事件开关（JSON 数组，空串表示沿用默认全开）
-    notify_events TEXT NOT NULL DEFAULT ''
+    notify_events TEXT NOT NULL DEFAULT '',
+    -- 当前群明确拒收后暂停，解除或变更绑定时清除
+    group_rejected INTEGER NOT NULL DEFAULT 0 CHECK(group_rejected IN (0,1))
 );
 -- 企业微信通知派发队列：短写事务入队，后台异步调用 wecom-cli 发送
 CREATE TABLE IF NOT EXISTS notifications (
@@ -353,7 +355,9 @@ CREATE TABLE IF NOT EXISTS notifications (
     status TEXT NOT NULL DEFAULT 'queued' CHECK(status IN ('queued','sending','sent','failed')),
     -- 已尝试发送次数、脱敏失败原因、创建时间、发送完成时间与下次重试时间
     attempts INTEGER NOT NULL DEFAULT 0 CHECK(attempts >= 0),
+    normal_failures INTEGER NOT NULL DEFAULT 0 CHECK(normal_failures >= 0),
     error TEXT NOT NULL DEFAULT '',
+    failed_at TEXT NOT NULL DEFAULT '',
     created_at TEXT NOT NULL,
     sent_at TEXT NOT NULL DEFAULT '',
     next_retry_at TEXT NOT NULL DEFAULT ''
@@ -378,7 +382,9 @@ CREATE TABLE IF NOT EXISTS mail_notifications (
     status TEXT NOT NULL DEFAULT 'queued' CHECK(status IN ('queued','sending','sent','failed')),
     -- 已尝试发送次数、脱敏失败原因、创建时间、发送完成时间与下次重试时间
     attempts INTEGER NOT NULL DEFAULT 0 CHECK(attempts >= 0),
+    normal_failures INTEGER NOT NULL DEFAULT 0 CHECK(normal_failures >= 0),
     error TEXT NOT NULL DEFAULT '',
+    failed_at TEXT NOT NULL DEFAULT '',
     created_at TEXT NOT NULL,
     sent_at TEXT NOT NULL DEFAULT '',
     next_retry_at TEXT NOT NULL DEFAULT ''
@@ -674,6 +680,23 @@ def setup(*, upgrade: Callable[[], None] | None = None) -> None:
                     conn.execute(
                         f"DELETE FROM {table} WHERE status IN ('queued','sending')"
                     )
+                # 旧 attempts 混有权限与频控退避，不能据此扣减普通重试次数。
+                if "normal_failures" not in columns:
+                    conn.execute(
+                        f"ALTER TABLE {table} ADD COLUMN normal_failures INTEGER "
+                        "NOT NULL DEFAULT 0 CHECK(normal_failures >= 0)"
+                    )
+                if "failed_at" not in columns:
+                    conn.execute(
+                        f"ALTER TABLE {table} ADD COLUMN failed_at TEXT NOT NULL DEFAULT ''"
+                    )
+            if "group_rejected" not in {
+                row[1] for row in conn.execute("PRAGMA table_info(project_notify)")
+            }:
+                conn.execute(
+                    "ALTER TABLE project_notify ADD COLUMN group_rejected INTEGER "
+                    "NOT NULL DEFAULT 0 CHECK(group_rejected IN (0,1))"
+                )
             # 旧库升级：users.code 存明文邀请码以便管理员随时查看；旧数据无法恢复，留空待重置。
             columns = {row[1] for row in conn.execute("PRAGMA table_info(users)")}
             if "code" not in columns:

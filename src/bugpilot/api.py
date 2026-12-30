@@ -536,10 +536,10 @@ def update_project(
         if data.static_preview_enabled is False:
             static.set_enabled(ctx.conn, pid, False, ctx.user.name)
         pn = ctx.conn.execute(
-            "SELECT wecom_chatid, wecom_chat_name, notify_events FROM project_notify WHERE project_id=?",
+            "SELECT wecom_chatid, wecom_chat_name FROM project_notify WHERE project_id=?",
             (pid,),
         ).fetchone()
-        notify_events_json = pn["notify_events"] if pn else ""
+        notify_events_json = None
         if data.notify_events is not None:
             validated = notify.validate_events(data.notify_events)
             notify_events_json = json.dumps(validated, ensure_ascii=False)
@@ -618,12 +618,9 @@ def update_project(
         or data.wecom_chat_name is not None
         or data.notify_events is not None
     ):
-        ctx.conn.execute(
-            "INSERT OR REPLACE INTO project_notify(project_id, wecom_chatid, wecom_chat_name, notify_events) "
-            "VALUES(?,?,?,?)",
-            (pid, wecom_chatid, wecom_chat_name, notify_events_json),
+        notify.set_project_notify(
+            ctx.conn, pid, wecom_chatid, wecom_chat_name, notify_events_json
         )
-        notify.recheck_pending(ctx.conn, pid=pid)
     if wechat._work():
         background_tasks.add_task(wechat.wake)
     return db.project(ctx.conn, projects.find(ctx.conn, pid))

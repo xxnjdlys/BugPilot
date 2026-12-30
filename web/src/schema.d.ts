@@ -1887,6 +1887,11 @@ export interface components {
              * @default
              */
             cli_version?: string;
+            /**
+             * Cooldown Reason
+             * @default
+             */
+            cooldown_reason?: string;
             /** Enabled */
             enabled: boolean;
             /**
@@ -1900,10 +1905,35 @@ export interface components {
              */
             failed_24h?: number;
             /**
+             * Group Warning
+             * @default
+             */
+            group_warning?: string;
+            /**
+             * Last Attempt At
+             * @default
+             */
+            last_attempt_at?: string;
+            /**
              * Last Error
              * @default
              */
             last_error?: string;
+            /**
+             * Last Failure At
+             * @default
+             */
+            last_failure_at?: string;
+            /**
+             * Last Success At
+             * @default
+             */
+            last_success_at?: string;
+            /**
+             * Mail Cooldown Reason
+             * @default
+             */
+            mail_cooldown_reason?: string;
             /**
              * Mail Enabled
              * @default false
@@ -1915,10 +1945,30 @@ export interface components {
              */
             mail_failed_24h?: number;
             /**
+             * Mail Last Attempt At
+             * @default
+             */
+            mail_last_attempt_at?: string;
+            /**
              * Mail Last Error
              * @default
              */
             mail_last_error?: string;
+            /**
+             * Mail Last Failure At
+             * @default
+             */
+            mail_last_failure_at?: string;
+            /**
+             * Mail Last Success At
+             * @default
+             */
+            mail_last_success_at?: string;
+            /**
+             * Mail Next Retry At
+             * @default
+             */
+            mail_next_retry_at?: string;
             /**
              * Mail Queued
              * @default 0
@@ -1929,6 +1979,11 @@ export interface components {
              * @default 0
              */
             mail_sent_24h?: number;
+            /**
+             * Next Retry At
+             * @default
+             */
+            next_retry_at?: string;
             /**
              * Queued
              * @default 0

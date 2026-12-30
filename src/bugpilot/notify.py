@@ -19,7 +19,6 @@ import sys
 import tempfile
 import threading
 import time
-from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
 from html import escape
 from pathlib import Path
@@ -68,16 +67,13 @@ ALL_EVENT_CODES: tuple[str, ...] = tuple(code for code, _, _ in EVENT_SPECS)
 _WECOM_ID = re.compile(r"^[A-Za-z0-9._-]{1,256}\Z")
 _MARKDOWN_MAX_BYTES = 20480
 _CLI_TIMEOUT = 20
-_MAX_ATTEMPTS = 3
-_RETRY_DELAYS = (30, 120, 600)
+_RETRY_DELAYS = (30, 120)
 _AUTH_RETRY_CODES = frozenset({850003, 853004})
 _PERMISSION_FATAL_CODES = frozenset({853006})
 _RATE_LIMIT_CODES = frozenset({45009, 45033})
-_RATE_LIMIT_RE = re.compile(
-    r"rate\s*limit|too\s*many|freq|频率|频控|超限|过于频繁", re.IGNORECASE
-)
 _AUTH_RETRY_DELAY = 900
 _RATE_LIMIT_DELAY = 60
+_DAILY_LIMIT_DELAY = 6 * 3600
 _CHANNEL_RETRY_TTL_SECONDS = 86400
 _DRAIN_MAX_ROUNDS = 4
 _SEND_PACING_SECONDS = 0.25
@@ -129,9 +125,20 @@ _PRIORITY_BG = {0: "#FF5D8F", 1: "#FFD60A"}
 class NotifyError(RuntimeError):
     """Raised when calling wecom-cli fails with a user-actionable reason."""
 
-    def __init__(self, message: str, *, errcode: int | None = None) -> None:
+    def __init__(
+        self,
+        message: str,
+        *,
+        errcode: int | None = None,
+        unknown: bool = False,
+        daily_limit: bool = False,
+        retry_after: int | None = None,
+    ) -> None:
         super().__init__(message)
         self.errcode = errcode
+        self.unknown = unknown
+        self.daily_limit = daily_limit
+        self.retry_after = retry_after
 
 
 def event_options() -> list[NotifyEventOption]:
@@ -219,53 +226,157 @@ def _cli_env(binary: Path) -> dict[str, str]:
     return env
 
 
-def _parse_json(text: str) -> dict:
+# 跳过 ANSI 颜色和 [时间戳] 等独立标记。包含对象的数组要整体读取，避免子对象被当作回执。
+_JSON_START = re.compile(r"\{|(?<!\x1b)\[(?![^\[\]{}\n]*\])")
+
+
+def _cli_objects(text: str, *, sending: bool) -> tuple[dict, list[dict]]:
+    """按完整对象读取多行输出。仅独占一个输出流的对象可作为发送回执。"""
+
+    def unique(pairs: list[tuple[str, object]]) -> dict:
+        obj = dict(pairs)
+        if len(obj) != len(pairs):
+            raise ValueError("duplicate CLI response key")
+        return obj
+
+    def reject_constant(_: str) -> None:
+        raise ValueError("invalid JSON constant")
+
+    decoder = json.JSONDecoder(
+        strict=sending, object_pairs_hook=unique, parse_constant=reject_constant
+    )
     raw = text.strip()
-    if not raw:
-        return {}
-    try:
-        data = json.loads(raw, strict=False)
-        return data if isinstance(data, dict) else {}
-    except ValueError:
-        pass
-    start = raw.find("{")
-    end = raw.rfind("}")
-    if start != -1 and end > start:
+    items = []
+    pos = 0
+    while match := _JSON_START.search(raw, pos):
         try:
-            data = json.loads(raw[start : end + 1], strict=False)
-            return data if isinstance(data, dict) else {}
-        except ValueError:
-            pass
-    return {}
+            data, pos = decoder.raw_decode(raw, match.start())
+        except (ValueError, RecursionError):
+            # 不在破损对象内继续找花括号，以免把请求正文或嵌套字段误当回执。
+            if sending:
+                raise _unknown_delivery() from None
+            return {}, items
+        if isinstance(data, dict):
+            items.append(data)
+            if match.start() == 0 and pos == len(raw):
+                return data, items
+    return (items[0] if not sending and len(items) == 1 else {}), items
 
 
-def _format_cli_error(proc: subprocess.CompletedProcess[str], payload: dict) -> str:
-    errcode = payload.get("errcode")
-    errmsg = str(payload.get("errmsg") or "").strip()
-    help_msg = str(payload.get("help_message") or "").strip()
+def _format_cli_error(errcode: int, *, daily_limit: bool = False) -> str:
+    # errmsg、help_message 等可能包含授权链接、收件人或原请求，一律不回显。
     if errcode == 850003:
-        detail = "机器人权限已过期（850003）"
-        if help_msg:
-            detail += "：" + help_msg.replace("\\n", "\n")[:600]
-        return detail
+        return "机器人权限已过期（850003），请管理员核对机器人授权"
     if errcode == 853004:
         return "企业微信授权已过期（853004），请运行 wecom-cli auth init 重新授权"
     if errcode == 853006:
         return "当前企业无权调用该 wecom-cli 接口（853006）"
-    if errcode:
-        msg = f"wecom-cli 返回错误 {errcode}"
-        if errmsg:
-            msg += f"：{errmsg[:240]}"
-        if help_msg:
-            msg += "；" + help_msg.replace("\\n", " ")[:400]
-        return msg
-    stderr = (proc.stderr or proc.stdout or "").strip()
-    if stderr:
-        return f"wecom-cli 执行失败（退出码 {proc.returncode}）：{stderr[-300:]}"
-    return f"wecom-cli 执行失败（退出码 {proc.returncode}）"
+    if errcode == 93001:
+        return "会话拒绝接收（93001），若为项目群请核对或解除群聊绑定"
+    if errcode == 45009 and daily_limit:
+        return "每日发送额度已用尽（45009）"
+    if errcode in _RATE_LIMIT_CODES:
+        return f"企业微信触发频控（{errcode}）"
+    return f"wecom-cli 返回错误 {errcode}"
+
+
+def _cli_number(value: object) -> int | None:
+    if type(value) is int and abs(value) < 10**9:
+        return value
+    if isinstance(value, str) and re.fullmatch(r"-?[0-9]{1,9}", value.strip()):
+        return int(value)
+    return None
+
+
+def _cli_error(responses: list[dict]) -> NotifyError | None:
+    codes = []
+    details = []
+    retry_after = 0
+    for payload in responses:
+        nested = payload.get("error")
+        error = nested if isinstance(nested, dict) else {}
+        pair = (_cli_number(error.get("code")), _cli_number(payload.get("errcode")))
+        codes.extend(code for code in pair if code)
+        for source in (payload, error):
+            details.extend(
+                value
+                for key in ("errmsg", "message", "help_message")
+                if isinstance(value := source.get(key), str)
+            )
+            delay = _cli_number(source.get("retry_after"))
+            if delay and retry_after < delay <= _CHANNEL_RETRY_TTL_SECONDS:
+                retry_after = delay
+    if not codes:
+        return None
+    # 外层通用失败码不能覆盖业务码，日限额证据和重试时间可能分散在两路输出。
+    known = _AUTH_RETRY_CODES | _PERMISSION_FATAL_CODES | _RATE_LIMIT_CODES | {93001}
+    business_codes = known.intersection(codes)
+    if len(business_codes) > 1:
+        return _unknown_delivery()
+    code = next(iter(business_codes), codes[0])
+    daily = code == 45009 and bool(
+        re.search(
+            r"(?:每天|日)[^\s/@]{0,16}(?:次数|限额|配额|额度|上限|超限|用尽|限制)|"
+            r"\b(?:daily|day|today)\b[ -]+(?:\w+[ -]+){0,3}(?:quota|limit|cap)\b|"
+            r"\b(?:quota|limit)\b.{0,24}\b(?:per[ -]?day|today)\b",
+            " ".join(details).replace("_", " "),
+            re.I,
+        )
+    )
+    return NotifyError(
+        _format_cli_error(code, daily_limit=daily),
+        errcode=code,
+        daily_limit=daily,
+        retry_after=retry_after if code == 45009 and retry_after else None,
+    )
+
+
+def _unknown_delivery(errcode: int | None = None) -> NotifyError:
+    return NotifyError(
+        "发送结果未知，请核对送达情况，未自动重发", errcode=errcode, unknown=True
+    )
+
+
+def _cli_text_error(
+    stdout: str, stderr: str, responses: list[dict]
+) -> NotifyError | None:
+    # 只识别明确错误前缀，不在可能含有正文或链接的任意位置查找关键字。
+    messages = [stdout, stderr]
+    for item in responses:
+        messages.extend((item.get("errmsg"), item.get("message")))
+        if isinstance(nested := item.get("error"), dict):
+            messages.extend((nested.get("message"), nested.get("code")))
+    for message in messages:
+        if not isinstance(message, str):
+            continue
+        text = message.strip().lower().removeprefix("error:").lstrip()
+        if re.match(
+            r"(?:dns (?:error|lookup failed)|dns\s*解析失败|failed to lookup address|"
+            r"(?:getaddrinfo )?(?:enotfound|eai_again)|nodename nor servname|"
+            r"name or service not known|temporary failure in name resolution)\b",
+            text,
+        ):
+            return NotifyError("DNS 解析失败，无法连接企业微信")
+        if re.match(
+            r"(?:connection refused|network is unreachable|econnrefused)\b", text
+        ):
+            return NotifyError("未能建立企业微信网络连接")
+        if text in (
+            "too many requests",
+            "api freq out of limit",
+            "rate limit exceeded",
+            "频率超限",
+        ):
+            return NotifyError("企业微信触发频控")
+    return None
 
 
 def _run_cli(*args: str, timeout: int = _CLI_TIMEOUT) -> tuple[dict, str]:
+    sending = args[:3] == ("message", "aibot", "send") or args[:2] == ("mail", "send")
+    if os.getenv("BUGPILOT_PREVIEW_ID") and (
+        sending or args[:2] == ("media", "upload")
+    ):
+        raise NotifyError("隔离预览副本禁止发送通知或上传媒体")
     binary = cli_binary()
     if not binary:
         raise NotifyError("未找到本机 wecom-cli，请先安装 @wecom/cli 并完成授权")
@@ -281,22 +392,49 @@ def _run_cli(*args: str, timeout: int = _CLI_TIMEOUT) -> tuple[dict, str]:
             timeout=timeout,
             check=False,
         )
-    except subprocess.TimeoutExpired as exc:
-        raise NotifyError(f"wecom-cli 调用超时（>{timeout}s）") from exc
-    except OSError as exc:
-        raise NotifyError(f"无法启动 wecom-cli：{exc}") from exc
-    payload = _parse_json(proc.stdout)
-    raw_code = payload.get("errcode")
-    errcode = (
-        raw_code
-        if isinstance(raw_code, int) and not isinstance(raw_code, bool)
-        else None
+    except subprocess.TimeoutExpired:
+        if sending:
+            raise _unknown_delivery() from None
+        raise NotifyError(f"wecom-cli 调用超时（>{timeout}s）") from None
+    except OSError:
+        raise NotifyError("无法启动 wecom-cli") from None
+    stdout, stderr = proc.stdout or "", proc.stderr or ""
+    payload, responses = _cli_objects(stdout, sending=sending)
+    err_payload, errors = _cli_objects(stderr, sending=sending)
+    responses.extend(errors)
+    error = _cli_error(responses)
+    if not error and (sending or proc.returncode):
+        error = _cli_text_error(stdout, stderr, responses)
+    # 错误码优先于正常退出码，矛盾的成功信号不能触发重发或暂停群绑定。
+    rejected = any(item.get("success") is False for item in responses)
+    invalid = any(
+        item.get("error")
+        or _cli_number(item.get("errcode", 0)) is None
+        or ("success" in item and not isinstance(item["success"], bool))
+        or ("mail_id" in item and item["mail_id"] != payload.get("mail_id"))
+        for item in responses
     )
-    if errcode not in (None, 0):
-        raise NotifyError(_format_cli_error(proc, payload), errcode=errcode)
-    if proc.returncode != 0:
-        raise NotifyError(_format_cli_error(proc, payload), errcode=errcode)
-    return payload, (proc.stdout or "").strip()
+    accepted = any(
+        item.get("success") is True or item.get("mail_id") for item in responses
+    )
+    conflict = accepted and (
+        not payload or error or rejected or invalid or proc.returncode
+    )
+    if sending and (proc.returncode < 0 or conflict):
+        raise _unknown_delivery(error.errcode if error else None)
+    if error:
+        raise error
+    if sending:
+        if rejected and not invalid:
+            if payload.get("success") is False or err_payload.get("success") is False:
+                raise NotifyError("企业微信返回发送失败")
+        if proc.returncode or not payload or rejected or invalid:
+            raise _unknown_delivery()
+    elif proc.returncode or rejected or invalid:
+        raise NotifyError("wecom-cli 执行失败")
+    if args[:2] == ("auth", "show"):
+        stdout += "\n" + stderr
+    return payload, stdout.strip()
 
 
 def probe_cli() -> tuple[bool, str, bool, str]:
@@ -307,25 +445,19 @@ def probe_cli() -> tuple[bool, str, bool, str]:
     version = ""
     try:
         _, out = _run_cli("--version", timeout=5)
-        version = out.splitlines()[0].strip()[:80] if out else ""
+        match = re.match(
+            r"(?:wecom-cli\s+)?v?([0-9]{1,4}\.[0-9]{1,4}\.[0-9]{1,4})\b", out, re.I
+        )
+        version = match[1] if match else ""
     except NotifyError as exc:
         return False, "", False, str(exc)
     try:
         _, auth_out = _run_cli("auth", "show", timeout=8)
     except NotifyError as exc:
         return True, version, False, str(exc)
-    lines = [line.strip() for line in auth_out.splitlines() if line.strip()]
-    authorized = any(
-        line.lower().startswith("status:") and "authorized" in line.lower()
-        for line in lines
-    )
-    safe_lines = [
-        line for line in lines if line.lower().startswith(("status:", "bot id:"))
-    ]
-    detail = (
-        "；".join(safe_lines) if safe_lines else ("已授权" if authorized else "未授权")
-    )
-    return True, version, authorized, detail
+    statuses = re.findall(r"^[ \t]*status[ \t]*:(.*)$", auth_out, re.I | re.M)
+    authorized = len(statuses) == 1 and statuses[0].strip().lower() == "authorized"
+    return True, version, authorized, "本机已授权" if authorized else "未确认本机授权"
 
 
 def search_users(keyword: str) -> list[WecomUser]:
@@ -362,21 +494,31 @@ def list_sessions() -> list[WecomSession]:
         "message", "aibot", "sessions", "list", "--json", "{}", timeout=15
     )
     raw = payload.get("sessions")
+    invalid = "无法确认企业微信会话列表，请重试"
     if not isinstance(raw, list):
-        return []
+        raise NotifyError(invalid)
     result: list[WecomSession] = []
     for item in raw:
         if not isinstance(item, dict):
-            continue
-        cid = str(item.get("chat_id") or "").strip()
-        if not cid or not _WECOM_ID.fullmatch(cid):
-            continue
+            raise NotifyError(invalid)
+        cid = item.get("chat_id")
+        kind = item.get("chat_type")
+        raw_time = item.get("last_msg_time")
+        stamp = str(raw_time or "").strip() if type(raw_time) in (str, int) else ""
+        if (
+            not isinstance(cid, str)
+            or not _WECOM_ID.fullmatch(cid)
+            or not isinstance(kind, str)
+            or not kind.strip()
+            or (kind == "single" and not stamp)
+        ):
+            raise NotifyError(invalid)
         result.append(
             WecomSession(
                 chat_id=cid,
                 chat_name=str(item.get("chat_name") or cid)[:128],
-                chat_type=str(item.get("chat_type") or "")[:32],
-                last_msg_time=str(item.get("last_msg_time") or "")[:64],
+                chat_type=kind[:32],
+                last_msg_time=stamp[:64],
             )
         )
     return result
@@ -409,6 +551,12 @@ def _truncate_utf8(text: str, limit: int = _MARKDOWN_MAX_BYTES) -> str:
     return cut + suffix
 
 
+def _send_message(req: str) -> None:
+    payload, _ = _run_cli("message", "aibot", "send", "--json", req)
+    if payload.get("success") is not True:
+        raise _unknown_delivery()
+
+
 def _send_markdown(chat_id: str, content: str) -> None:
     req = json.dumps(
         {
@@ -418,9 +566,7 @@ def _send_markdown(chat_id: str, content: str) -> None:
         },
         ensure_ascii=False,
     )
-    payload, _ = _run_cli("message", "aibot", "send", "--json", req)
-    if payload.get("success") is False:
-        raise NotifyError("wecom-cli 返回发送未成功")
+    _send_message(req)
 
 
 def _upload_image(path: Path) -> str:
@@ -429,10 +575,10 @@ def _upload_image(path: Path) -> str:
         ensure_ascii=False,
     )
     payload, _ = _run_cli("media", "upload", "--json", req, timeout=30)
-    media_id = str(payload.get("media_id") or "").strip()
-    if not media_id:
+    media_id = payload.get("media_id")
+    if not isinstance(media_id, str) or not media_id.strip():
         raise NotifyError("wecom-cli 上传图片未返回 media_id")
-    return media_id
+    return media_id.strip()
 
 
 def _send_image(chat_id: str, media_id: str) -> None:
@@ -444,9 +590,7 @@ def _send_image(chat_id: str, media_id: str) -> None:
         },
         ensure_ascii=False,
     )
-    payload, _ = _run_cli("message", "aibot", "send", "--json", req)
-    if payload.get("success") is False:
-        raise NotifyError("wecom-cli 图片消息返回未成功")
+    _send_message(req)
 
 
 def send_test(chat_id: str, label: str = "") -> str:
@@ -469,13 +613,13 @@ def _bug_url(conn: sqlite3.Connection, project_row: sqlite3.Row, number: int) ->
     return f"{base}/p/{project_row['id']}/bugs/{number}"
 
 
-def _project_notify(conn: sqlite3.Connection, pid: str) -> tuple[str, set[str]]:
+def _project_notify(conn: sqlite3.Connection, pid: str) -> tuple[str, set[str], bool]:
     row = conn.execute(
-        "SELECT wecom_chatid, notify_events FROM project_notify WHERE project_id=?",
+        "SELECT wecom_chatid, notify_events, group_rejected FROM project_notify WHERE project_id=?",
         (pid,),
     ).fetchone()
     if not row:
-        return "", set(ALL_EVENT_CODES)
+        return "", set(ALL_EVENT_CODES), False
     events = set(ALL_EVENT_CODES)
     if row["notify_events"]:
         events = set()
@@ -489,7 +633,26 @@ def _project_notify(conn: sqlite3.Connection, pid: str) -> tuple[str, set[str]]:
                 }
         except ValueError:
             pass
-    return row["wecom_chatid"], events
+    return row["wecom_chatid"], events, bool(row["group_rejected"])
+
+
+def set_project_notify(
+    conn: sqlite3.Connection,
+    pid: str,
+    chat_id: str,
+    name: str,
+    events: str | None = None,
+) -> None:
+    # 仅变更群目标可清除原群的拒收状态，重存名称或事件不恢复派发。
+    conn.execute(
+        "INSERT INTO project_notify(project_id,wecom_chatid,wecom_chat_name,notify_events) "
+        "VALUES(?,?,?,coalesce(?,'')) ON CONFLICT(project_id) DO UPDATE SET "
+        "group_rejected=CASE WHEN wecom_chatid=excluded.wecom_chatid THEN group_rejected ELSE 0 END, "
+        "wecom_chatid=excluded.wecom_chatid, wecom_chat_name=excluded.wecom_chat_name, "
+        "notify_events=coalesce(?,notify_events)",
+        (pid, chat_id, name, events, events),
+    )
+    recheck_pending(conn, pid=pid)
 
 
 def _safe_image_rel(image_path: Path | str | None) -> str:
@@ -836,7 +999,10 @@ def _send_mail(recipients: list[str], subject: str, html: str) -> None:
         },
         ensure_ascii=False,
     )
-    _run_cli("mail", "send", "--json", req, timeout=30)
+    payload, _ = _run_cli("mail", "send", "--json", req, timeout=30)
+    mail_id = payload.get("mail_id")
+    if not isinstance(mail_id, str) or not mail_id.strip():
+        raise _unknown_delivery()
 
 
 def send_mail_test(conn: sqlite3.Connection) -> str:
@@ -892,7 +1058,7 @@ def enqueue(
     project_row = conn.execute("SELECT * FROM projects WHERE id=?", (pid,)).fetchone()
     if not project_row:
         return 0
-    group_chatid, allowed_events = _project_notify(conn, pid)
+    group_chatid, allowed_events, rejected = _project_notify(conn, pid)
     if event not in allowed_events:
         return 0
     bug_row = conn.execute(
@@ -902,7 +1068,7 @@ def enqueue(
         return 0
     persons, reporter_fallback = _resolve_person_targets(conn, event, bug_row, actor_id)
     targets = persons.copy()
-    if wecom_on and _WECOM_ID.fullmatch(group_chatid):
+    if wecom_on and not rejected and _WECOM_ID.fullmatch(group_chatid):
         targets.setdefault(group_chatid, 0)
     if not targets:
         return 0
@@ -948,35 +1114,62 @@ def enqueue(
     return count
 
 
-def _next_retry(attempts: int) -> str:
-    idx = min(max(attempts - 1, 0), len(_RETRY_DELAYS) - 1)
-    target = datetime.now(UTC) + timedelta(seconds=_RETRY_DELAYS[idx])
-    return target.isoformat(timespec="milliseconds")
-
-
-def _iso_after(seconds: int) -> str:
-    return (datetime.now(UTC) + timedelta(seconds=seconds)).isoformat(
-        timespec="milliseconds"
-    )
-
-
 def _classify_delivery_error(exc: NotifyError) -> str:
-    """Classify delivery failure: auth_retry | permission_fatal | rate_limit | normal."""
+    if exc.unknown:
+        return "unknown"
     code = exc.errcode
     if code in _AUTH_RETRY_CODES:
         return "auth_retry"
     if code in _PERMISSION_FATAL_CODES:
         return "permission_fatal"
-    if code in _RATE_LIMIT_CODES or _RATE_LIMIT_RE.search(str(exc)):
+    if code == 93001:
+        return "rejected"
+    if code == 45009 and exc.daily_limit:
+        return "daily_limit"
+    if code in _RATE_LIMIT_CODES or str(exc) == "企业微信触发频控":
         return "rate_limit"
     return "normal"
+
+
+def _delivery_reason(exc: NotifyError, kind: str) -> str:
+    # 只持久化固定分类或数值错误码。旧 error、CLI 原文和调用参数不用于展示。
+    if kind == "unknown":
+        return str(_unknown_delivery())
+    if exc.errcode:
+        return _format_cli_error(exc.errcode, daily_limit=exc.daily_limit)
+    if kind == "rate_limit":
+        return "企业微信触发频控"
+    if "DNS" in str(exc):
+        return "DNS 解析失败，无法连接企业微信"
+    if str(exc) in (
+        "企业微信返回发送失败",
+        "未能建立企业微信网络连接",
+        "无法启动 wecom-cli",
+    ):
+        return str(exc)
+    if "未找到本机" in str(exc):
+        return "未找到本机 wecom-cli"
+    return "企业微信派发失败，请检查网络与本机 wecom-cli"
+
+
+def _channel_backoff(exc: NotifyError, kind: str) -> tuple[int, str]:
+    if kind in ("auth_retry", "permission_fatal"):
+        return _AUTH_RETRY_DELAY, "权限异常，暂停 15 分钟"
+    if kind in ("daily_limit", "rate_limit"):
+        if exc.retry_after and 0 < exc.retry_after <= _CHANNEL_RETRY_TTL_SECONDS:
+            label = "每日额度已用尽" if kind == "daily_limit" else "短时频控"
+            return exc.retry_after, f"{label}，按服务端提示等待 {exc.retry_after} 秒"
+        if kind == "daily_limit":
+            return _DAILY_LIMIT_DELAY, "每日额度已用尽，未提供恢复时间，本地暂停 6 小时"
+        return _RATE_LIMIT_DELAY, "短时频控，暂停 60 秒"
+    return 0, ""
 
 
 def _expired_24h(created_at: str, now_dt: datetime) -> bool:
     try:
         created = datetime.fromisoformat(created_at)
     except ValueError:
-        return False
+        return True
     if created.tzinfo is None:
         created = created.replace(tzinfo=UTC)
     return (now_dt - created) >= timedelta(seconds=_CHANNEL_RETRY_TTL_SECONDS)
@@ -1003,14 +1196,14 @@ def _validate_pending(
 
     allowed: dict[str, int] = {}
     pid = row["project_id"]
-    group, events = _project_notify(conn, pid)
+    group, events, rejected = _project_notify(conn, pid)
     enabled = mail_enabled(conn) if mail else is_enabled(conn)
     if enabled and row["event"] in events:
         for address, uid in targets.items():
             if type(uid) is not int or not _WECOM_ID.fullmatch(address):
                 continue
             if uid == 0:
-                if not mail and address == group:
+                if not mail and not rejected and address == group:
                     allowed[address] = uid
             elif 0 < uid <= 2**63 - 1:
                 user = _authorized_user(conn, pid, uid)
@@ -1048,163 +1241,230 @@ def recheck_pending(
             _validate_pending(conn, table, row, changed_user=user_id)
 
 
-def _sending_row(table: str, row_id: int) -> sqlite3.Row | None:
-    # 每次外呼前重新读取；整批认领后可能已撤权或缩减了混合邮件的收件人。
-    with db.connect(write=True) as conn:
-        row = conn.execute(
-            f"SELECT * FROM {table} WHERE id=? AND status='sending'", (row_id,)
-        ).fetchone()
-        return _validate_pending(conn, table, row) if row else None
+_EXPIRED = "通知已满 24 小时或创建时间无效，停止派发"
 
 
-def _deliver_wecom(row: sqlite3.Row, media_cache: dict[str, str]) -> None:
-    if row["msg_type"] == "image":
-        img = _resolve_image(row["image_path"])
-        if not img:
-            raise NotifyError("二维码文件已不存在或路径无效，跳过发图")
-        media_id = media_cache.get(row["image_path"])
-        if not media_id:
-            media_id = _upload_image(img)
-            media_cache[row["image_path"]] = media_id
-            if not _sending_row("notifications", row["id"]):
-                return
-        _send_image(row["chat_id"], media_id)
-    else:
-        _send_markdown(row["chat_id"], row["content"])
+def _note_failure(
+    conn: sqlite3.Connection, table: str, stamp: str, reason: str
+) -> None:
+    db.save_setting(conn, f"{table}:last_failure_at", stamp)
+    db.save_setting(conn, f"{table}:last_error", reason)
 
 
-def _deliver_mail(row: sqlite3.Row, _media_cache: dict[str, str]) -> None:
-    try:
-        recipients = json.loads(row["recipients"])
-    except ValueError:
-        recipients = []
-    if not isinstance(recipients, list) or not recipients:
-        raise NotifyError("邮件收件人已不存在，跳过发送")
-    _send_mail([str(item) for item in recipients], row["subject"], row["html"])
+def _stop_pending(
+    conn: sqlite3.Connection, table: str, reason: str, where: str, params: tuple = ()
+) -> int:
+    stamp = db.now()
+    count = conn.execute(
+        f"UPDATE {table} SET status='failed', error=?, failed_at=?, next_retry_at='' "
+        f"WHERE status IN ('queued','sending') AND ({where})",
+        (reason, stamp, *params),
+    ).rowcount
+    if count:
+        _note_failure(conn, table, stamp, reason)
+    return count
 
 
-# 两个渠道共用 notify.lock、重试节奏与状态机，只是表与投递函数不同
-_QUEUES: tuple[tuple[str, Callable[[sqlite3.Row, dict[str, str]], None]], ...] = (
-    ("notifications", _deliver_wecom),
-    ("mail_notifications", _deliver_mail),
-)
+def _delivery_row(
+    conn: sqlite3.Connection, table: str, row_id: int, status: str
+) -> sqlite3.Row | None:
+    row = conn.execute(
+        f"SELECT * FROM {table} WHERE id=? AND status=? AND next_retry_at<=?",
+        (row_id, status, db.now()),
+    ).fetchone()
+    return _validate_pending(conn, table, row) if row else None
+
+
+def _record_failure(
+    conn: sqlite3.Connection,
+    table: str,
+    row: sqlite3.Row,
+    exc: NotifyError,
+    *,
+    uploading: bool,
+) -> tuple[int, bool]:
+    kind = _classify_delivery_error(exc)
+    reason = _delivery_reason(exc, kind)
+    if kind == "rejected" and uploading:
+        # 上传时尚未指定会话，不能据上传错误判定某个群拒收。
+        reason = "二维码上传被拒绝（93001）"
+    pause, basis = _channel_backoff(exc, kind)
+    now = datetime.now(UTC)
+    stamp = now.isoformat(timespec="milliseconds")
+    failures = row["normal_failures"] + int(kind == "normal")
+    terminal = (
+        kind in ("unknown", "permission_fatal", "rejected")
+        or (kind == "normal" and failures > len(_RETRY_DELAYS))
+        or _expired_24h(row["created_at"], now)
+    )
+    retry_at = ""
+    if pause:
+        retry_at = (now + timedelta(seconds=pause)).isoformat(timespec="milliseconds")
+        db.save_setting(conn, f"{table}:cooldown_until", retry_at)
+        db.save_setting(conn, f"{table}:cooldown_reason", basis)
+        # 保留已入队记录原有的更晚期限。跨批次和新入队由渠道冷却统一拦截。
+        conn.execute(
+            f"UPDATE {table} SET next_retry_at=? WHERE status='queued' AND next_retry_at<?",
+            (retry_at, retry_at),
+        )
+    elif not terminal:
+        retry_at = (now + timedelta(seconds=_RETRY_DELAYS[failures - 1])).isoformat(
+            timespec="milliseconds"
+        )
+    _note_failure(conn, table, stamp, reason)
+    changed = conn.execute(
+        f"UPDATE {table} SET status=?, error=?, normal_failures=?, failed_at=?, next_retry_at=? "
+        "WHERE id=? AND status='sending'",
+        (
+            "failed" if terminal else "queued",
+            reason,
+            failures,
+            stamp if terminal else "",
+            "" if terminal else retry_at,
+            row["id"],
+        ),
+    ).rowcount
+    if (
+        kind == "rejected"
+        and not uploading
+        and table == "notifications"
+        and json.loads(row["target_users"]) == {row["chat_id"]: 0}
+    ):
+        # 在途取消事件可能删掉原行。仍按原群处理，不影响同名个人或已换绑的项目。
+        conn.execute(
+            "UPDATE project_notify SET group_rejected=1 WHERE wecom_chatid=?",
+            (row["chat_id"],),
+        )
+        changed += _stop_pending(
+            conn,
+            table,
+            reason,
+            "chat_id=? AND target_users=?",
+            (row["chat_id"], row["target_users"]),
+        )
+    return changed, bool(pause)
 
 
 def _drain_table(
     table: str,
-    deliver: Callable[[sqlite3.Row, dict[str, str]], None],
     *,
     limit: int,
     media_cache: dict[str, str],
-    stale_iso: str,
-    expire_iso: str,
-    now_dt: datetime,
     pacing: float,
 ) -> tuple[int, int, bool]:
-    now_iso = now_dt.isoformat(timespec="milliseconds")
     with db.connect(write=True) as conn:
-        # 超过 24 小时的崩溃遗留 sending 直接标失败
-        conn.execute(
-            f"UPDATE {table} SET status='failed', "
-            "error=CASE WHEN error='' THEN '派发中断且已超时' ELSE error END, "
-            "next_retry_at='' "
-            "WHERE status='sending' AND created_at < ?",
-            (expire_iso,),
+        stamp = db.now()
+        # 淘汰过期记录不等渠道冷却或行级退避结束。
+        failed = _stop_pending(
+            conn,
+            table,
+            _EXPIRED,
+            "julianday(created_at) IS NULL OR julianday(created_at)<=julianday(?, '-1 day')",
+            (stamp,),
         )
-        # 回收异常退出的 sending 记录（兼容 24h 通道级重试超过 _MAX_ATTEMPTS 的记录）
-        conn.execute(
-            f"UPDATE {table} SET status='queued', next_retry_at='' "
-            "WHERE status='sending' AND created_at < ? "
-            "AND (attempts < ? OR error LIKE '%850003%' OR error LIKE '%853004%' "
-            "OR error LIKE '%45009%' OR error LIKE '%45033%' OR error LIKE '%频%')",
-            (stale_iso, _MAX_ATTEMPTS),
+        # 持有独占 notify.lock。遗留的 sending 可能已被上游接受，不能自动重发。
+        failed += _stop_pending(
+            conn, table, str(_unknown_delivery()), "status='sending'"
         )
-        # 已达普通上限的崩溃遗留 sending 置失败，避免永久滞留
-        conn.execute(
-            f"UPDATE {table} SET status='failed', "
-            "error=CASE WHEN error='' THEN '派发中断' ELSE error END, "
-            "next_retry_at='' "
-            "WHERE status='sending' AND created_at < ? AND attempts >= ?",
-            (stale_iso, _MAX_ATTEMPTS),
-        )
-        rows = conn.execute(
-            f"SELECT id FROM {table} "
-            "WHERE status='queued' AND (next_retry_at='' OR next_retry_at<=?) "
-            "ORDER BY id LIMIT ?",
-            (now_iso, limit),
-        ).fetchall()
-        if not rows:
-            return 0, 0, True
-        ids = [row["id"] for row in rows]
-        marks = ",".join("?" for _ in ids)
-        conn.execute(
-            f"UPDATE {table} SET status='sending', attempts=attempts+1 WHERE id IN ({marks})",
-            ids,
-        )
+        if db.setting(conn, f"{table}:cooldown_until") > stamp:
+            return 0, failed, True
+        last_attempt = db.setting(conn, f"{table}:last_attempt_at")
+        ids = [
+            row["id"]
+            for row in conn.execute(
+                f"SELECT id FROM {table} WHERE status='queued' AND next_retry_at<=? "
+                "ORDER BY id LIMIT ?",
+                (stamp, limit),
+            )
+        ]
     sent = 0
-    failed = 0
-    circuit_broken = False
     for idx, row_id in enumerate(ids):
-        if idx > 0 and pacing > 0:
+        if idx and pacing > 0:
             time.sleep(pacing)
-        row = _sending_row(table, row_id)
-        if not row:
-            continue
-        attempts = int(row["attempts"])
-        try:
-            deliver(row, media_cache)
-        except NotifyError as exc:
-            err = str(exc)[:800]
-            kind = _classify_delivery_error(exc)
-            cur_dt = datetime.now(UTC)
-            defer_until = ""
-            if kind == "auth_retry":
-                terminal = _expired_24h(row["created_at"], cur_dt)
-                defer_until = _iso_after(_AUTH_RETRY_DELAY)
-                next_retry = "" if terminal else defer_until
-            elif kind == "rate_limit":
-                terminal = _expired_24h(row["created_at"], cur_dt)
-                defer_until = _iso_after(_RATE_LIMIT_DELAY)
-                next_retry = "" if terminal else defer_until
-            elif kind == "permission_fatal":
-                terminal = True
-                defer_until = _iso_after(_AUTH_RETRY_DELAY)
-                next_retry = ""
-            else:
-                terminal = attempts >= _MAX_ATTEMPTS or "已不存在" in err
-                next_retry = "" if terminal else _next_retry(attempts)
-            remaining_ids = ids[idx + 1 :]
-            should_break = kind in {"auth_retry", "rate_limit", "permission_fatal"}
-            with db.connect(write=True) as conn:
-                failed += conn.execute(
-                    f"UPDATE {table} SET status=?, error=?, next_retry_at=? "
-                    "WHERE id=? AND status='sending'",
-                    (
-                        "failed" if terminal else "queued",
-                        err,
-                        next_retry,
-                        row["id"],
-                    ),
-                ).rowcount
-                if should_break and remaining_ids:
-                    rem_marks = ",".join("?" for _ in remaining_ids)
-                    conn.execute(
-                        f"UPDATE {table} SET status='queued', "
-                        "attempts=CASE WHEN attempts>0 THEN attempts-1 ELSE 0 END, "
-                        f"next_retry_at=? WHERE id IN ({rem_marks}) AND status='sending'",
-                        (defer_until, *remaining_ids),
+        # 逐条复核并认领。中断时其余候选仍是 queued，不增加尝试次数。
+        with db.connect(write=True) as conn:
+            row = _delivery_row(conn, table, row_id, "queued")
+            if not row:
+                continue
+            img = None
+            if table == "notifications" and row["msg_type"] == "image":
+                img = _resolve_image(row["image_path"])
+                if not img:
+                    failed += _stop_pending(
+                        conn,
+                        table,
+                        "二维码文件已不存在或路径无效，跳过发图",
+                        "id=?",
+                        (row_id,),
                     )
-            if should_break:
-                circuit_broken = True
-                break
+                    continue
+            if _expired_24h(row["created_at"], datetime.now(UTC)):
+                failed += _stop_pending(conn, table, _EXPIRED, "id=?", (row_id,))
+                continue
+            conn.execute(
+                f"UPDATE {table} SET status='sending', attempts=attempts+1 WHERE id=?",
+                (row_id,),
+            )
+            attempted = db.now()
+            db.save_setting(conn, f"{table}:last_attempt_at", attempted)
+
+        # 认领提交后可能已撤权、缩减了混合邮件的收件人，或刚好跨过有效期。
+        with db.connect(write=True) as conn:
+            row = _delivery_row(conn, table, row_id, "sending")
+            if not row or _expired_24h(row["created_at"], datetime.now(UTC)):
+                # 仍持有 notify.lock，确认没有外呼时撤销本次尝试计数。
+                db.save_setting(conn, f"{table}:last_attempt_at", last_attempt)
+                if row:
+                    conn.execute(
+                        f"UPDATE {table} SET attempts=attempts-1 WHERE id=?", (row_id,)
+                    )
+                    failed += _stop_pending(conn, table, _EXPIRED, "id=?", (row_id,))
+                continue
+        last_attempt = attempted
+
+        media_id = None
+        try:
+            if img:
+                media_id = media_cache.get(row["image_path"])
+                if not media_id:
+                    media_id = _upload_image(img)
+                    media_cache[row["image_path"]] = media_id
+                with db.connect(write=True) as conn:
+                    row = _delivery_row(conn, table, row_id, "sending")
+                    if not row:
+                        continue
+                    if _expired_24h(row["created_at"], datetime.now(UTC)):
+                        failed += _stop_pending(
+                            conn, table, _EXPIRED, "id=?", (row_id,)
+                        )
+                        continue
+                _send_image(row["chat_id"], media_id)
+            elif table == "notifications":
+                _send_markdown(row["chat_id"], row["content"])
+            else:
+                _send_mail(json.loads(row["recipients"]), row["subject"], row["html"])
+        except NotifyError as exc:
+            with db.connect(write=True) as conn:
+                count, stop = _record_failure(
+                    conn,
+                    table,
+                    row,
+                    exc,
+                    uploading=img is not None and media_id is None,
+                )
+            failed += count
+            if stop:
+                return sent, failed, True
             continue
         with db.connect(write=True) as conn:
+            stamp = db.now()
+            db.save_setting(conn, f"{table}:last_success_at", stamp)
             sent += conn.execute(
                 f"UPDATE {table} SET status='sent', error='', sent_at=?, next_retry_at='' "
                 "WHERE id=? AND status='sending'",
-                (db.now(), row["id"]),
+                (stamp, row_id),
             ).rowcount
-    return sent, failed, circuit_broken
+    return sent, failed, not ids
 
 
 def drain(*, limit: int = 50) -> dict[str, int]:
@@ -1221,23 +1481,12 @@ def drain(*, limit: int = 50) -> dict[str, int]:
         pacing = 0.0 if os.getenv("BUGPILOT_NOTIFY_NO_WAKE") else _SEND_PACING_SECONDS
         sent = 0
         failed = 0
-        for table, deliver in _QUEUES:
+        for table in ("notifications", "mail_notifications"):
             for _ in range(_DRAIN_MAX_ROUNDS):
-                now_dt = datetime.now(UTC)
-                stale_iso = (now_dt - timedelta(seconds=120)).isoformat(
-                    timespec="milliseconds"
-                )
-                expire_iso = (
-                    now_dt - timedelta(seconds=_CHANNEL_RETRY_TTL_SECONDS)
-                ).isoformat(timespec="milliseconds")
                 sent_now, failed_now, stop = _drain_table(
                     table,
-                    deliver,
                     limit=limit,
                     media_cache=media_cache,
-                    stale_iso=stale_iso,
-                    expire_iso=expire_iso,
-                    now_dt=now_dt,
                     pacing=pacing,
                 )
                 sent += sent_now
@@ -1266,6 +1515,51 @@ def wake() -> subprocess.Popen | None:
         return None
 
 
+def _channel_status(
+    conn: sqlite3.Connection, table: str, prefix: str, now: datetime
+) -> dict[str, str | int | bool]:
+    stamp = now.isoformat(timespec="milliseconds")
+    since = (now - timedelta(hours=24)).isoformat(timespec="milliseconds")
+    enabled = mail_enabled(conn) if table == "mail_notifications" else is_enabled(conn)
+    cooldown = db.setting(conn, f"{table}:cooldown_until")
+    cooling = enabled and cooldown > stamp
+    # notify status 也可在尚未迁移的旧库上只读运行，不回显旧版 error 原文。
+    columns = {r[1] for r in conn.execute(f"PRAGMA table_info({table})")}
+    failed_at = (
+        "coalesce(nullif(failed_at,''),created_at)"
+        if "failed_at" in columns
+        else "created_at"
+    )
+    counts = conn.execute(
+        "SELECT count(*) FILTER (WHERE status IN ('queued','sending')) AS queued, "
+        "count(*) FILTER (WHERE status='sent' AND julianday(sent_at)>=julianday(?)) AS sent, "
+        f"count(*) FILTER (WHERE status='failed' AND {failed_at}>=?) AS failed, "
+        "max(sent_at) FILTER (WHERE status='sent' AND julianday(sent_at) IS NOT NULL) AS last_sent, "
+        "min(next_retry_at) FILTER (WHERE status='queued' AND "
+        "(julianday(next_retry_at)>julianday(?) OR (? AND next_retry_at=''))) "
+        f"AS retry FROM {table}",
+        (since, since, stamp, cooling),
+    ).fetchone()
+    # 冷却期间新入队的记录没有行级退避，到期即可派发。
+    retry = max(cooldown, counts["retry"] or "")
+    return {
+        prefix + "enabled": enabled,
+        prefix + "queued": counts["queued"],
+        prefix + "sent_24h": counts["sent"],
+        prefix + "failed_24h": counts["failed"],
+        prefix + "last_attempt_at": db.setting(conn, f"{table}:last_attempt_at"),
+        prefix + "last_success_at": db.setting(conn, f"{table}:last_success_at")
+        or counts["last_sent"]
+        or "",
+        prefix + "last_failure_at": db.setting(conn, f"{table}:last_failure_at"),
+        prefix + "last_error": db.setting(conn, f"{table}:last_error"),
+        prefix + "next_retry_at": retry if enabled and retry > stamp else "",
+        prefix + "cooldown_reason": db.setting(conn, f"{table}:cooldown_reason")
+        if cooling
+        else "",
+    }
+
+
 def status(conn: sqlite3.Connection, *, probe: bool = True) -> NotifyStatus:
     cli_ready, version, auth_ready, auth_detail = (
         probe_cli() if probe else (cli_binary() is not None, "", False, "")
@@ -1276,37 +1570,15 @@ def status(conn: sqlite3.Connection, *, probe: bool = True) -> NotifyStatus:
         "FROM users u LEFT JOIN user_wecom w ON w.user_id=u.id "
         "WHERE u.admin=1 ORDER BY u.id LIMIT 1"
     ).fetchone()
-    since = (datetime.now(UTC) - timedelta(hours=24)).isoformat(timespec="milliseconds")
-    queued = conn.execute(
-        "SELECT count(*) FROM notifications WHERE status IN ('queued','sending')"
-    ).fetchone()[0]
-    sent_24h = conn.execute(
-        "SELECT count(*) FROM notifications WHERE status='sent' AND sent_at>=?",
-        (since,),
-    ).fetchone()[0]
-    failed_24h = conn.execute(
-        "SELECT count(*) FROM notifications WHERE status='failed' AND created_at>=?",
-        (since,),
-    ).fetchone()[0]
-    last_err_row = conn.execute(
-        "SELECT error FROM notifications WHERE error<>'' ORDER BY id DESC LIMIT 1"
-    ).fetchone()
-    mail_queued = conn.execute(
-        "SELECT count(*) FROM mail_notifications WHERE status IN ('queued','sending')"
-    ).fetchone()[0]
-    mail_sent_24h = conn.execute(
-        "SELECT count(*) FROM mail_notifications WHERE status='sent' AND sent_at>=?",
-        (since,),
-    ).fetchone()[0]
-    mail_failed_24h = conn.execute(
-        "SELECT count(*) FROM mail_notifications WHERE status='failed' AND created_at>=?",
-        (since,),
-    ).fetchone()[0]
-    mail_err_row = conn.execute(
-        "SELECT error FROM mail_notifications WHERE error<>'' ORDER BY id DESC LIMIT 1"
-    ).fetchone()
+    rejected = 0
+    if "group_rejected" in {
+        r[1] for r in conn.execute("PRAGMA table_info(project_notify)")
+    }:
+        rejected = conn.execute(
+            "SELECT count(DISTINCT wecom_chatid) FROM project_notify WHERE group_rejected=1"
+        ).fetchone()[0]
+    now = datetime.now(UTC)
     return NotifyStatus(
-        enabled=is_enabled(conn),
         cli_ready=cli_ready,
         cli_version=version,
         auth_ready=auth_ready,
@@ -1315,15 +1587,13 @@ def status(conn: sqlite3.Connection, *, probe: bool = True) -> NotifyStatus:
         admin_wecom_userid=admin_row["wecom_userid"] if admin_row else "",
         admin_wecom_name=admin_row["wecom_name"] if admin_row else "",
         events=event_options(),
-        queued=queued,
-        sent_24h=sent_24h,
-        failed_24h=failed_24h,
-        last_error=last_err_row["error"] if last_err_row else "",
-        mail_enabled=mail_enabled(conn),
-        mail_queued=mail_queued,
-        mail_sent_24h=mail_sent_24h,
-        mail_failed_24h=mail_failed_24h,
-        mail_last_error=mail_err_row["error"] if mail_err_row else "",
+        group_warning=(
+            f"{rejected} 个项目群拒收消息（93001），已暂停向这些群发送。请在项目设置中核对或解除绑定。"
+            if rejected
+            else ""
+        ),
+        **_channel_status(conn, "notifications", "", now),
+        **_channel_status(conn, "mail_notifications", "mail_", now),
     )
 
 
@@ -1416,8 +1686,12 @@ def send_self_test(conn: sqlite3.Connection, user_id: int, user_name: str) -> st
 def start_bind(user_id: int) -> WecomBindStart:
     if os.getenv("BUGPILOT_PREVIEW_ID"):
         raise NotifyError("隔离预览副本不支持绑定企业微信")
-    sessions = list_sessions()
-    baseline = {s.chat_id: s.last_msg_time for s in sessions if s.chat_type == "single"}
+    baseline: dict[str, str] = {}
+    for session in list_sessions():
+        if session.chat_type == "single":
+            baseline[session.chat_id] = max(
+                baseline.get(session.chat_id, ""), session.last_msg_time
+            )
     bind_id = secrets.token_urlsafe(18)
     now_dt = datetime.now(UTC)
     created_at = now_dt.isoformat(timespec="milliseconds")
@@ -1460,7 +1734,7 @@ def poll_bind(bind_id: str, user_id: int, user_name: str) -> WecomBindPoll:
             candidate_name=row["candidate_name"],
             detail="已完成绑定",
         )
-    if row["status"] == "expired" or db.now() > row["expires_at"]:
+    if row["status"] == "expired" or db.now() >= row["expires_at"]:
         if row["status"] != "expired":
             with db.connect(write=True) as conn:
                 conn.execute(
@@ -1473,7 +1747,7 @@ def poll_bind(bind_id: str, user_id: int, user_name: str) -> WecomBindPoll:
         return WecomBindPoll(
             status="code_sent",
             candidate_name=row["candidate_name"],
-            detail="已向你的企业微信发送 6 位验证码，请输入确认",
+            detail="请填写企业微信收到的 6 位验证码，未收到请重新发起绑定",
         )
     if row["candidate_chat_id"]:
         return WecomBindPoll(
@@ -1482,15 +1756,17 @@ def poll_bind(bind_id: str, user_id: int, user_name: str) -> WecomBindPoll:
         )
     try:
         baseline = json.loads(row["baseline"])
-        if not isinstance(baseline, dict):
-            baseline = {}
     except ValueError:
-        baseline = {}
+        baseline = None
+    if not isinstance(baseline, dict) or not all(
+        isinstance(stamp, str) and stamp.strip() for stamp in baseline.values()
+    ):
+        return WecomBindPoll(status="expired", detail="无法核对原会话，请重新发起绑定")
     sessions = _list_sessions_cached()
     updated = [
         s
         for s in sessions
-        if s.chat_type == "single" and baseline.get(s.chat_id, "") != s.last_msg_time
+        if s.chat_type == "single" and s.last_msg_time > baseline.get(s.chat_id, "")
     ]
     if not updated:
         return WecomBindPoll(
@@ -1504,6 +1780,12 @@ def poll_bind(bind_id: str, user_id: int, user_name: str) -> WecomBindPoll:
     code_hash = db.digest(code)
     # 短写事务用 candidate_chat_id='' 原子占位，释放锁后再调用 wecom-cli 发码
     with db.connect(write=True) as conn:
+        if db.now() >= row["expires_at"]:
+            conn.execute(
+                "UPDATE wecom_binds SET status='expired' WHERE id=? AND status='waiting'",
+                (bind_id,),
+            )
+            return WecomBindPoll(status="expired", detail="绑定已超时，请重新发起")
         claimed = conn.execute(
             "UPDATE wecom_binds SET candidate_chat_id=?, candidate_name=?, code_hash=? "
             "WHERE id=? AND user_id=? AND status='waiting' AND candidate_chat_id=''",
@@ -1518,7 +1800,7 @@ def poll_bind(bind_id: str, user_id: int, user_name: str) -> WecomBindPoll:
                 return WecomBindPoll(
                     status="code_sent",
                     candidate_name=latest["candidate_name"],
-                    detail="已向你的企业微信发送 6 位验证码，请输入确认",
+                    detail="请填写企业微信收到的 6 位验证码，未收到请重新发起绑定",
                 )
             if latest and latest["status"] == "verified":
                 return WecomBindPoll(
@@ -1530,6 +1812,7 @@ def poll_bind(bind_id: str, user_id: int, user_name: str) -> WecomBindPoll:
                 status="waiting",
                 detail="正在向你的企业微信发送验证码，请稍候…",
             )
+    detail = "验证码已发送，请填写企业微信收到的 6 位验证码"
     try:
         _send_markdown(
             candidate.chat_id,
@@ -1540,14 +1823,29 @@ def poll_bind(bind_id: str, user_id: int, user_name: str) -> WecomBindPoll:
                 "> 如非本人操作请忽略本消息。"
             ),
         )
-    except NotifyError:
-        with db.connect(write=True) as conn:
-            conn.execute(
-                "UPDATE wecom_binds SET candidate_chat_id='', candidate_name='', code_hash='' "
-                "WHERE id=? AND status='waiting' AND candidate_chat_id=? AND code_hash=?",
-                (bind_id, candidate.chat_id, code_hash),
-            )
-        raise
+    except NotifyError as exc:
+        if not exc.unknown:
+            # 前端会轮询 waiting 会话，权限、限流或拒收不能每隔几秒重新发码。
+            stop = _classify_delivery_error(exc) != "normal"
+            with db.connect(write=True) as conn:
+                conn.execute(
+                    "UPDATE wecom_binds SET status=?, candidate_chat_id='', candidate_name='', code_hash='' "
+                    "WHERE id=? AND status='waiting' AND candidate_chat_id=? AND code_hash=?",
+                    (
+                        "expired" if stop else "waiting",
+                        bind_id,
+                        candidate.chat_id,
+                        code_hash,
+                    ),
+                )
+            if stop:
+                return WecomBindPoll(
+                    status="expired",
+                    detail="暂时无法发送验证码，请稍后重新发起绑定",
+                )
+            raise
+        # 送达未知时保留原验证码，避免下一次自动轮询再次发码。
+        detail = "未确认验证码是否送达，如已收到请输入 6 位验证码，未收到请重新发起绑定"
     with db.connect(write=True) as conn:
         conn.execute(
             "UPDATE wecom_binds SET status='code_sent' "
@@ -1557,7 +1855,7 @@ def poll_bind(bind_id: str, user_id: int, user_name: str) -> WecomBindPoll:
     return WecomBindPoll(
         status="code_sent",
         candidate_name=candidate.chat_name,
-        detail="已检测到你的消息并发送 6 位验证码，请在下方输入确认",
+        detail=detail,
     )
 
 
@@ -1573,7 +1871,7 @@ def verify_bind(
         ).fetchone()
         if not row:
             err_msg = "绑定会话不存在，请重新发起"
-        elif row["status"] == "expired" or db.now() > row["expires_at"]:
+        elif row["status"] == "expired" or db.now() >= row["expires_at"]:
             conn.execute(
                 "UPDATE wecom_binds SET status='expired' WHERE id=?", (bind_id,)
             )
