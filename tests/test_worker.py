@@ -182,6 +182,75 @@ class WorkerTest(unittest.TestCase):
             self.assertEqual(len(worker.run()), 1)
             model.assert_not_called()
 
+    def test_approve_sensitive_feedback_once_then_keep_the_normal_guards(self):
+        self.submit()
+        url = self.url + "/1"
+        with db.connect(write=True) as conn:
+            conn.execute("UPDATE bugs SET status='retest'")
+        self.assertEqual(
+            self.client.post(
+                url + "/transition",
+                json={"action": "reopen", "text": "隐藏“申请纸包退款”按钮及占位"},
+            ).status_code,
+            200,
+        )
+        with patch.object(worker.agents, "resolve") as resolve:
+            self.assertEqual(worker.run()[0]["result"], "manual")
+            resolve.assert_not_called()
+        detail = self.client.get(url).json()
+        risk = detail["repair_risk"]
+        self.assertEqual(risk["matches"][0]["source"], "复测打回")
+        self.assertEqual(risk["matches"][0]["keywords"], ["退款"])
+        self.assertIn("申请纸包退款", risk["matches"][0]["text"])
+        body = {"action": "approve_repair", "expected_revision": risk["revision"]}
+        response = self.client.post(url + "/transition", json=body)
+        self.assertEqual(response.json()["status"], "pending")
+        self.assertEqual(
+            self.client.post(url + "/transition", json=body).status_code, 409
+        )
+        self.assertEqual(
+            self.client.get(url).json()["events"][-1]["kind"], "approve_repair"
+        )
+
+        self.agent()
+        self.assertEqual(worker.run()[0]["result"], "modified")
+        self.assertIsNone(self.client.get(url).json()["repair_risk"])
+        for action in ("manual", "retry"):
+            self.assertEqual(
+                self.client.post(
+                    url + "/transition", json={"action": action}
+                ).status_code,
+                200,
+            )
+        with patch.object(worker.agents, "resolve") as resolve:
+            self.assertEqual(worker.run()[0]["result"], "manual")
+            resolve.assert_not_called()
+        self.assertEqual(
+            self.client.post(url + "/transition", json=body).status_code, 409
+        )
+
+    def test_approval_does_not_allow_sensitive_code_or_authorize_a_validation_failure(
+        self,
+    ):
+        self.submit(description="登录页提示权限不足")
+        self.agent(filename="auth.py")
+        url = self.url + "/1"
+        self.assertEqual(worker.run()[0]["error"], worker.SENSITIVE_ERROR)
+        risk = self.client.get(url).json()["repair_risk"]
+        body = {"action": "approve_repair", "expected_revision": risk["revision"]}
+        self.assertEqual(
+            self.client.post(url + "/transition", json=body).status_code, 200
+        )
+        result = worker.run()[0]
+        self.assertEqual(result["result"], "manual")
+        self.assertIn("auth.py", result["error"])
+        self.assertIn("需人工确认", result["error"])
+        self.assertEqual(result["commits"], [])
+        self.assertIsNone(self.client.get(url).json()["repair_risk"])
+        self.assertEqual(
+            self.client.post(url + "/transition", json=body).status_code, 409
+        )
+
     def test_duplicate_lock_heartbeat_recovery_and_ambiguous_commit(self):
         self.submit()
         with (db.home() / "worker.lock").open("a") as lock:
@@ -230,14 +299,14 @@ class WorkerTest(unittest.TestCase):
         self.client.post(self.url + "/1/transition", json={"action": "retry"})
         self.assertEqual(len(worker.claim()["images"]), 2)
 
-    def agent(self):
+    def agent(self, filename="pagination.py"):
         """Stand in for the Pi run; the real Pi is never started by the worker tests."""
         pi_stub.install(self)
 
         def invoke(runtime, session, images, prompt, *, task, log=None):
             self.assertEqual(runtime.profile.id, "pi/zai-coding-cn/glm-5.4")
             self.assertIn("bugpilot_report", prompt)
-            (task[0] / "client" / "pagination.py").write_text(AGENT_FIX)
+            (task[0] / "client" / filename).write_text(AGENT_FIX)
             return AgentResult(
                 report={
                     "status": "modified",

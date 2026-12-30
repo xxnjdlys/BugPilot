@@ -9,7 +9,7 @@ from typing import TYPE_CHECKING
 
 from fastapi import HTTPException
 
-from . import db, preview, runlog, schedule
+from . import db, preview, runlog, schedule, worker
 from .models import Detail, Event, Project, ProjectPreview, Repo, ScanSchedule
 
 if TYPE_CHECKING:
@@ -136,6 +136,11 @@ def detail(pid: str, number: int, ctx: Context) -> Detail:
         events=[Event.model_validate(dict(r)) for r in events],
         runs=[db.run_view(r) for r in runs],
         preview=preview.view(ctx.conn, pid, number, ctx.user.id, admin=ctx.user.admin),
+        repair_risk=(
+            worker.repair_risk(ctx.conn, pid, number)
+            if ctx.user.admin and bug.status == "manual"
+            else None
+        ),
     )
 
 

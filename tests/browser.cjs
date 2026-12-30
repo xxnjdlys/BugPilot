@@ -823,6 +823,29 @@ async function main() {
       await completed.getByText("本地提交").waitFor();
     }
     await snapshot(desktop, "runs");
+    if (!live) {
+      const risk = "确认风险，允许 AI 修复";
+      await desktop.goto(url + "/p/P0002/bugs/1");
+      await button(desktop, risk).click();
+      const dialog = desktop.getByRole("dialog", { name: risk });
+      await dialog.getByText("问题描述命中「支付」").waitFor();
+      await dialog.getByText("支付确认页必须由产品审核", { exact: true }).waitFor();
+      await snapshot(desktop, "repair-risk", false);
+      await button(dialog, "取消").click();
+      await desktop.setViewportSize({ width: 390, height: 844 });
+      await button(desktop, risk).click();
+      await snapshot(desktop, "mobile-repair-risk", false);
+      const approval = desktop.waitForResponse(
+        (res) => res.url().endsWith("/P0002/bugs/1/transition"),
+      );
+      await button(dialog, "允许本次修复").click();
+      const response = await approval;
+      assert.equal(response.status(), 200);
+      assert.equal((await response.json()).status, "pending");
+      await dialog.waitFor({ state: "hidden" });
+      await desktop.getByText(/已确认风险，仅允许 AI/).waitFor();
+      assert.equal(await button(desktop, risk).count(), 0);
+    }
     await desktop.goto(url + "/");
     await desktop.setViewportSize({ width: 1024, height: 768 });
     await desktop.getByText("分页组件 · 验收").last().waitFor();

@@ -114,6 +114,13 @@ CREATE INDEX IF NOT EXISTS timeline ON events(project_id,number,id);
     WHERE result='running' AND stage!='merge';
 CREATE UNIQUE INDEX IF NOT EXISTS serial_merge ON runs(result)
     WHERE result='running' AND stage='merge';
+-- 只在管理员确认与下一次领取之间存在。预览副本不复制授权记录。
+CREATE TABLE IF NOT EXISTS repair_approvals (
+    project_id TEXT NOT NULL, number INTEGER NOT NULL,
+    admin_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    revision TEXT NOT NULL, PRIMARY KEY(project_id,number),
+    FOREIGN KEY(project_id,number) REFERENCES bugs ON DELETE CASCADE
+);
 -- 与合入运行同事务写入，不从旧运行的展示文本推断授权。预览副本不复制本表。
 CREATE TABLE IF NOT EXISTS merge_authorizations (
     run_id INTEGER PRIMARY KEY REFERENCES runs(id) ON DELETE CASCADE,

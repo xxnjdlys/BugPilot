@@ -355,6 +355,11 @@ def transition(
         ),
         "reopen": ({"retest"}, "pending", "复测未通过，重新处理"),
         "retry": ({"more", "manual"}, "pending", "重新加入修复队列"),
+        "approve_repair": (
+            {"manual"},
+            "pending",
+            "已确认风险，仅允许 AI 按当前问题内容修复一次，重新加入修复队列",
+        ),
         "manual": ({"pending", "modified"}, "manual", "转交人工确认"),
         "more": ({"pending", "modified"}, "more", "请求补充信息"),
         "start_preview": ({"modified", "retest"}, "modified", "生成预览码"),
@@ -458,7 +463,23 @@ def transition(
             raise HTTPException(422, "当前操作不接受运行编号")
     elif action == "refresh_qr" or rebuild:
         raise HTTPException(422, "请提供当前预览运行编号")
-    if "expected_revision" in data.model_fields_set and action not in {
+    if action == "approve_repair":
+        ctx.require_admin()
+        if (
+            data.model_fields_set != {"action", "expected_revision"}
+            or not data.expected_revision
+        ):
+            raise HTTPException(422, "风险确认只接受当前问题的确认版本")
+        risk = worker.repair_risk(ctx.conn, pid, number)
+        if not risk or risk.revision != data.expected_revision:
+            raise HTTPException(
+                409, "问题内容或拦截记录已变化，请刷新详情并重新确认风险"
+            )
+        ctx.conn.execute(
+            "INSERT INTO repair_approvals(project_id,number,admin_id,revision) VALUES(?,?,?,?)",
+            (pid, number, ctx.user.id, risk.revision),
+        )
+    elif "expected_revision" in data.model_fields_set and action not in {
         "release",
         "close",
         "reopen",
@@ -471,8 +492,10 @@ def transition(
         and (data.merge or (not ctx.user.admin and current.merge_on_close))
     )
     if (
-        needs_revision or "expected_revision" in data.model_fields_set
-    ) and data.expected_revision != current.revision:
+        action != "approve_repair"
+        and (needs_revision or "expected_revision" in data.model_fields_set)
+        and data.expected_revision != current.revision
+    ):
         raise HTTPException(
             409,
             "修复版本或合入目标已变化，或缺少确认版本。请刷新问题详情并重新确认（旧客户端请升级）",
@@ -516,6 +539,11 @@ def transition(
     unmerged = ""
     if action == "close":
         merge_id, unmerged = _authorize_merge(ctx, pid, number, data, bug, current)
+    if bug.status == "pending":
+        ctx.conn.execute(
+            "DELETE FROM repair_approvals WHERE project_id=? AND number=?",
+            (pid, number),
+        )
     ctx.conn.execute(
         "UPDATE bugs SET status=?, test_version=? WHERE project_id=? AND number=?",
         (target, version, pid, number),
@@ -577,7 +605,7 @@ def transition(
         "manual": "repair.manual",
         "more": "repair.more",
     }.get(action)
-    if action == "retry":
+    if action in {"retry", "approve_repair"}:
         has_runs = bool(
             ctx.conn.execute(
                 "SELECT 1 FROM runs WHERE project_id=? AND number=? LIMIT 1",

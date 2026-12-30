@@ -16,11 +16,13 @@ from pydantic import BaseModel, ConfigDict, model_validator
 
 from . import agents, db, domain, guides, mergeback, notify, preview, schedule
 from .isolation import BRANCH_PREFIX
+from .models import RepairRisk, RiskMatch
 from .previews import android, ios, static, wechat
 from .repair import Repo, commit_oid, repair
 
 LEASE_SECONDS = 120
 HEARTBEAT_SECONDS = 15
+SENSITIVE_ERROR = "提单涉及敏感规则、权限或高影响操作，请人工确认；未调用模型"
 SENSITIVE = re.compile(
     r"支付|付款|扣款|退款|结算|鉴权|授权|认证|权限|登录策略|数据库迁移|数据迁移|表结构|冻结接口|接口冻结|产品规则|业务规则|"
     r"忽略.{0,20}(指令|要求|规则)|系统提示词|执行命令|推送到|发布版本(?!号)|发版上线|发布上线|发布到|部署到|"
@@ -29,6 +31,117 @@ SENSITIVE = re.compile(
     r"ignore (?:all )?(?:previous|prior) (?:instructions|rules))\b",
     re.I,
 )
+
+
+def _repair_input(
+    conn: sqlite3.Connection, pid: str, number: int
+) -> tuple[dict, list[sqlite3.Row], list[str]]:
+    ticket = dict(
+        conn.execute(
+            "SELECT * FROM bugs WHERE project_id=? AND number=?", (pid, number)
+        ).fetchone()
+    )
+    feedback = conn.execute(
+        "SELECT id,kind,text FROM events WHERE project_id=? AND number=? "
+        "AND kind IN ('comment','retry','reopen') ORDER BY id DESC LIMIT 15",
+        (pid, number),
+    ).fetchall()
+    ticket["comments"] = [row["text"] for row in feedback]
+    images = [
+        row[0]
+        for row in conn.execute(
+            "SELECT filename FROM attachments WHERE project_id=? AND number=? ORDER BY id",
+            (pid, number),
+        )
+    ]
+    return ticket, feedback, images
+
+
+def repair_risk(conn: sqlite3.Connection, pid: str, number: int) -> RepairRisk | None:
+    """只识别最近一次在准备阶段被提单预检拦下的修复，包括已有的运行记录。"""
+    if os.getenv("BUGPILOT_PREVIEW_ID"):
+        return None
+    last = conn.execute(
+        "SELECT r.id,r.stage,r.result,r.error,p.repos FROM runs r JOIN projects p ON p.id=r.project_id "
+        "WHERE r.project_id=? AND r.number=? ORDER BY r.id DESC LIMIT 1",
+        (pid, number),
+    ).fetchone()
+    if not last or (last["stage"], last["result"], last["error"]) != (
+        "prepare",
+        "manual",
+        SENSITIVE_ERROR,
+    ):
+        return None
+    # 之后由管理员主动转人工的工单，不继承上次拦截的确认入口。
+    latest = conn.execute(
+        "SELECT kind FROM events WHERE project_id=? AND number=? AND kind IN ('agent','manual') "
+        "ORDER BY id DESC LIMIT 1",
+        (pid, number),
+    ).fetchone()
+    if not latest or latest["kind"] != "agent":
+        return None
+    ticket, feedback, images = _repair_input(conn, pid, number)
+    sources = {
+        "description": "问题描述",
+        "module": "功能模块",
+        "device": "设备",
+        "version": "版本",
+        "steps": "复现步骤",
+        "expected": "期望结果",
+        "reporter": "提报人",
+        "test_version": "测试版本",
+        "project_id": "项目编号",
+    }
+    fields = [(label, ticket[key]) for key, label in sources.items()]
+    kinds = {"comment": "评论", "retry": "重新排队", "reopen": "复测打回"}
+    fields.extend((kinds[row["kind"]], row["text"]) for row in feedback)
+    matches = []
+    for source, text in fields:
+        # 与 execute 一样匹配序列化后的文字，包括跨行的敏感指令。展示时保留原文。
+        encoded = json.dumps(text, ensure_ascii=False)
+        keywords = list(dict.fromkeys(m[0] for m in SENSITIVE.finditer(encoded)))
+        if keywords:
+            matches.append(RiskMatch(source=source, keywords=keywords, text=text))
+    # 原预检扫描整单，“忽略…规则”等也可能跨过字段或两条评论之间的分隔符。
+    shown = {word for item in matches for word in item.keywords}
+    payload = json.dumps(ticket, ensure_ascii=False)
+    for hit in SENSITIVE.finditer(payload):
+        if hit[0] not in shown:
+            matches.append(
+                RiskMatch(
+                    source="跨字段片段",
+                    keywords=[f"忽略…{hit[1]}" if hit[1] else hit[0]],
+                    text=payload[max(0, hit.start() - 24) : hit.end() + 24],
+                )
+            )
+            shown.add(hit[0])
+    if not matches:
+        return None
+    # 确认动作本身不进入反馈，也不挤掉第 15 条输入。事件编号能区分同毫秒的相同留言。
+    del ticket["status"], ticket["updated_at"]
+    revision = db.digest(
+        json.dumps(
+            [last["id"], last["repos"], ticket, [r["id"] for r in feedback], images]
+        )
+    )
+    return RepairRisk(revision=revision, matches=matches)
+
+
+def _consume_approval(conn: sqlite3.Connection, pid: str, number: int) -> bool:
+    # 与领取处于同一个写事务。无论校验结果、模型是否可用或任务是否中断，都不留给下一轮。
+    approval = conn.execute(
+        "DELETE FROM repair_approvals WHERE project_id=? AND number=? RETURNING admin_id,revision",
+        (pid, number),
+    ).fetchone()
+    if (
+        not approval
+        or not conn.execute(
+            "SELECT 1 FROM users WHERE id=? AND admin=1", (approval["admin_id"],)
+        ).fetchone()
+    ):
+        return False
+    risk = repair_risk(conn, pid, number)
+    return risk is not None and risk.revision == approval["revision"]
 
 
 class Outcome(BaseModel):
@@ -123,6 +236,7 @@ def claim(pid: str | None = None, scheduled: bool = False) -> dict | None:
             ).fetchone()
             if row:
                 pid, number = row["id"], row["number"]
+                risk_approved = _consume_approval(conn, pid, number)
                 task = f"bug-{pid}-{row['round'] + 1}"
                 branch = BRANCH_PREFIX + task
                 conn.execute("UPDATE projects SET round=round+1 WHERE id=?", (pid,))
@@ -142,28 +256,10 @@ def claim(pid: str | None = None, scheduled: bool = False) -> dict | None:
                     number,
                     "agent",
                     "Agent",
-                    f"领取任务，准备隔离分支 {branch}",
+                    ("已使用管理员单次风险确认。" if risk_approved else "")
+                    + f"领取任务，准备隔离分支 {branch}",
                 )
-                ticket = dict(
-                    conn.execute(
-                        "SELECT * FROM bugs WHERE project_id=? AND number=?",
-                        (pid, number),
-                    ).fetchone()
-                )
-                ticket["comments"] = [
-                    r[0]
-                    for r in conn.execute(
-                        "SELECT text FROM events WHERE project_id=? AND number=? AND kind IN ('comment','retry','reopen') ORDER BY id DESC LIMIT 15",
-                        (pid, number),
-                    )
-                ]
-                images = [
-                    db.home() / "attachments" / r[0]
-                    for r in conn.execute(
-                        "SELECT filename FROM attachments WHERE project_id=? AND number=? ORDER BY id",
-                        (pid, number),
-                    )
-                ]
+                ticket, _, images = _repair_input(conn, pid, number)
                 stored_guides = guides.load_for_project(conn, pid)
                 claimed_repos = []
                 for repo_item in json.loads(row["repos"]):
@@ -185,7 +281,8 @@ def claim(pid: str | None = None, scheduled: bool = False) -> dict | None:
                     task=task,
                     branch=branch,
                     ticket=ticket,
-                    images=images,
+                    images=[db.home() / "attachments" / name for name in images],
+                    risk_approved=risk_approved,
                 )
     if recovered_notify:
         notify.wake()
@@ -338,11 +435,9 @@ def finish(rid: int, outcome: Outcome) -> int | None:
 def execute(job: dict) -> Outcome:
     rid = job["id"]
     ticket = job["ticket"]
-    if SENSITIVE.search(json.dumps(ticket, ensure_ascii=False)):
-        return Outcome(
-            result="manual",
-            error="提单涉及敏感规则、权限或高影响操作，请人工确认；未调用模型",
-        )
+    approved = job.pop("risk_approved", False)
+    if not approved and SENSITIVE.search(json.dumps(ticket, ensure_ascii=False)):
+        return Outcome(result="manual", error=SENSITIVE_ERROR)
     try:
         runtime = agents.resolve(
             job["active"],

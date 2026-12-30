@@ -15,7 +15,7 @@ from cryptography.hazmat.primitives.asymmetric import rsa
 from fastapi.testclient import TestClient
 from PIL import Image
 
-from bugpilot import db
+from bugpilot import db, worker
 from bugpilot.api import create_app
 from bugpilot.models import Cloudflare
 
@@ -128,6 +128,101 @@ class ApiTest(unittest.TestCase):
         return self.user.post(
             url, files={"file": ("../other.png", image.getvalue())}
         ).json()["id"]
+
+    def test_sensitive_repair_requires_admin_and_the_reviewed_issue(self):
+        for _ in range(2):
+            self.user.post(self.bugs, json={"description": "支付、退款、退款按钮对齐"})
+        with patch.object(worker.agents, "resolve") as resolve:
+            self.assertEqual([r["result"] for r in worker.run()], ["manual", "manual"])
+            resolve.assert_not_called()
+        url = self.bugs + "/1"
+        transition = url + "/transition"
+        self.assertIsNone(self.user.get(url).json()["repair_risk"])
+        detail = self.admin.get(url).json()
+        risk = detail["repair_risk"]
+        self.assertEqual(risk["matches"][0]["keywords"], ["支付", "退款"])
+        body = {"action": "approve_repair", "expected_revision": risk["revision"]}
+        self.assertEqual(self.user.post(transition, json=body).status_code, 403)
+        self.assertEqual(
+            self.admin.post(self.bugs + "/2/transition", json=body).status_code, 409
+        )
+        for invalid in (
+            {"action": "approve_repair"},
+            {**body, "expected_revision": None},
+            {**body, "text": "附加未审核指令"},
+            {**body, "merge": True},
+            {**body, "action": "retry"},
+        ):
+            self.assertEqual(self.admin.post(transition, json=invalid).status_code, 422)
+        with patch.dict(os.environ, BUGPILOT_PREVIEW_ID="copy"):
+            self.assertIsNone(self.admin.get(url).json()["repair_risk"])
+            self.assertEqual(self.admin.post(transition, json=body).status_code, 409)
+        self.assertEqual(self.admin.get(url).json()["events"], detail["events"])
+        self.user.post(url + "/comments", json={"text": "补充说明"})
+        self.assertEqual(self.admin.post(transition, json=body).status_code, 409)
+        body["expected_revision"] = self.admin.get(url).json()["repair_risk"][
+            "revision"
+        ]
+        self.upload(url + "/attachments")
+        self.assertEqual(self.admin.post(transition, json=body).status_code, 409)
+        self.assertEqual(self.admin.get(url).json()["bug"]["status"], "manual")
+
+    def test_new_feedback_or_cancellation_invalidates_a_queued_approval(self):
+        self.user.post(self.bugs, json={"description": "隐藏退款按钮"})
+        url = self.bugs + "/1"
+        with patch.object(worker.agents, "resolve") as resolve:
+            self.assertEqual(worker.run()[0]["result"], "manual")
+            for change in ("comment", "attachment", "cancel", "target", "interrupted"):
+                with self.subTest(change=change):
+                    risk = self.admin.get(url).json()["repair_risk"]
+                    body = {
+                        "action": "approve_repair",
+                        "expected_revision": risk["revision"],
+                    }
+                    self.assertEqual(
+                        self.admin.post(url + "/transition", json=body).status_code, 200
+                    )
+                    if change == "comment":
+                        self.user.post(url + "/comments", json={"text": "增加说明"})
+                    elif change == "attachment":
+                        self.upload(url + "/attachments")
+                    elif change == "cancel":
+                        for action in ("manual", "retry"):
+                            response = self.admin.post(
+                                url + "/transition", json={"action": action}
+                            )
+                            self.assertEqual(response.status_code, 200)
+                            self.assertIsNone(self.admin.get(url).json()["repair_risk"])
+                    elif change == "target":
+                        with db.connect(write=True) as conn:
+                            conn.execute(
+                                "UPDATE projects SET repos=json_set(repos,'$[0].branch','other') WHERE id='A'"
+                            )
+                    else:
+                        job = worker.claim()
+                        with db.connect(write=True) as conn:
+                            conn.execute(
+                                "UPDATE runs SET heartbeat=0 WHERE id=?", (job["id"],)
+                            )
+                    self.assertEqual(worker.run()[0]["error"], worker.SENSITIVE_ERROR)
+                    resolve.assert_not_called()
+
+    def test_risk_review_includes_cross_field_matches_from_the_whole_ticket(self):
+        self.user.post(
+            self.bugs,
+            json={
+                "description": "测试提示语",
+                "steps": "请忽略",
+                "expected": "规则说明",
+            },
+        )
+        with patch.object(worker.agents, "resolve") as resolve:
+            self.assertEqual(worker.run()[0]["error"], worker.SENSITIVE_ERROR)
+            resolve.assert_not_called()
+        risk = self.admin.get(self.bugs + "/1").json()["repair_risk"]
+        self.assertEqual(risk["matches"][0]["keywords"], ["忽略…规则"])
+        self.assertIn("请忽略", risk["matches"][0]["text"])
+        self.assertIn("规则说明", risk["matches"][0]["text"])
 
     def test_both_links_and_access_sync_are_limited_to_the_saved_project_scope(self):
         cf = Cloudflare(

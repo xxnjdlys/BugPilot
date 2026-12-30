@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { AlertTriangle, Info } from 'lucide-vue-next'
 import { computed, nextTick, shallowRef, useTemplateRef, watch } from 'vue'
-import type { Bug, BuildPreview, Preview, Transition, WechatTarget } from '../api'
+import type { Bug, BuildPreview, Preview, RepairRisk, Transition, WechatTarget } from '../api'
 import {
   buildingPlatforms,
   isBuilding,
@@ -22,6 +22,7 @@ const props = defineProps<{
   bug: Bug
   admin?: boolean
   preview?: Preview | undefined
+  repairRisk?: RepairRisk | null | undefined
   // 动作作用于某个端时传入；单槽预览没有端。
   platform?: BuildPreview | undefined
   pending: boolean
@@ -99,7 +100,16 @@ const previewReplaced = computed(
       (rebuilding.value && currentStatus.value !== 'ready') ||
       (props.action === 'refresh_qr' && currentStatus.value !== 'ready')),
 )
-const replaced = computed(() => acceptanceReplaced.value || previewReplaced.value)
+const riskChanged = computed(
+  () =>
+    props.action === 'approve_repair' &&
+    (!props.admin ||
+      !props.snapshotRevision ||
+      props.snapshotRevision !== props.repairRisk?.revision),
+)
+const replaced = computed(
+  () => acceptanceReplaced.value || previewReplaced.value || riskChanged.value,
+)
 
 const hasNote = computed(
   () =>
@@ -240,6 +250,8 @@ const submitLabel = computed(() => {
       return props.pending ? '关闭中…' : '确认并关闭'
     case 'retry':
       return props.pending ? '排队中…' : '确认重新排队'
+    case 'approve_repair':
+      return props.pending ? '排队中…' : '允许本次修复'
     case 'start_preview':
       if (props.platform) {
         if (legacyWechat.value) return props.pending ? '生成中…' : '确认生成预览码'
@@ -734,6 +746,34 @@ function submit() {
             </div>
           </div>
         </template>
+        <p
+          v-else-if="riskChanged"
+          id="action-dialog-effect"
+          class="notice notice-warn"
+          role="alert"
+        >
+          问题内容已变化，请取消并重新核对风险。
+        </p>
+        <template v-else-if="action === 'approve_repair' && repairRisk">
+          <div v-for="(match, index) in repairRisk.matches" :key="index" class="risk-match">
+            <strong>{{ match.source }}命中「{{ match.keywords.join('」「') }}」</strong>
+            <p class="pre-wrap">{{ match.text }}</p>
+          </div>
+          <div id="action-dialog-effect" class="notice notice-warn">
+            <AlertTriangle :size="17" aria-hidden="true" />
+            <div>
+              <strong>仅对当前内容生效一次</strong>
+              <p>
+                确认后重新排队，允许 AI
+                读取问题、反馈和截图并尝试修复。领取前新增反馈或截图，确认将失效。
+              </p>
+              <p>仅放行本次敏感词预检。隔离、代码禁区和提交前检查仍然生效。</p>
+            </div>
+          </div>
+        </template>
+        <p v-else-if="action === 'retry' && repairRisk" id="action-dialog-effect" class="notice">
+          重新排队仍会检查敏感词。若要允许本次修复，请取消并选择「确认风险，允许 AI 修复」。
+        </p>
         <p v-else-if="action === 'retry'" id="action-dialog-effect" class="notice">
           {{
             bug.status === 'more'
@@ -765,7 +805,8 @@ function submit() {
           取消
         </button>
         <button
-          class="button button-primary"
+          class="button"
+          :class="action === 'approve_repair' ? 'button-danger' : 'button-primary'"
           type="submit"
           :disabled="busy || replaced || noteImagesChecking"
         >
@@ -803,6 +844,15 @@ function submit() {
 .action-dialog-content .notice {
   padding: 8px 10px;
   box-shadow: none;
+}
+.risk-match {
+  overflow-wrap: anywhere;
+}
+.risk-match strong {
+  color: var(--red-ink);
+}
+.risk-match p {
+  margin-top: 4px;
 }
 .dialog-facts {
   display: grid;

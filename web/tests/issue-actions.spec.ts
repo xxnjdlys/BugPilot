@@ -147,6 +147,58 @@ describe('问题处理权限及表单', () => {
     expect(view.findAll('button')).toHaveLength(0)
   })
 
+  it('仅管理员可核对敏感词和原文，单次授权与普通排队分别提交', async () => {
+    const repairRisk = {
+      revision: 'a'.repeat(64),
+      matches: [
+        { source: '复测打回', keywords: ['退款'], text: '隐藏“申请纸包退款”按钮及占位' },
+        { source: '评论', keywords: ['支付', '权限'], text: '<b>支付权限</b>' },
+      ],
+    }
+    const label = '确认风险，允许 AI 修复'
+    const view = mount(IssueActions, {
+      props: {
+        bug: { ...bug, status: 'manual' },
+        user: reporter,
+        preview: { ...preview, revision: 'b'.repeat(64) },
+        repairRisk,
+        pending: false,
+        error: '',
+      },
+    })
+    expect(findButton(view, label)).toBeUndefined()
+    await view.setProps({ user: { ...admin, preview: true } })
+    expect(findButton(view, label)).toBeUndefined()
+    await view.setProps({ user: admin })
+    const dialog = await openActionDialog(view, label)
+    expect(dialog.text()).toContain('复测打回命中「退款」')
+    expect(dialog.text()).toContain('隐藏“申请纸包退款”按钮及占位')
+    expect(dialog.text()).toContain('<b>支付权限</b>')
+    expect(dialog.find('b').exists()).toBe(false)
+    expect(dialog.text()).toContain('仅对当前内容生效一次')
+    expect(dialog.find('textarea').exists()).toBe(false)
+    await cancelActionDialog(view)
+    expect(view.emitted('transition')).toBeUndefined()
+    const normal = await openActionDialog(view, '重新排队')
+    expect(normal.text()).toContain('仍会检查敏感词')
+    await normal.get('form').trigger('submit')
+    await cancelActionDialog(view)
+    const approval = await openActionDialog(view, label)
+    await approval.get('form').trigger('submit')
+    expect(view.emitted('transition')).toEqual([
+      [{ action: 'retry' }],
+      [{ action: 'approve_repair', expected_revision: repairRisk.revision }],
+    ])
+    await view.setProps({ repairRisk: { ...repairRisk, revision: 'c'.repeat(64) } })
+    expect(approval.get('[role=alert]').text()).toContain('重新核对风险')
+    expect(approval.get('button[type=submit]').attributes('disabled')).toBeDefined()
+    await approval.get('form').trigger('submit')
+    expect(view.emitted('transition')).toHaveLength(2)
+    await view.setProps({ repairRisk: null })
+    expect(view.find('dialog').exists()).toBe(false)
+    expect(findButton(view, label)).toBeUndefined()
+  })
+
   it('重新排队弹窗展示问题信息与提示，确认后携带补充说明提交', async () => {
     const view = mount(IssueActions, {
       props: {

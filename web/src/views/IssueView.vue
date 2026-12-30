@@ -361,6 +361,7 @@ async function copyDetail() {
             :bug="detail.data.value.bug"
             :user="workspace.user"
             :preview="detail.data.value.preview"
+            :repair-risk="detail.data.value.repair_risk"
             :pending="transition.pending.value"
             :error="transition.error.value"
             :build-ready="buildReady"

@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, shallowRef, watch } from 'vue'
-import type { Bug, Preview, Transition, User } from '../api'
+import type { Bug, Preview, RepairRisk, Transition, User } from '../api'
 import {
   type PlatformKey,
   buildingPlatforms,
@@ -23,16 +23,19 @@ const props = withDefaults(
     bug: Bug
     user: User
     preview?: Preview | undefined
+    repairRisk?: RepairRisk | null | undefined
     pending: boolean
     error: string
     /** 各端是否已登记构建命令；没登记时对应端不出构建按钮 */
     buildReady?: BuildReady
     attachmentCount?: number | undefined
   }>(),
-  { preview: undefined, buildReady: true, attachmentCount: undefined },
+  { preview: undefined, repairRisk: null, buildReady: true, attachmentCount: undefined },
 )
 const emit = defineEmits<{ transition: [body: Transition, files?: File[]] }>()
-const actions = computed(() => issueActions(props.bug, props.user, props.preview, props.buildReady))
+const actions = computed(() =>
+  issueActions(props.bug, props.user, props.preview, props.buildReady, props.repairRisk),
+)
 const busy = computed(() => props.pending)
 const acceptanceRunId = computed(() => props.preview?.acceptance_run_id ?? null)
 const multi = computed(() => (props.preview?.platforms?.length ?? 0) > 1)
@@ -116,9 +119,10 @@ function choose(action: Transition['action'], event: Event, platform?: PlatformK
     ? props.preview?.platforms?.find((item) => item.platform === platform)
     : undefined
   const current = entry ? entry.run_id : props.preview?.run_id
-  snapshotRevision.value = ['release', 'close', 'reopen'].includes(action)
-    ? props.preview?.revision
-    : undefined
+  if (action === 'approve_repair') snapshotRevision.value = props.repairRisk?.revision
+  else if (['release', 'close', 'reopen'].includes(action))
+    snapshotRevision.value = props.preview?.revision
+  else snapshotRevision.value = undefined
   // 运行编号只在服务端要求时携带：关闭/打回带验收编号，停止/重新出码/就绪态重建带当前预览运行编号。
   if (action === 'close' || action === 'reopen') snapshotRunId.value = acceptanceRunId.value
   else if (action === 'stop_preview' || action === 'refresh_qr')
@@ -180,6 +184,7 @@ defineExpose({ choose })
     :bug="bug"
     :admin="user.admin"
     :preview="preview"
+    :repair-risk="repairRisk"
     :platform="dialogPlatform"
     :pending="pending"
     :busy="busy"

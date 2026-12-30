@@ -1429,6 +1429,7 @@ export interface components {
             /** Events */
             events: components["schemas"]["Event"][];
             preview?: components["schemas"]["Preview"];
+            repair_risk?: components["schemas"]["RepairRisk"] | null;
             /** Runs */
             runs: components["schemas"]["Run"][];
         };
@@ -2265,6 +2266,13 @@ export interface components {
              */
             platform: "static" | "wechat" | "android" | "ios";
         };
+        /** RepairRisk */
+        RepairRisk: {
+            /** Matches */
+            matches: components["schemas"]["RiskMatch"][];
+            /** Revision */
+            revision: string;
+        };
         /** Repo */
         Repo: {
             /** Blockers */
@@ -2296,6 +2304,15 @@ export interface components {
              * @enum {string}
              */
             verify?: "checks" | "agent";
+        };
+        /** RiskMatch */
+        RiskMatch: {
+            /** Keywords */
+            keywords: string[];
+            /** Source */
+            source: string;
+            /** Text */
+            text: string;
         };
         /** Run */
         Run: {
@@ -2611,7 +2628,7 @@ export interface components {
              * Action
              * @enum {string}
              */
-            action: "release" | "close" | "cancel_merge" | "reopen" | "retry" | "manual" | "more" | "start_preview" | "stop_preview" | "refresh_qr";
+            action: "release" | "close" | "cancel_merge" | "reopen" | "retry" | "approve_repair" | "manual" | "more" | "start_preview" | "stop_preview" | "refresh_qr";
             /**
              * Apk
              * @default

@@ -1,4 +1,4 @@
-import type { Bug, BuildPreview, Preview, Project, Run, Transition, User } from './api'
+import type { Bug, BuildPreview, Preview, Project, RepairRisk, Run, Transition, User } from './api'
 import {
   isBuilding,
   isLegacyWechat,
@@ -170,6 +170,7 @@ export const actionLabels = {
   cancel_merge: '取消等待合入',
   reopen: '打回重开',
   retry: '重新排队',
+  approve_repair: '确认风险，允许 AI 修复',
   manual: '转人工确认',
   more: '请求补充',
   start_preview: '启动预览',
@@ -323,8 +324,17 @@ export function issueActions(
   user: User,
   preview?: Preview,
   buildReady: BuildReady = true,
+  repairRisk?: RepairRisk | null,
 ): IssueAction[] {
   const reporter = bug.reporter_id === user.id
+  if (
+    bug.status === 'manual' &&
+    user.admin &&
+    !user.preview &&
+    repairRisk?.revision &&
+    repairRisk.matches.length
+  )
+    return [{ action: 'approve_repair' }, { action: 'retry' }]
   // 重新排队只取决于问题状态和权限，与预览类型无关。
   if (bug.status === 'more' || bug.status === 'manual')
     return user.admin || (bug.status === 'more' && reporter) ? [{ action: 'retry' }] : []

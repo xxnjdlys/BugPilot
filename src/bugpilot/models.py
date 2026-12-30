@@ -425,6 +425,7 @@ class Transition(Input):
         "cancel_merge",
         "reopen",
         "retry",
+        "approve_repair",
         "manual",
         "more",
         "start_preview",
@@ -749,11 +750,23 @@ class Preview(BaseModel):
     platforms: list[BuildPreview] = Field(default_factory=list)
 
 
+class RiskMatch(BaseModel):
+    source: str
+    keywords: list[str]
+    text: str
+
+
+class RepairRisk(BaseModel):
+    revision: str
+    matches: list[RiskMatch]
+
+
 class Detail(BaseModel):
     bug: Bug
     events: list[Event]
     runs: list[Run]
     preview: Preview = Field(default_factory=Preview)
+    repair_risk: RepairRisk | None = None
 
 
 class Cloudflare(Input):
