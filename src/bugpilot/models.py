@@ -403,8 +403,14 @@ class Bug(Submission):
     test_version: str
 
 
+class BugListItem(Bug):
+    merge_hint: Literal["manual", "waiting"] | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
+
+
 class BugPage(BaseModel):
-    bugs: list[Bug]
+    bugs: list[BugListItem]
     total: int
     available: int
     reporters: dict[int, str]

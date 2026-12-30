@@ -677,6 +677,8 @@ legend {
 .crumbs [aria-current] {
   color: var(--ink);
   font-weight: 700;
+}
+.crumbs span[aria-current] {
   flex-shrink: 0;
 }
 .crumb-project {

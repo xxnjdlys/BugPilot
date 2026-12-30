@@ -1357,12 +1357,53 @@ export interface components {
             /** Version */
             version: string;
         };
+        /** BugListItem */
+        BugListItem: {
+            /** Created At */
+            created_at: string;
+            /** Description */
+            description: string;
+            /** Device */
+            device: string;
+            /** Expected */
+            expected: string;
+            /** Merge Hint */
+            merge_hint?: ("manual" | "waiting") | null;
+            /** Module */
+            module: string;
+            /** Number */
+            number: number;
+            /**
+             * Priority
+             * @enum {integer}
+             */
+            priority: 0 | 1 | 2 | 3;
+            /** Project Id */
+            project_id: string;
+            /** Reporter */
+            reporter: string;
+            /** Reporter Id */
+            reporter_id: number;
+            /**
+             * Status
+             * @enum {string}
+             */
+            status: "pending" | "fixing" | "modified" | "retest" | "closed" | "more" | "manual";
+            /** Steps */
+            steps: string;
+            /** Test Version */
+            test_version: string;
+            /** Updated At */
+            updated_at: string;
+            /** Version */
+            version: string;
+        };
         /** BugPage */
         BugPage: {
             /** Available */
             available: number;
             /** Bugs */
-            bugs: components["schemas"]["Bug"][];
+            bugs: components["schemas"]["BugListItem"][];
             /**
              * Next Cursor
              * @default

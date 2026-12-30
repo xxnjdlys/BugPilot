@@ -3,7 +3,7 @@ import { createPinia } from 'pinia'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { createMemoryHistory, createRouter } from 'vue-router'
 import { api } from '../src/api'
-import type { Bug, Project } from '../src/api'
+import type { BugListItem, Project } from '../src/api'
 import FlowRail from '../src/components/FlowRail.vue'
 import { useWorkspace } from '../src/stores/workspace'
 import IssuesView from '../src/views/IssuesView.vue'
@@ -11,7 +11,7 @@ import { admin, bug, project, reporter } from './fixtures'
 
 const otherProject = { ...project, id: 'service', name: '消息服务' }
 
-function page(bugs: Bug[]) {
+function page(bugs: BugListItem[]) {
   return {
     bugs,
     available: bugs.length,
@@ -50,6 +50,32 @@ afterEach(() => {
 })
 
 describe('问题列表', () => {
+  it('仅在已关闭问题的提报人后显示合入提示，模块仍可搜索', async () => {
+    const closed = { ...bug, status: 'closed' as const, module: '订单' }
+    vi.spyOn(api, 'GET').mockResolvedValue({
+      response: new Response(),
+      data: page([
+        { ...closed, merge_hint: 'manual' },
+        { ...closed, number: 13, merge_hint: 'waiting' },
+        { ...closed, number: 14 },
+        { ...bug, number: 15, merge_hint: 'manual' },
+      ]),
+    })
+    const { mountList } = await listContext(`/p/${project.id}`)
+    const view = mountList(project)
+    await flushPromises()
+    expect(view.findAll('.issue-meta').map((meta) => meta.text())).toEqual([
+      reporter.name + '未自动合入',
+      reporter.name + '等待合入',
+      reporter.name,
+      reporter.name,
+    ])
+    expect(view.findAll('.issue-reporter + .issue-merge svg')).toHaveLength(2)
+    expect(view.findAll('.badge-closed')).toHaveLength(3)
+    await view.get('[aria-label="搜索问题"]').setValue('订单')
+    expect(view.findAll('.issue-row')).toHaveLength(3)
+  })
+
   it('同时按编号、状态、优先级与成员筛选，并能重置', async () => {
     vi.spyOn(api, 'GET').mockResolvedValue({
       response: new Response(),
@@ -299,6 +325,43 @@ describe('工作台状态筛选', () => {
 })
 
 describe('问题列表自动刷新', () => {
+  it('跨项目同号问题等待合入后，自动刷新分别清除提示和转为未自动合入', async () => {
+    vi.useFakeTimers()
+    const { workspace, mountList } = await listContext('/issues')
+    workspace.projects = [project, otherProject]
+    workspace.projectsLoaded = true
+    const first = { ...bug, status: 'closed' as const }
+    const second = { ...first, project_id: otherProject.id }
+    const get = vi
+      .spyOn(api, 'GET')
+      .mockResolvedValueOnce({
+        response: new Response(),
+        data: page([
+          { ...first, merge_hint: 'waiting' },
+          { ...second, merge_hint: 'waiting' },
+        ]),
+      })
+      .mockResolvedValueOnce({
+        response: new Response(),
+        data: page([first, { ...second, merge_hint: 'manual' }]),
+      })
+    const view = mountList()
+    await flushPromises()
+    expect(view.findAll('.issue-merge').map((hint) => hint.text())).toEqual([
+      '等待合入',
+      '等待合入',
+    ])
+    await vi.advanceTimersByTimeAsync(15_000)
+    await flushPromises()
+    const rows = view.findAll('.issue-meta')
+    expect(rows[0]?.find('.issue-merge').exists()).toBe(false)
+    expect(rows[0]?.get('.issue-project').text()).toBe(project.name)
+    expect(rows[1]?.get('.issue-reporter + .issue-merge').text()).toBe('未自动合入')
+    expect(rows[1]?.get('.issue-merge + .issue-project').text()).toBe(otherProject.name)
+    expect(get).toHaveBeenCalledTimes(2)
+    expect(get).toHaveBeenNthCalledWith(2, '/api/bugs', expect.anything())
+  })
+
   it('项目内列表每 15 秒刷新并保留筛选', async () => {
     vi.useFakeTimers()
     const get = vi

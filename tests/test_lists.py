@@ -115,6 +115,59 @@ class ListTest(unittest.TestCase):
         self.assertEqual(self.page(self.admin, project_id="B")["bugs"], seen[1::2])
         self.assertEqual(self.page(self.admin, limit=4)["next_cursor"], "")
 
+    def test_merge_hint_uses_latest_merge_per_visible_closed_bug(self):
+        self.assertNotIn(
+            "merge_hint", self.page(self.admin, status="closed")["bugs"][0]
+        )
+        with db.connect(write=True) as conn:
+            conn.execute("UPDATE bugs SET status='closed' WHERE project_id='B'")
+            conn.executemany(
+                "INSERT INTO runs(project_id,number,stage,result,started_at,heartbeat,branch)"
+                " VALUES(?,?,?,?,'2026-01-02',0,'test')",
+                [
+                    ("A", 1, "merge", "merged"),
+                    ("A", 1, "merge", "manual"),
+                    ("A", 1, "repair", "completed"),
+                    ("A", 2, "merge", "manual"),
+                    ("B", 1, "merge", "waiting"),
+                    ("B", 2, "merge", "manual"),
+                    ("B", 2, "merge", "merged"),
+                ],
+            )
+        page = self.page(self.admin)
+        self.assertEqual(
+            [(b["project_id"], b["number"], b.get("merge_hint")) for b in page["bugs"]],
+            [("A", 2, None), ("B", 2, None), ("A", 1, "manual"), ("B", 1, "waiting")],
+        )
+        self.assertEqual(self.page(self.member)["bugs"], page["bugs"][::2])
+        self.assertEqual(
+            self.page(self.admin, project_id="B", q="#1")["bugs"], [page["bugs"][3]]
+        )
+
+    def test_merge_hint_refreshes_without_falling_back_to_older_failure(self):
+        with db.connect(write=True) as conn:
+            conn.executemany(
+                "INSERT INTO runs(project_id,number,stage,result,started_at,heartbeat,branch)"
+                " VALUES('A',1,'merge',?,'2026-01-02',0,'test')",
+                [("manual",), ("queued",)],
+            )
+        for result, hint in (
+            ("queued", None),
+            ("running", None),
+            ("waiting", "waiting"),
+            ("merged", None),
+            ("manual", "manual"),
+        ):
+            with self.subTest(result=result):
+                with db.connect(write=True) as conn:
+                    conn.execute(
+                        "UPDATE runs SET result=? WHERE id=(SELECT max(id) FROM runs)",
+                        (result,),
+                    )
+                page = self.page(self.member, project_id="A", status="closed")
+                self.assertEqual((page["total"], page["available"]), (1, 2))
+                self.assertEqual(page["bugs"][0].get("merge_hint"), hint)
+
     def test_search_and_filters_apply_before_paging(self):
         for q in ("  äB%_C ", "%", "_", "#2 äb", "甲 编辑", "编辑 v1 客户端"):
             with self.subTest(q=q):

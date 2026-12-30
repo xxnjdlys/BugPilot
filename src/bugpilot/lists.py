@@ -10,7 +10,7 @@ from fastapi import HTTPException
 from pydantic import Field, TypeAdapter
 
 from . import db
-from .models import Bug, BugPage, Run, RunPage, StatusFilter
+from .models import BugListItem, BugPage, Run, RunPage, StatusFilter
 
 if TYPE_CHECKING:
     from .operations import Context
@@ -81,12 +81,27 @@ def bugs(
         stamp, number, pid = _after(cursor)
         where += " AND ((updated_at,number)<(?,?) OR ((updated_at,number)=(?,?) AND project_id>?))"
         params.extend((stamp, number, stamp, number, pid))
+    # 先分页，再按项目和问题取最新合入。只在取到最新记录后筛结果，避免旧异常重现。
+    order = "ORDER BY b.updated_at DESC, b.number DESC, b.project_id"
     rows = ctx.conn.execute(
-        f"SELECT b.* FROM {source} WHERE {where} "
-        "ORDER BY updated_at DESC, number DESC, project_id LIMIT ?",
+        f"""
+        WITH page AS (
+            SELECT b.* FROM {source} WHERE {where} {order} LIMIT ?
+        ), latest_merge AS (
+            SELECT project_id, number, max(id) AS run_id FROM runs
+            WHERE stage='merge' AND (project_id, number) IN (
+                SELECT project_id, number FROM page WHERE status='closed'
+            )
+            GROUP BY project_id, number
+        )
+        SELECT b.*, r.result AS merge_hint FROM page b
+        LEFT JOIN latest_merge USING (project_id, number)
+        LEFT JOIN runs r ON r.id=latest_merge.run_id AND r.result IN ('manual','waiting')
+        {order}
+        """,
         [*params, limit + 1],
     ).fetchall()
-    items = [Bug.model_validate(dict(row)) for row in rows[:limit]]
+    items = [BugListItem.model_validate(dict(row)) for row in rows[:limit]]
     next_cursor = ""
     if len(rows) > limit:
         last = items[-1]

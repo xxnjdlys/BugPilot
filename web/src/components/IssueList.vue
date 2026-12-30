@@ -1,28 +1,24 @@
 <script setup lang="ts">
 import { shallowRef, watch } from 'vue'
-import { ChevronRight } from 'lucide-vue-next'
+import { AlertTriangle, ChevronRight, Clock } from 'lucide-vue-next'
 import { RouterLink } from 'vue-router'
 import type { LocationQueryRaw } from 'vue-router'
-import type { Bug } from '../api'
+import type { BugListItem } from '../api'
 import { dateText, issueTitle, priorityLabels } from '../presentation'
 import StatusBadge from './StatusBadge.vue'
 
 const props = defineProps<{
-  issues: Bug[]
+  issues: BugListItem[]
   projectNames?: ReadonlyMap<string, string> | undefined
   detailQuery?: LocationQueryRaw | undefined
 }>()
 
-function issueKey(issue: Bug) {
+function issueKey(issue: BugListItem) {
   return `${issue.project_id}:${issue.number}`
 }
 
-function issueMeta(issue: Bug) {
-  return [issue.module, issue.reporter].filter(Boolean).join(' · ')
-}
-
 const flashing = shallowRef<ReadonlySet<string>>(new Set())
-const prevStatus = new Map<string, Bug['status']>()
+const prevStatus = new Map<string, BugListItem['status']>()
 let flashTimer: ReturnType<typeof setTimeout> | undefined
 watch(
   () => props.issues,
@@ -63,11 +59,24 @@ watch(
           <span class="mono issue-id">#{{ issue.number }}</span>
           <div class="issue-main">
             <strong>{{ issueTitle(issue.description) }}</strong>
-            <span v-if="projectNames" class="quiet small">
-              <b class="issue-project">{{ projectNames.get(issue.project_id) }}</b>
-              {{ issueMeta(issue) ? ` · ${issueMeta(issue)}` : '' }}
+            <span class="quiet small issue-meta">
+              <span v-if="issue.reporter" class="issue-reporter">{{ issue.reporter }}</span>
+              <span
+                v-if="issue.status === 'closed' && issue.merge_hint === 'manual'"
+                class="issue-merge"
+              >
+                <AlertTriangle :size="13" aria-hidden="true" />未自动合入
+              </span>
+              <span
+                v-else-if="issue.status === 'closed' && issue.merge_hint === 'waiting'"
+                class="issue-merge is-waiting"
+              >
+                <Clock :size="13" aria-hidden="true" />等待合入
+              </span>
+              <b v-if="projectNames" class="issue-project">{{
+                projectNames.get(issue.project_id)
+              }}</b>
             </span>
-            <span v-else class="quiet small">{{ issueMeta(issue) }}</span>
           </div>
           <StatusBadge :status="issue.status" />
           <span
@@ -128,13 +137,48 @@ watch(
   display: grid;
 }
 .issue-main strong,
-.issue-main span {
+.issue-reporter,
+.issue-project {
   overflow: hidden;
   white-space: nowrap;
   text-overflow: ellipsis;
 }
+.issue-meta {
+  container-type: inline-size;
+  display: flex;
+  align-items: center;
+  min-width: 0;
+  white-space: nowrap;
+}
+.issue-meta > * + *::before {
+  content: '·';
+  margin-inline: 4px;
+  color: var(--dim);
+  font-weight: 400;
+}
+.issue-merge {
+  display: inline-flex;
+  align-items: center;
+  flex: none;
+  color: var(--red-ink);
+  font-weight: 700;
+}
+.issue-merge svg {
+  margin-right: 3px;
+}
+.issue-merge.is-waiting {
+  color: var(--amber-ink);
+}
 .issue-project {
+  flex-shrink: 3;
+  min-width: 3.5em;
   color: var(--ink);
+}
+/* 留不下项目名时，避免在合入提示后只露出分隔点。 */
+@container (width < 13em) {
+  .issue-merge + .issue-project {
+    display: none;
+  }
 }
 @media (max-width: 920px) {
   .issue-grid {
