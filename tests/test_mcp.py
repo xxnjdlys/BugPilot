@@ -185,6 +185,19 @@ class McpServerTests(unittest.TestCase):
         self.assertTrue(admin_only["isError"])
         self.assertIn("403", run_err)
 
+        for name, args in (
+            (
+                "bugpilot_project_preview",
+                {"action": "refresh_qr", "platform": "wechat", "expected_run_id": 1},
+            ),
+            ("bugpilot_get_run_log", {"run_id": 1}),
+        ):
+            denied, message, _ = self.call_tool(
+                self.member_code, name, {"project_id": "P0001", **args}
+            )
+            self.assertTrue(denied["isError"])
+            self.assertIn("403", message)
+
         # Rotating member invite code immediately revokes Bearer MCP access.
         members = self.client.get("/api/projects/P0001/members").json()
         uid = next(m["id"] for m in members if not m["admin"])

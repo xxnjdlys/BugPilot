@@ -38,6 +38,15 @@ def set_grants(
         [(pid, uid) for pid in sorted(after - before)],
     )
     if removed:
+        # 仅撤销本人在该项目发起的刷新。保留旧码和冷却时间，重新授权不会复活请求。
+        conn.executemany(
+            "UPDATE wechat_runs SET qr_refreshing=0,qr_refresh_member_id=NULL,"
+            "qr_error='刷新请求已取消，成员的项目权限已撤销' "
+            "WHERE run_id IN (SELECT id FROM runs WHERE project_id=? "
+            "AND number IS NULL AND stage='wechat' AND result='ready') "
+            "AND qr_refresh_member_id=? AND qr_refreshing=1",
+            removed,
+        )
         # 已认领的任务也可能因草稿返回等待。重新授权不能恢复原确认。
         conn.executemany(
             "UPDATE merge_authorizations SET revoked=1 WHERE kind='reporter' AND run_id IN "

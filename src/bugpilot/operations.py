@@ -794,14 +794,24 @@ def project_preview_action(
     ctx: Context,
     background_tasks: BackgroundTasks,
 ) -> ProjectPreview:
-    ctx.require_admin()
+    admin = ctx.user.admin
+    if data.action != "refresh_qr" or data.platform != "wechat":
+        ctx.require_admin()
     project = ctx.require(pid)
     if os.getenv("BUGPILOT_PREVIEW_ID"):
         raise HTTPException(409, "隔离预览副本内不能操作项目预览")
-    current = preview.project_view(ctx.conn, project, admin=True)
+    current = preview.project_view(
+        ctx.conn, project, admin=admin, include_progress=True
+    )
     entry = next((p for p in current.platforms if p.platform == data.platform), None)
     if not entry or entry.run_id != data.expected_run_id:
         raise HTTPException(409, "预览运行已变化，请刷新后重试")
+    if (
+        data.action == "stop"
+        and data.expected_status is not None
+        and entry.status != data.expected_status
+    ):
+        raise HTTPException(409, "预览状态已变化，请核对后重新确认")
     rid = entry.run_id
     if entry.platform == "static":
         if data.action == "refresh_qr":
@@ -851,14 +861,15 @@ def project_preview_action(
         raise HTTPException(409, "当前没有活动的项目预览")
 
     if data.action == "refresh_qr":
-        if builder is not wechat or entry.status != "ready":
+        if builder is not wechat or entry.status != "ready" or not entry.wechat:
             raise HTTPException(409, "仅微信小程序就绪后可以刷新预览码")
-        if current.error or (entry.branch, entry.commit) != (
-            current.branch,
-            current.commit,
-        ):
+        if entry.wechat.target != "test" or entry.wechat.origin != "manual":
+            raise HTTPException(403, "项目预览仅可刷新手动生成的微信测试码")
+        if entry.source_current is not True:
             raise HTTPException(409, "主分支已变化，请重新构建小程序后出码")
-        reason = wechat.request_refresh(ctx.conn, pid, None, rid, admin=True)
+        reason = wechat.request_refresh(
+            ctx.conn, pid, None, rid, admin=admin, project_member_id=ctx.user.id
+        )
         if reason:
             raise HTTPException(409, reason)
         background_tasks.add_task(wechat.wake)
@@ -879,7 +890,7 @@ def project_preview_action(
             except PreviewError as exc:
                 raise HTTPException(409, str(exc)) from exc
             background_tasks.add_task(builder.wake)
-    return preview.project_view(ctx.conn, project, admin=True)
+    return preview.project_view(ctx.conn, project, admin=admin, include_progress=True)
 
 
 def stop_wechat(
@@ -891,7 +902,7 @@ def stop_wechat(
         "AND result IN ('queued','building','uploading','ready')",
         (db.now(), run_id),
     )
-    ctx.conn.execute("UPDATE wechat_runs SET qr_refreshing=0 WHERE run_id=?", (run_id,))
+    wechat.release_slot(ctx.conn, run_id)
     if number is None:
         return
     row = ctx.conn.execute(

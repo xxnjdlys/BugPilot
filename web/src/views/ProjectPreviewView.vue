@@ -1,11 +1,13 @@
 <script setup lang="ts">
 import {
+  ArrowLeft,
   Check,
   ChevronRight,
   Copy,
   ExternalLink,
   GitBranch,
   Globe,
+  Hammer,
   Info,
   MessageCircle,
   Package,
@@ -17,6 +19,7 @@ import {
   Smartphone,
   Square,
   TabletSmartphone,
+  Trash2,
   X,
 } from 'lucide-vue-next'
 import { computed, nextTick, onScopeDispose, shallowRef, useTemplateRef, watch } from 'vue'
@@ -46,13 +49,15 @@ type ProjectPlatform = ProjectBuildPreview['platform']
 const props = defineProps<{ project: Project }>()
 const workspace = useWorkspace()
 const previewStore = useProjectPreviewStore()
-const admin = computed(() => Boolean(workspace.user?.admin && !workspace.user.preview))
+const interactive = computed(() => Boolean(workspace.user && !workspace.user.preview))
+const admin = computed(() => interactive.value && workspace.user?.admin === true)
 const settingsTarget = computed(() => ({
   name: 'settings',
   params: { pid: props.project.id },
   hash: '#preview-settings',
 }))
 const data = shallowRef<ProjectPreview | undefined>(previewStore.get(props.project.id))
+const now = shallowRef(Date.now())
 const pending = shallowRef(!data.value)
 const showLoading = shallowRef(false)
 const error = shallowRef('')
@@ -95,12 +100,13 @@ watch(
     try {
       const result = await checked(
         api.GET('/api/projects/{pid}/preview', {
-          params: { path: { pid } },
+          params: { path: { pid }, query: { include_progress: true } },
           signal: controller.signal,
         }),
       )
       if (!active) return
       data.value = result
+      now.value = Date.now()
       error.value = ''
       previewStore.set(pid, result)
     } catch (cause) {
@@ -125,8 +131,17 @@ function reload() {
 function isReady(entry: ProjectBuildPreview) {
   return entry.status === 'ready' && entry.run_id != null
 }
+function canViewLog(entry: ProjectBuildPreview) {
+  return entry.run_id != null && interactive.value && (admin.value || entry.can_view_log === true)
+}
 const platforms = computed(() =>
-  (data.value?.platforms ?? []).filter((entry) => admin.value || isReady(entry)),
+  (data.value?.platforms ?? []).filter(
+    (entry) =>
+      admin.value ||
+      isReady(entry) ||
+      canViewLog(entry) ||
+      (interactive.value && entry.enabled && entry.wechat && entry.status === 'idle'),
+  ),
 )
 const icons = {
   static: Globe,
@@ -147,7 +162,8 @@ function platformCaption(entry: ProjectBuildPreview) {
   if (entry.platform === 'static') {
     return entry.static?.access === 'lan' ? '局域网 HTTPS · 支持手机扫码' : '仅本机 127.0.0.1 访问'
   }
-  if (entry.platform === 'wechat') return '用微信扫码打开'
+  if (entry.platform === 'wechat')
+    return entry.wechat?.placeholder ? '占位码，不可扫码' : '用微信扫码打开'
   if (entry.platform === 'android') return '扫码下载 APK 安装包'
   return '用 Safari 扫码安装 IPA'
 }
@@ -162,11 +178,14 @@ function statusText(entry: ProjectBuildPreview) {
     if (entry.enabled !== true) return '未启用'
     return '尚未构建'
   }
-  if (isReady(entry))
-    return entry.wechat?.qr_refreshing
-      ? '正在重新出码'
-      : `${platformSpecs[entry.platform].noun}已就绪`
+  if (isReady(entry)) {
+    if (entry.wechat?.qr_refreshing) return '正在刷新预览码'
+    if (entry.wechat?.qr_error) return '刷新失败，已保留旧码'
+    if (entry.wechat?.placeholder) return '占位码已生成'
+    return `${platformSpecs[entry.platform].noun}已就绪`
+  }
   if (entry.status === 'stopped') return '已停止'
+  if (entry.platform === 'wechat' && entry.status === 'uploading') return '正在生成预览码'
   if (entry.status === 'building') {
     const position = phasePosition(entry).current
     if (entry.platform !== 'wechat' && position != null && entry[entry.platform]?.step)
@@ -176,7 +195,35 @@ function statusText(entry: ProjectBuildPreview) {
   if (!entry.configured) return '尚未登记'
   if (entry.enabled !== true) return '未启用'
   if (!entry.build_ready) return entry.platform === 'wechat' ? '未登记测试构建' : '仅支持上传'
-  return entry.platform === 'wechat' ? '尚未生成' : '尚未构建'
+  return entry.platform === 'wechat' ? '尚未生成预览码' : '尚未构建'
+}
+function stopLabel(entry: ProjectBuildPreview) {
+  if (entry.status === 'queued') return '取消任务'
+  if (entry.status === 'uploading') return '停止出码'
+  if (isBuilding(entry)) return '停止构建'
+  if (entry.platform === 'static') return '停止预览'
+  return entry.platform === 'wechat' ? '移除当前预览' : '移除安装包'
+}
+function sourceCurrent(entry: ProjectBuildPreview) {
+  if (admin.value && data.value?.commit)
+    return data.value.branch === entry.branch && data.value.commit === entry.commit
+  return entry.source_current
+}
+function previewHint(entry: ProjectBuildPreview) {
+  if (isReady(entry)) {
+    if (!entry.enabled) return '该端已停用，仅可查看现有预览。'
+    if (sourceCurrent(entry) === false)
+      return admin.value ? '主分支已更新，请重新构建。' : '主分支已更新，请联系管理员重新构建。'
+    if (entry.wechat && sourceCurrent(entry) == null) return '暂时无法核对主分支，无法刷新预览码。'
+  }
+  if (entry.status === 'failed') return entry.error
+  if (
+    !admin.value &&
+    entry.platform === 'wechat' &&
+    (entry.status === 'idle' || entry.status === 'stopped')
+  )
+    return '请联系管理员生成预览码。'
+  return ''
 }
 function canStart(entry: ProjectBuildPreview) {
   return (
@@ -192,18 +239,33 @@ function canStart(entry: ProjectBuildPreview) {
     !entry.wechat?.qr_refreshing
   )
 }
-function canRefresh(entry: ProjectBuildPreview) {
+function offersRefresh(entry: ProjectBuildPreview) {
   return (
-    admin.value &&
+    interactive.value &&
     !error.value &&
     entry.platform === 'wechat' &&
     entry.enabled === true &&
-    data.value?.branch === entry.branch &&
-    data.value.commit === entry.commit &&
+    sourceCurrent(entry) === true &&
     isReady(entry) &&
     entry.wechat?.can_refresh === true &&
-    !entry.wechat.qr_refreshing
+    entry.wechat.target === 'test'
   )
+}
+const cooldown = computed(() => {
+  const wx = platforms.value.find(offersRefresh)?.wechat
+  if (!wx || wx.qr_refreshing) return 0
+  const last = Math.max(
+    Date.parse(wx.qr_generated_at ?? '') || 0,
+    Date.parse(wx.qr_refresh_requested_at ?? '') || 0,
+  )
+  return Math.max(0, Math.ceil((last + 60_000 - now.value) / 1000))
+})
+useVisibleRefresh(
+  computed(() => (cooldown.value ? 1000 : 0)),
+  () => (now.value = Date.now()),
+)
+function canRefresh(entry: ProjectBuildPreview) {
+  return offersRefresh(entry) && !entry.wechat?.qr_refreshing && cooldown.value === 0
 }
 function canStop(entry: ProjectBuildPreview) {
   return (
@@ -232,13 +294,31 @@ const selected = shallowRef<Selected | null>(null)
 const dialog = useTemplateRef<HTMLDialogElement>('details')
 const runLog = useRunLog(() => props.project.id)
 const logCopy = useCopyFeedback()
+const latest = computed(() =>
+  platforms.value.find((entry) => entry.platform === selected.value?.platform),
+)
+const selectedEntry = computed(() =>
+  latest.value?.run_id === selected.value?.runId ? latest.value : undefined,
+)
 const result = computed(() =>
-  platforms.value.find(
-    (entry) =>
-      entry.platform === selected.value?.platform &&
-      entry.run_id === selected.value.runId &&
-      isReady(entry),
-  ),
+  selectedEntry.value && isReady(selectedEntry.value) ? selectedEntry.value : undefined,
+)
+watch(
+  [
+    () => selectedEntry.value?.status,
+    () => selectedEntry.value?.wechat?.qr_refreshing,
+    () => selectedEntry.value?.wechat?.qr_refresh_requested_at,
+    () => selectedEntry.value?.wechat?.qr_generated_at,
+    () => selectedEntry.value?.wechat?.qr_error,
+  ],
+  () => {
+    const entry = selectedEntry.value
+    if (selected.value?.mode !== 'log' || !entry || !canViewLog(entry)) {
+      runLog.clear()
+    } else if (runLog.runId.value === selected.value.runId) {
+      reloadLog(selected.value.runId)
+    }
+  },
 )
 function reloadLog(runId: number) {
   logCopy.reset()
@@ -249,7 +329,7 @@ function copyRunLog() {
 }
 let detailTrigger: HTMLElement | undefined
 async function openDetails(entry: ProjectBuildPreview, mode: Selected['mode'], event?: Event) {
-  if (entry.run_id == null || (mode === 'log' && !admin.value)) return
+  if (entry.run_id == null || (mode === 'log' && !canViewLog(entry))) return
   if (!selected.value || event)
     detailTrigger = event?.currentTarget instanceof HTMLElement ? event.currentTarget : undefined
   logCopy.reset()
@@ -260,6 +340,7 @@ async function openDetails(entry: ProjectBuildPreview, mode: Selected['mode'], e
 }
 function closeDetails() {
   logCopy.reset()
+  runLog.clear()
   selected.value = null
   detailTrigger?.focus({ preventScroll: true })
   detailTrigger = undefined
@@ -284,15 +365,19 @@ interface Choice {
   branch: string
   commit: string
   label: string
+  placeholder: boolean
 }
 const choice = shallowRef<Choice | null>(null)
+watch([() => workspace.user?.id, admin, () => props.project.id], () => {
+  if (selected.value?.mode === 'log') closeDetails()
+  choice.value = null
+})
 function forgetPreview(pid: string) {
   previewStore.invalidate(pid)
   data.value = undefined
   actionError.value = ''
   choice.value = null
   closeDetails()
-  runLog.clear()
 }
 function allowed(action: ProjectPreviewAction['action'], entry: ProjectBuildPreview) {
   return action === 'start'
@@ -309,12 +394,13 @@ function isCurrent(snapshot: Choice) {
     allowed(body.action, entry) &&
     (entry.run_id ?? null) === body.expected_run_id &&
     entry.status === status &&
+    Boolean(entry.wechat?.placeholder) === snapshot.placeholder &&
     (body.action !== 'start' ||
       (data.value?.branch === snapshot.branch && data.value.commit === body.expected_commit))
   )
 }
 async function submit(snapshot: Choice) {
-  if (busy.value || !admin.value) return
+  if (busy.value || !interactive.value) return
   if (!isCurrent(snapshot)) {
     choice.value = null
     actionError.value = '预览状态或主分支提交已更新，请核对后再试。'
@@ -336,6 +422,7 @@ async function submit(snapshot: Choice) {
     )
     if (current()) {
       data.value = updated
+      now.value = Date.now()
       previewStore.set(pid, updated)
     }
   } catch (cause) {
@@ -358,16 +445,19 @@ function choose(action: ProjectPreviewAction['action'], entry: ProjectBuildPrevi
       action,
       expected_run_id: entry.run_id ?? null,
       ...(action === 'start' ? { expected_commit: commit } : {}),
+      ...(action === 'stop' && entry.status ? { expected_status: entry.status } : {}),
     },
     status: entry.status,
     branch,
     commit,
     label,
+    placeholder: Boolean(entry.wechat?.placeholder),
   }
   actionError.value = ''
   if (action === 'start' && entry.platform !== 'wechat' && !isReady(entry)) void submit(snapshot)
   else {
-    dialog.value?.close()
+    // 刷码期间保留原图和弹窗；同一运行的生成时间更新后自动换图。
+    if (action !== 'refresh_qr') dialog.value?.close()
     choice.value = snapshot
   }
 }
@@ -396,7 +486,7 @@ function choose(action: ProjectPreviewAction['action'], entry: ProjectBuildPrevi
     <p v-if="admin && data?.error" class="preview-notice inline-error small" role="alert">
       {{ data.error }}
     </p>
-    <p v-if="admin && actionError" class="preview-notice inline-error small" role="alert">
+    <p v-if="actionError && !selected" class="preview-notice inline-error small" role="alert">
       {{ actionError }}
     </p>
     <template v-if="data && !error">
@@ -411,7 +501,9 @@ function choose(action: ProjectPreviewAction['action'], entry: ProjectBuildPrevi
             <component :is="icons[entry.platform]" :size="21" />
             <div>
               <h3>{{ platformName(entry.platform) }}</h3>
-              <p class="quiet small preview-caption">{{ platformCaption(entry) }}</p>
+              <p v-if="isReady(entry)" class="quiet small preview-caption">
+                {{ platformCaption(entry) }}
+              </p>
             </div>
           </div>
           <div class="preview-status" aria-live="polite">
@@ -421,7 +513,7 @@ function choose(action: ProjectPreviewAction['action'], entry: ProjectBuildPrevi
                 :class="
                   entry.status === 'queued' || entry.wechat?.qr_refreshing
                     ? 'c'
-                    : buildStatusTone(entry.status ?? 'idle')
+                    : buildStatusTone(entry.wechat?.qr_error ? 'failed' : (entry.status ?? 'idle'))
                 "
                 aria-hidden="true"
               ></i>
@@ -439,27 +531,36 @@ function choose(action: ProjectPreviewAction['action'], entry: ProjectBuildPrevi
                 :title="entry.commit"
                 >{{ entry.branch }} · {{ entry.commit.slice(0, 7) }}</code
               >
-              <span v-if="admin && data.commit && isReady(entry)">（不是当前提交）</span>
-              <span v-else-if="admin && data.commit && entry.status === 'stopped'">
+              <span v-if="admin && data.commit && entry.status === 'stopped'">
                 主分支已变化，请重新构建。
               </span>
             </p>
-            <p v-if="admin && entry.status === 'failed' && entry.error" class="inline-error small">
-              {{ entry.error }}
+            <p
+              v-if="previewHint(entry)"
+              class="small"
+              :class="entry.status === 'failed' ? 'inline-error' : 'quiet'"
+            >
+              {{ previewHint(entry) }}
             </p>
           </div>
           <div class="preview-controls">
             <template v-if="isReady(entry)">
               <button
-                v-if="entry.platform === 'wechat' ? canRefresh(entry) : canStart(entry)"
+                v-if="entry.platform === 'wechat' ? admin && offersRefresh(entry) : canStart(entry)"
                 type="button"
                 class="button button-secondary square-control preview-aux-control"
-                :aria-label="`${platformName(entry.platform)}：${entry.platform === 'wechat' ? '重新出码' : '重新构建'}`"
-                :title="entry.platform === 'wechat' ? '重新出码' : '重新构建'"
-                :disabled="busy"
+                :aria-label="`${platformName(entry.platform)}：${entry.platform === 'wechat' ? '刷新预览码' : '重新构建'}`"
+                :title="
+                  entry.platform === 'wechat'
+                    ? cooldown
+                      ? `${cooldown} 秒后可再次刷新`
+                      : '刷新预览码'
+                    : '重新构建'
+                "
+                :disabled="busy || (entry.platform === 'wechat' && !canRefresh(entry))"
                 @click="
                   entry.platform === 'wechat'
-                    ? choose('refresh_qr', entry, '重新出码')
+                    ? choose('refresh_qr', entry, '刷新预览码')
                     : choose('start', entry, '重新构建')
                 "
               >
@@ -490,14 +591,15 @@ function choose(action: ProjectPreviewAction['action'], entry: ProjectBuildPrevi
                 }}
               </button>
             </template>
-            <template v-else-if="admin">
+            <template v-else>
               <button
                 v-if="
-                  entry.run_id != null &&
+                  canViewLog(entry) &&
                   (isBuilding(entry) || entry.status === 'failed' || entry.status === 'stopped')
                 "
                 type="button"
-                class="text-button preview-aux-control"
+                class="text-button"
+                :class="admin ? 'preview-aux-control' : 'preview-main-control'"
                 aria-haspopup="dialog"
                 @click="openDetails(entry, 'log', $event)"
               >
@@ -508,9 +610,9 @@ function choose(action: ProjectPreviewAction['action'], entry: ProjectBuildPrevi
                 type="button"
                 class="button button-secondary preview-main-control"
                 :disabled="busy"
-                @click="choose('stop', entry, '停止')"
+                @click="choose('stop', entry, stopLabel(entry))"
               >
-                <Square :size="15" /> 停止
+                <Square :size="15" /> {{ stopLabel(entry) }}
               </button>
               <button
                 v-else-if="canStart(entry)"
@@ -538,7 +640,7 @@ function choose(action: ProjectPreviewAction['action'], entry: ProjectBuildPrevi
                 {{ entry.status === 'failed' ? '重试' : startLabels[entry.platform] }}
               </button>
               <RouterLink
-                v-else-if="!entry.configured || !entry.enabled || !entry.build_ready"
+                v-else-if="admin && (!entry.configured || !entry.enabled || !entry.build_ready)"
                 :to="settingsTarget"
                 class="button button-secondary preview-main-control"
               >
@@ -586,7 +688,7 @@ function choose(action: ProjectPreviewAction['action'], entry: ProjectBuildPrevi
       <div>
         <h2 id="project-preview-detail-title">
           {{ platformName(selected.platform) }} ·
-          {{ selected.mode === 'log' ? '构建日志' : '主分支预览' }}
+          {{ selected.mode === 'log' ? (admin ? '构建日志' : '脱敏日志') : '主分支预览' }}
         </h2>
         <p class="quiet small">
           运行 #{{ selected.runId }}
@@ -609,7 +711,9 @@ function choose(action: ProjectPreviewAction['action'], entry: ProjectBuildPrevi
       </button>
     </header>
     <div class="inset stack">
-      <template v-if="selected.mode === 'log' && admin">
+      <p v-if="actionError" class="inline-error small" role="alert">{{ actionError }}</p>
+      <template v-if="selected.mode === 'log' && selectedEntry && canViewLog(selectedEntry)">
+        <p v-if="!admin" class="quiet small">仅显示运行阶段和结果，已隐藏构建命令及原始输出。</p>
         <AsyncState
           v-if="(runLog.pending.value || runLog.error.value) && runLog.text.value === null"
           :pending="runLog.pending.value"
@@ -649,8 +753,17 @@ function choose(action: ProjectPreviewAction['action'], entry: ProjectBuildPrevi
             </div>
           </div>
         </template>
+        <button
+          v-if="result?.platform === 'wechat'"
+          type="button"
+          class="text-button back-to-qr"
+          @click="openDetails(result, 'result')"
+        >
+          <ArrowLeft :size="15" /> 查看预览码
+        </button>
       </template>
-      <template v-else-if="result && workspace.user && !error">
+      <template v-else-if="selected.mode === 'result' && result && workspace.user && !error">
+        <p v-if="previewHint(result)" class="notice notice-warn small">{{ previewHint(result) }}</p>
         <ProjectPreviewArtifact
           :key="`${workspace.user.id}:${project.id}:${selected.runId}`"
           :pid="project.id"
@@ -658,45 +771,78 @@ function choose(action: ProjectPreviewAction['action'], entry: ProjectBuildPrevi
           :run-id="selected.runId"
           :user="workspace.user"
         />
-        <div v-if="admin" class="inline-actions result-controls">
-          <button type="button" class="text-button" @click="openDetails(result, 'log')">
+        <p v-if="cooldown && offersRefresh(result)" class="quiet small">
+          {{ cooldown }} 秒后可再次刷新预览码
+        </p>
+        <div
+          v-if="admin || canViewLog(result) || offersRefresh(result)"
+          class="inline-actions result-controls"
+        >
+          <button
+            v-if="canViewLog(result)"
+            type="button"
+            class="text-button"
+            @click="openDetails(result, 'log')"
+          >
             <ScrollText :size="15" /> 查看日志
+          </button>
+          <button
+            v-if="offersRefresh(result)"
+            type="button"
+            class="text-button"
+            :disabled="busy || !canRefresh(result)"
+            @click="choose('refresh_qr', result, '刷新预览码')"
+          >
+            <RefreshCw :size="15" /> {{ result.wechat?.qr_refreshing ? '刷新中…' : '刷新预览码' }}
           </button>
           <button
             v-if="result.platform === 'wechat' && canStart(result)"
             type="button"
             class="text-button"
             :disabled="busy"
-            @click="choose('start', result, '重新生成预览码')"
+            @click="choose('start', result, '重新构建')"
           >
-            <RefreshCw :size="15" /> 重新生成预览码
+            <Hammer :size="15" /> 重新构建
           </button>
           <button
             v-if="canStop(result)"
             type="button"
-            class="text-button"
+            class="text-button remove-preview"
             :disabled="busy"
-            @click="choose('stop', result, '停止')"
+            @click="choose('stop', result, stopLabel(result))"
           >
-            <Square :size="15" />
-            {{ result.platform === 'static' ? '停止预览' : '停止并移除' }}
+            <Square v-if="result.platform === 'static'" :size="15" />
+            <Trash2 v-else :size="15" />
+            {{ stopLabel(result) }}
           </button>
         </div>
+      </template>
+      <p v-else-if="latest?.status === 'stopped'" class="quiet" role="status">
+        当前预览已停止。{{ previewHint(latest) }}
+      </p>
+      <template v-else-if="latest?.run_id && latest.run_id !== selected.runId">
+        <p class="quiet" role="status">
+          该预览已被替换。最新运行 #{{ latest.run_id }} · {{ statusText(latest) }}
+        </p>
+        <button
+          v-if="isReady(latest)"
+          class="button button-primary"
+          type="button"
+          @click="openDetails(latest, 'result')"
+        >
+          {{ latest.platform === 'wechat' ? '查看最新预览码' : '查看最新预览' }}
+        </button>
       </template>
       <p v-else class="quiet" role="status">该预览已变化或暂不可用，请关闭后查看最新结果。</p>
     </div>
   </dialog>
 
   <ConfirmDialog
-    v-if="choice && admin"
+    v-if="choice && (admin || choice.body.action === 'refresh_qr')"
     :open="true"
     :title="`${choice.label}？`"
     :subject="`${platformName(choice.body.platform)}${choice.commit ? ` · ${choice.branch} · ${choice.commit.slice(0, 7)}` : ''}`"
-    :confirm-label="
-      choice.body.platform === 'wechat' && choice.body.action !== 'stop'
-        ? '确认出码'
-        : `确认${choice.label}`
-    "
+    :confirm-label="choice.body.action === 'refresh_qr' ? '确认刷新' : `确认${choice.label}`"
     pending-label="正在提交…"
     :pending="busy"
     :danger="choice.body.action === 'stop'"
@@ -705,16 +851,38 @@ function choose(action: ProjectPreviewAction['action'], entry: ProjectBuildPrevi
     @confirm="submit(choice)"
   >
     <template v-if="choice.body.action === 'stop'">
-      <p v-if="choice.body.platform === 'static'">
+      <p v-if="choice.status === 'queued'">取消后，本次任务将退出队列。</p>
+      <p v-else-if="choice.status !== 'ready'">
+        本次任务将停止，不再提供新的预览。
+        <template v-if="choice.body.platform === 'wechat' && !choice.placeholder"
+          >已发往微信的请求无法撤回。</template
+        >
+      </p>
+      <p v-else-if="choice.body.platform === 'static'">
         停止会关闭当前运行的网页静态预览服务，预览链接与二维码将立即失效。
       </p>
-      <p v-else>停止仅影响这个端；若产物已就绪，将移除产物及对应的安装链接。</p>
+      <template v-else-if="choice.body.platform === 'wechat'">
+        <p>移除后，所有项目成员都无法再从 BugPilot 查看此预览码。如需再次预览，请重新构建。</p>
+        <p v-if="!choice.placeholder" class="quiet small">已保存的二维码仍可能有效。</p>
+      </template>
+      <p v-else>
+        移除后，所有项目成员都无法再下载这个安装包，相关安装链接也会失效。已下载的文件无法收回。
+      </p>
     </template>
     <template v-else>
       <p v-if="choice.status === 'ready' && choice.body.action === 'start'">
         重新构建会替换这个端现有的预览。
       </p>
-      <p v-if="choice.body.platform === 'wechat'" class="notice notice-warn">
+      <p v-if="choice.body.action === 'refresh_qr'">
+        使用同一构建包更新所有成员看到的预览码。刷新失败会保留旧码，60 秒内无法再次刷新。
+      </p>
+      <p v-if="choice.placeholder && choice.status === 'ready'" class="notice notice-warn">
+        本次只生成占位码，不会上传至微信，无法扫码打开小程序。
+      </p>
+      <p v-else-if="choice.body.action === 'refresh_qr'" class="notice notice-warn">
+        刷新会将现有测试包再次发送至微信，发送后无法撤回。
+      </p>
+      <p v-else-if="choice.body.platform === 'wechat'" class="notice notice-warn">
         仅生成测试构建。出码会将构建包发送至微信，发送后无法撤回。
       </p>
     </template>
@@ -929,6 +1097,13 @@ function choose(action: ProjectPreviewAction['action'], entry: ProjectBuildPrevi
   border-top: 1px solid var(--line-soft);
   padding-top: 12px;
 }
+.text-button.remove-preview:not(:disabled) {
+  color: var(--danger);
+  margin-left: auto;
+}
+.back-to-qr {
+  justify-self: start;
+}
 @media (max-width: 600px) {
   .project-preview .panel-head,
   .preview-row,
@@ -988,6 +1163,24 @@ function choose(action: ProjectPreviewAction['action'], entry: ProjectBuildPrevi
   }
 }
 @media (max-width: 470px) {
+  .preview-dialog .panel-head {
+    flex-wrap: nowrap;
+    align-items: flex-start;
+    overflow-wrap: anywhere;
+  }
+  .preview-dialog .panel-head h2 {
+    font-size: 17px;
+  }
+  .result-controls {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 4px 8px;
+  }
+  .result-controls .text-button {
+    width: 100%;
+    min-height: 44px;
+    justify-content: flex-start;
+  }
   .log-action-buttons {
     width: 100%;
   }

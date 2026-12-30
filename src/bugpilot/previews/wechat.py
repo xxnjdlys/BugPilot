@@ -354,7 +354,8 @@ def _allocate_robot(
 def _run_row(conn, run_id: int) -> dict | None:
     """The run with everything the executor needs; `fix` is attached from commits."""
     row = conn.execute(
-        "SELECT r.*, w.target, w.origin, w.appid, w.manifest_sha256, w.robot FROM runs r "
+        "SELECT r.*, w.target, w.origin, w.appid, w.manifest_sha256, w.robot, "
+        "w.qr_refresh_requested_at FROM runs r "
         "JOIN wechat_runs w ON w.run_id=r.id WHERE r.id=?",
         (run_id,),
     ).fetchone()
@@ -879,7 +880,7 @@ def _lock(*, run_id: int = 0):
             fcntl.flock(handle, fcntl.LOCK_UN)
 
 
-def _write_lock(handle, run_id: int, child: int = 0) -> None:
+def _write_lock(handle, run_id: int, child: int = 0, *, requested_at: str = "") -> None:
     handle.seek(0)
     handle.truncate()
     handle.write(
@@ -889,6 +890,7 @@ def _write_lock(handle, run_id: int, child: int = 0) -> None:
                 "start": shared.process_identity(os.getpid()),
                 "run": run_id,
                 "child": child,
+                "qr_refresh_requested_at": requested_at,
             }
         )
     )
@@ -903,11 +905,14 @@ def _lock_state() -> dict:
     return value if isinstance(value, dict) else {}
 
 
-def _lock_update(run_id: int, child: int = 0) -> None:
+def _lock_update(run_id: int, child: int = 0, *, requested_at: str = "") -> None:
     """Only the process that owns the lock rewrites its record."""
-    if _lock_state().get("pid") == os.getpid():
+    state = _lock_state()
+    if state.get("pid") == os.getpid():
+        if run_id and run_id == state.get("run") and not requested_at:
+            requested_at = state.get("qr_refresh_requested_at", "")
         with (_root() / "lock").open("a") as handle:
-            _write_lock(handle, run_id, child)
+            _write_lock(handle, run_id, child, requested_at=requested_at)
 
 
 def executor_running(run_id: int | None = None) -> bool:
@@ -969,7 +974,7 @@ def tick() -> bool:
 def recover(conn, previous: dict) -> None:
     """With the lock held and no executor alive: leftover building/uploading runs failed,
     dangling refreshes are reset. A queued run or a refresh request is not evidence of a
-    crash: a refresh only dangled when the dead executor's record names that run."""
+    crash: a refresh only dangled when the dead executor's record names that request."""
     reason = "执行器中断，本轮未完成；请新建运行重试"
     for row in conn.execute(
         "SELECT project_id, number, id FROM runs WHERE stage='wechat' "
@@ -987,13 +992,19 @@ def recover(conn, previous: dict) -> None:
             f"微信预览 #{row['id']} {reason}",
         )
     for row in conn.execute(
-        "SELECT r.project_id, r.number, w.run_id FROM wechat_runs w JOIN runs r "
+        "SELECT r.project_id, r.number, w.run_id, w.qr_refresh_requested_at FROM wechat_runs w JOIN runs r "
         "ON r.id=w.run_id WHERE w.qr_refreshing=1 AND r.result='ready'"
     ).fetchall():
         if previous.get("run") != row["run_id"] or previous.get("pid") == os.getpid():
             continue
+        # 旧版锁只记录运行编号。新版锁必须匹配到同一次刷新。
+        if (
+            "qr_refresh_requested_at" in previous
+            and previous["qr_refresh_requested_at"] != row["qr_refresh_requested_at"]
+        ):
+            continue
         conn.execute(
-            "UPDATE wechat_runs SET qr_refreshing=0, qr_error=? WHERE run_id=?",
+            "UPDATE wechat_runs SET qr_refreshing=0, qr_refresh_member_id=NULL, qr_error=? WHERE run_id=?",
             ("重新出码中断，可稍后重试", row["run_id"]),
         )
         _issue_event(
@@ -1087,7 +1098,7 @@ def _remove(run: Path) -> None:
 
 def release_slot(conn, run_id: int) -> None:
     conn.execute(
-        "UPDATE wechat_runs SET qr_refreshing=0 WHERE run_id=? AND qr_refreshing=1",
+        "UPDATE wechat_runs SET qr_refreshing=0, qr_refresh_member_id=NULL WHERE run_id=? AND qr_refreshing=1",
         (run_id,),
     )
 
@@ -1266,11 +1277,17 @@ def view(conn, pid: str, number: int | None, *, admin: bool) -> WechatPreview | 
 
 
 def request_refresh(
-    conn, pid: str, number: int | None, run_id: int, *, admin: bool
+    conn,
+    pid: str,
+    number: int | None,
+    run_id: int,
+    *,
+    admin: bool,
+    project_member_id: int | None = None,
 ) -> str:
     """Queue an asynchronous refresh; returns the reason when the request is refused."""
     row = conn.execute(
-        "SELECT r.result, w.target, w.qr_refreshing, w.qr_generated_at, "
+        "SELECT r.result, w.target, w.origin, w.qr_refreshing, w.qr_generated_at, "
         "w.qr_refresh_requested_at FROM runs r JOIN wechat_runs w ON w.run_id=r.id "
         "WHERE r.id=? AND r.project_id=? AND r.number IS ? AND r.stage='wechat'",
         (run_id, pid, number),
@@ -1288,7 +1305,17 @@ def request_refresh(
     if number is not None and (not bug or bug["status"] != "retest"):
         return "只有待复测的预览可以重新出码"
     if number is None and not admin:
-        return "仅管理员可刷新项目预览"
+        if project_member_id is None:
+            return "仅管理员可刷新项目预览"
+        if (
+            row["origin"] != "manual"
+            or row["target"] != "test"
+            or not conn.execute(
+                "SELECT 1 FROM members WHERE project_id=? AND user_id=?",
+                (pid, project_member_id),
+            ).fetchone()
+        ):
+            return "无权刷新此项目预览"
     if not cfg or not cfg["enabled"]:
         return "项目已停用微信预览，不能继续刷码"
     if row["target"] == "prod" and not admin:
@@ -1298,11 +1325,27 @@ def request_refresh(
     if not _cooldown_over(row["qr_generated_at"], row["qr_refresh_requested_at"]):
         return "距离上次出码或请求不足 60 秒，请稍候"
     changed = conn.execute(
-        "UPDATE wechat_runs SET qr_refreshing=1, qr_refresh_requested_at=?, qr_error='' "
+        "UPDATE wechat_runs SET qr_refreshing=1, qr_refresh_requested_at=?, "
+        "qr_refresh_member_id=?, qr_error='' "
         "WHERE run_id=? AND qr_refreshing=0",
-        (db.now(), run_id),
+        (db.now(), project_member_id if number is None and not admin else None, run_id),
     ).rowcount
     return "" if changed else "正在重新出码，请稍候"
+
+
+def _require_refresh(conn, row: dict) -> None:
+    """同一运行能反复刷码，按请求时间区分前后两次，外发及换图前复核成员权限。"""
+    pending = conn.execute(
+        "SELECT 1 FROM wechat_runs w JOIN runs r ON r.id=w.run_id "
+        "WHERE w.run_id=? AND r.result='ready' AND w.qr_refreshing=1 "
+        "AND w.qr_refresh_requested_at=? AND (w.qr_refresh_member_id IS NULL OR EXISTS ("
+        "SELECT 1 FROM members m WHERE m.project_id=r.project_id AND m.user_id=w.qr_refresh_member_id))",
+        (row["id"], row["qr_refresh_requested_at"]),
+    ).fetchone()
+    if not pending or _unauthorized(conn, row["id"]):
+        raise Cancelled("授权已撤销或运行已变化")
+    if not _source_current(conn, row):
+        raise Cancelled("项目主分支或头提交已变化")
 
 
 def _cooldown_over(generated: str, requested: str) -> bool:
@@ -1346,7 +1389,8 @@ def cancel_pending(
         stopped.append(row["id"])
     if origin is None:
         conn.execute(
-            "UPDATE wechat_runs SET qr_refreshing=0, qr_error=? WHERE qr_refreshing=1 AND run_id IN ("
+            "UPDATE wechat_runs SET qr_refreshing=0, qr_refresh_member_id=NULL, qr_error=? "
+            "WHERE qr_refreshing=1 AND run_id IN ("
             "SELECT id FROM runs WHERE project_id=? AND stage='wechat' AND result='ready')",
             (reason, pid),
         )
@@ -2213,9 +2257,21 @@ class Executor(shared.BuildExecutor):
                 else f"\n== 出码（miniprogram-ci）{robot} ==\n"
             ).encode()
         )
+
+        def check_refresh() -> None:
+            if row.get("result") == "ready" and row["number"] is None:
+                with db.connect() as conn:
+                    _require_refresh(conn, row)
+
+        def started(pid: int) -> None:
+            _lock_update(row["id"], pid)
+            # 启动子进程和写锁均可能耗时，在通过 stdin 交付参数前再核对一次。
+            check_refresh()
+
         tmp_fd = os.open(tmp, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
         try:
             try:
+                check_refresh()
                 code, _ = shared.run_logged(
                     argv,
                     cwd=tmp,
@@ -2226,7 +2282,7 @@ class Executor(shared.BuildExecutor):
                     cancel=self.cancelled,
                     pulse=self.pulse,
                     stdin=stdin,
-                    on_start=lambda pid: _lock_update(row["id"], pid),
+                    on_start=started,
                 )
             except Cancelled as exc:
                 raise Cancelled(f"出码{exc}") from None
@@ -2302,7 +2358,7 @@ class Executor(shared.BuildExecutor):
             row = _run_row(conn, run_id)
         if row is None or row["result"] != "ready":
             return
-        _lock_update(run_id)
+        _lock_update(run_id, requested_at=row["qr_refresh_requested_at"])
         self.run_id, self.allowed = run_id, ("ready",)
         run = run_dir(row["project_id"], run_id)
         try:
@@ -2311,7 +2367,11 @@ class Executor(shared.BuildExecutor):
                 try:
                     self._refresh(row, run, log)
                 except Cancelled as exc:
-                    self._refresh_error(run_id, f"重新出码{exc}，旧二维码保留")
+                    self._refresh_error(
+                        run_id,
+                        f"重新出码{exc}，旧二维码保留",
+                        row["qr_refresh_requested_at"],
+                    )
                 except (
                     PreviewError,
                     repair.RepairError,
@@ -2319,7 +2379,11 @@ class Executor(shared.BuildExecutor):
                     sqlite3.Error,
                     ValueError,
                 ) as exc:
-                    self._refresh_error(run_id, f"{_reason(exc)}，旧二维码保留")
+                    self._refresh_error(
+                        run_id,
+                        f"{_reason(exc)}，旧二维码保留",
+                        row["qr_refresh_requested_at"],
+                    )
                 finally:
                     shutil.rmtree(run / "tmp", ignore_errors=True)
         finally:
@@ -2333,14 +2397,7 @@ class Executor(shared.BuildExecutor):
         _repo(row, git_home)
         _verify_manifest(run / "dist", row["manifest_sha256"])
         with db.connect() as conn:
-            pending = conn.execute(
-                "SELECT 1 FROM wechat_runs WHERE run_id=? AND qr_refreshing=1",
-                (row["id"],),
-            ).fetchone()
-            if not pending or _unauthorized(conn, row["id"]):
-                raise Cancelled("授权已撤销或运行已变化")
-            if not _source_current(conn, row):
-                raise Cancelled("项目主分支或头提交已变化")
+            _require_refresh(conn, row)
             _, pool = _config_robots(config(conn, row["project_id"]))
             robot = _allocate_robot(
                 conn, row["appid"], pool, row["id"], preferred=int(row["robot"])
@@ -2349,15 +2406,12 @@ class Executor(shared.BuildExecutor):
         shutil.rmtree(run / "tmp")
         with db.connect(write=True) as conn:
             # 持写事务核对授权与请求；迟到的结果既不能改数据库，也不能换掉旧码。
-            if (
-                _unauthorized(conn, row["id"])
-                or not _source_current(conn, row)
-                or not conn.execute(
-                    "UPDATE wechat_runs SET robot=?, qr_generated_at=?, qr_count=qr_count+1, "
-                    "qr_refreshing=0, qr_error='' WHERE run_id=? AND qr_refreshing=1",
-                    (robot, db.now(), row["id"]),
-                ).rowcount
-            ):
+            _require_refresh(conn, row)
+            if not conn.execute(
+                "UPDATE wechat_runs SET robot=?, qr_generated_at=?, qr_count=qr_count+1, "
+                "qr_refreshing=0, qr_refresh_member_id=NULL, qr_error='' WHERE run_id=? AND qr_refreshing=1",
+                (robot, db.now(), row["id"]),
+            ).rowcount:
                 raise Cancelled("授权已撤销或运行已变化")
             _replace_qr(run, png)
             should_wake = _issue_notification(
@@ -2373,14 +2427,14 @@ class Executor(shared.BuildExecutor):
         if should_wake:
             notify.wake()
 
-    def _refresh_error(self, run_id: int, reason: str) -> None:
+    def _refresh_error(self, run_id: int, reason: str, requested_at: str = "") -> None:
         """失败保留原就绪状态和旧码，只写脱敏原因。"""
         should_wake = False
         with db.connect(write=True) as conn:
             changed = conn.execute(
-                "UPDATE wechat_runs SET qr_refreshing=0, qr_error=? "
-                "WHERE run_id=? AND qr_refreshing=1",
-                (reason[:300], run_id),
+                "UPDATE wechat_runs SET qr_refreshing=0, qr_refresh_member_id=NULL, qr_error=? "
+                "WHERE run_id=? AND qr_refreshing=1 AND qr_refresh_requested_at=?",
+                (reason[:300], run_id, requested_at),
             ).rowcount
             if changed:
                 row = conn.execute(

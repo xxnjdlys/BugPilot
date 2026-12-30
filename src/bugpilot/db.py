@@ -174,6 +174,8 @@ CREATE TABLE IF NOT EXISTS wechat_runs (
     robot INTEGER NOT NULL DEFAULT 0 CHECK(robot BETWEEN 0 AND 30),
     manifest_sha256 TEXT NOT NULL DEFAULT '' CHECK(length(manifest_sha256) IN (0,64)),
     qr_generated_at TEXT NOT NULL DEFAULT '', qr_refresh_requested_at TEXT NOT NULL DEFAULT '',
+    -- 只在项目成员的刷新请求待处理时记录。旧版项目请求均由管理员发起。
+    qr_refresh_member_id INTEGER,
     qr_count INTEGER NOT NULL DEFAULT 0 CHECK(qr_count>=0),
     qr_refreshing INTEGER NOT NULL DEFAULT 0 CHECK(qr_refreshing IN (0,1)),
     qr_error TEXT NOT NULL DEFAULT ''
@@ -807,6 +809,10 @@ def setup(*, upgrade: Callable[[], None] | None = None) -> None:
             run_cols = {
                 row[1] for row in conn.execute("PRAGMA table_info(wechat_runs)")
             }
+            if "qr_refresh_member_id" not in run_cols:
+                conn.execute(
+                    "ALTER TABLE wechat_runs ADD COLUMN qr_refresh_member_id INTEGER"
+                )
             if (
                 has_slot_index
                 or has_slot_rows

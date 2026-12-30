@@ -979,8 +979,10 @@ def transition(
 
 
 @router.get("/projects/{pid}/preview")
-def project_preview(pid: str, ctx: ReadCtx) -> ProjectPreview:
-    return project_views.project_preview(pid, ctx)
+def project_preview(
+    pid: str, ctx: ReadCtx, include_progress: bool = False
+) -> ProjectPreview:
+    return project_views.project_preview(pid, ctx, include_progress=include_progress)
 
 
 @router.post("/projects/{pid}/preview")
@@ -1021,9 +1023,8 @@ def _wechat_qr(ctx: Context, pid: str, number: int | None, run_id: int) -> Respo
 
 @router.get("/projects/{pid}/runs/{run_id}/log")
 def run_log(pid: str, run_id: int, ctx: ReadCtx) -> dict[str, str | None]:
-    """The scrubbed tail of one WeChat, Android, iOS or static preview run's build log,
-    for admins only. Repair logs stay on the Mac (`bugpilot log`). None means the
-    executor has not written anything yet."""
+    """Admins get a scrubbed preview log tail. Members get a summary of a visible
+    current project preview only. Repair logs stay on the Mac."""
     return project_views.run_log(pid, run_id, ctx)
 
 

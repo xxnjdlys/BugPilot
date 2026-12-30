@@ -887,9 +887,8 @@ export interface paths {
         };
         /**
          * Run Log
-         * @description The scrubbed tail of one WeChat, Android, iOS or static preview run's build log,
-         *     for admins only. Repair logs stay on the Mac (`bugpilot log`). None means the
-         *     executor has not written anything yet.
+         * @description Admins get a scrubbed preview log tail. Members get a summary of a visible
+         *     current project preview only. Repair logs stay on the Mac.
          */
         get: operations["run_log_api_projects__pid__runs__run_id__log_get"];
         put?: never;
@@ -2199,6 +2198,11 @@ export interface components {
             branch: string;
             /** Build Ready */
             build_ready: boolean;
+            /**
+             * Can View Log
+             * @default false
+             */
+            can_view_log?: boolean;
             /** Commit */
             commit: string;
             /** Configured */
@@ -2226,6 +2230,8 @@ export interface components {
             reserved?: boolean;
             /** Run Id */
             run_id?: number | null;
+            /** Source Current */
+            source_current?: boolean | null;
             static?: components["schemas"]["StaticProjectPreview"] | null;
             /**
              * Status
@@ -2260,6 +2266,8 @@ export interface components {
             expected_commit?: string;
             /** Expected Run Id */
             expected_run_id: number | null;
+            /** Expected Status */
+            expected_status?: ("idle" | "queued" | "building" | "uploading" | "ready" | "failed" | "stopped") | null;
             /**
              * Platform
              * @enum {string}
@@ -4391,7 +4399,9 @@ export interface operations {
     };
     project_preview_api_projects__pid__preview_get: {
         parameters: {
-            query?: never;
+            query?: {
+                include_progress?: boolean;
+            };
             header?: never;
             path: {
                 pid: string;

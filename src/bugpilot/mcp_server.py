@@ -678,6 +678,8 @@ def _execute_tool(
                             parsed.project_id, ctx
                         ).model_dump()
                     )
+                # 成员在网页确认的微信外发权限不授予外部助手。
+                ctx.require_admin()
                 if parsed.platform is None:
                     return _tool_output(
                         "启动、停止或刷新主分支项目预览时必须指定 `platform`（static / wechat / android / ios）。",
@@ -718,6 +720,7 @@ def _execute_tool(
                 )
 
             if isinstance(parsed, GetRunLogArgs):
+                ctx.require_admin()
                 log_res = project_views.run_log(parsed.project_id, parsed.run_id, ctx)
                 text = log_res.get("text")
                 if isinstance(text, str):

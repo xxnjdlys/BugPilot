@@ -1056,6 +1056,181 @@ class ApiTest(unittest.TestCase):
                 self.admin.post(url, json={**start, "action": "stop"}).status_code, 409
             )
 
+    def test_project_preview_cancel_does_not_remove_newly_ready_artifact(self):
+        _, head = self.preview_project()
+        url = "/api/projects/A/preview"
+        start = dict(
+            action="start",
+            platform="wechat",
+            expected_run_id=None,
+            expected_commit=head,
+        )
+        entry = self.admin.post(url, json=start).json()["platforms"][0]
+        self.assertEqual(entry["status"], "queued")
+        rid = entry["run_id"]
+        stop = dict(
+            action="stop",
+            platform="wechat",
+            expected_run_id=rid,
+            expected_status=entry["status"],
+        )
+        with db.connect(write=True) as conn:
+            conn.execute("UPDATE runs SET result='ready' WHERE id=?", (rid,))
+        with patch("bugpilot.api.wechat.stop") as stop_worker:
+            self.assertEqual(self.user.post(url, json=stop).status_code, 403)
+            self.assertEqual(self.admin.post(url, json=stop).status_code, 409)
+            stop_worker.assert_not_called()
+            ready = self.user.get(url).json()["platforms"][0]
+            self.assertEqual((ready["run_id"], ready["status"]), (rid, "ready"))
+            stop["expected_status"] = ready["status"]
+            stopped = self.admin.post(url, json=stop).json()["platforms"][0]
+            self.assertEqual(stopped["status"], "stopped")
+            stop_worker.assert_called_once_with(rid)
+
+    def test_member_project_preview_progress_and_scoped_log(self):
+        from bugpilot import runlog
+
+        _, head = self.preview_project()
+        url = "/api/projects/A/preview"
+        progress = url + "?include_progress=true"
+        initial = self.user.get(progress).json()
+        self.assertEqual(
+            (initial["branch"], initial["commit"], initial["error"]), ("", "", "")
+        )
+        self.assertEqual(initial["platforms"][0]["status"], "idle")
+        start = dict(
+            action="start",
+            platform="wechat",
+            expected_run_id=None,
+            expected_commit=head,
+        )
+        rid = self.admin.post(url, json=start).json()["platforms"][0]["run_id"]
+        log_url = f"/api/projects/A/runs/{rid}/log"
+        log = runlog.log_path("wechat", rid)
+        log.parent.mkdir(parents=True, exist_ok=True)
+        log.write_text(
+            "== 依赖安装 ==\n/private/hidden/project\npassword=hidden\n"
+            "== 断网编译 ==\n== 内部脚本 hidden ==\n"
+        )
+        with db.connect(write=True) as conn:
+            conn.execute(
+                "UPDATE wechat_runs SET qr_error='网络失败' WHERE run_id=?", (rid,)
+            )
+        for status in ("queued", "building", "uploading", "failed", "stopped"):
+            with db.connect(write=True) as conn:
+                conn.execute(
+                    "UPDATE runs SET result=?,error='hidden' WHERE id=?", (status, rid)
+                )
+            response = self.user.get(progress)
+            entry = response.json()["platforms"][0]
+            self.assertEqual((entry["run_id"], entry["status"]), (rid, status))
+            self.assertTrue(entry["can_view_log"])
+            self.assertFalse(entry["wechat"]["can_refresh"])
+            self.assertNotIn("hidden", response.text)
+            self.assertNotIn("wx1234567890abcdef", response.text)
+        text = self.user.get(log_url).json()["text"]
+        self.assertIn("依赖安装", text)
+        self.assertIn("断网编译", text)
+        self.assertIn("已停止", text)
+        self.assertNotIn("已保留旧码", text)
+        self.assertEqual(
+            self.admin.get(url).json()["platforms"][0]["wechat"]["qr_error"], ""
+        )
+        self.assertNotIn("hidden", text)
+        self.assertIn("/private/hidden/project", self.admin.get(log_url).json()["text"])
+        self.assertEqual(self.user.get(log_url.replace("/A/", "/B/")).status_code, 404)
+        with patch.dict(os.environ, BUGPILOT_PREVIEW_ID="copy"):
+            self.assertEqual(self.user.get(progress).json()["platforms"], [])
+            self.assertEqual(self.user.get(log_url).status_code, 403)
+        self.assertEqual(
+            self.admin.post(url, json={**start, "expected_run_id": rid}).status_code,
+            200,
+        )
+        self.assertEqual(self.user.get(log_url).status_code, 403)
+
+    def test_member_can_only_refresh_current_project_test_qr(self):
+        _, head = self.preview_project()
+        url = "/api/projects/A/preview"
+        progress = url + "?include_progress=true"
+        start = dict(
+            action="start",
+            platform="wechat",
+            expected_run_id=None,
+            expected_commit=head,
+        )
+        rid = self.admin.post(url, json=start).json()["platforms"][0]["run_id"]
+        refresh = dict(action="refresh_qr", platform="wechat", expected_run_id=rid)
+        with db.connect(write=True) as conn:
+            conn.execute("UPDATE runs SET result='ready' WHERE id=?", (rid,))
+            conn.execute(
+                "UPDATE wechat_runs SET qr_generated_at=?, qr_error='private path' WHERE run_id=?",
+                (db.now(), rid),
+            )
+        entry = self.user.get(progress).json()["platforms"][0]
+        self.assertTrue(entry["source_current"])
+        self.assertTrue(entry["wechat"]["can_refresh"])
+        self.assertNotIn("private path", entry["wechat"]["qr_error"])
+        for action in ("start", "stop"):
+            self.assertEqual(
+                self.user.post(url, json={**refresh, "action": action}).status_code, 403
+            )
+        for key in ("static", "ios", "android"):
+            self.assertEqual(
+                self.user.post(url, json={**refresh, "platform": key}).status_code, 403
+            )
+        self.assertEqual(
+            self.user.post(url.replace("/A/", "/B/"), json=refresh).status_code, 404
+        )
+        self.assertEqual(
+            self.user.post(
+                url, json={**refresh, "expected_run_id": rid + 1}
+            ).status_code,
+            409,
+        )
+        self.assertIn("不足 60 秒", self.user.post(url, json=refresh).json()["detail"])
+        with db.connect(write=True) as conn:
+            conn.execute(
+                "UPDATE wechat_runs SET qr_generated_at='2025-01-01T00:00:00+00:00', target='prod'"
+            )
+        self.assertFalse(
+            self.user.get(progress).json()["platforms"][0]["wechat"]["can_refresh"]
+        )
+        self.assertEqual(self.user.post(url, json=refresh).status_code, 403)
+        with db.connect(write=True) as conn:
+            conn.execute("UPDATE wechat_runs SET target='test'")
+            conn.execute("UPDATE wechat_configs SET enabled=0")
+        self.assertFalse(
+            self.user.get(progress).json()["platforms"][0]["wechat"]["can_refresh"]
+        )
+        self.assertEqual(self.user.post(url, json=refresh).status_code, 409)
+        with db.connect(write=True) as conn:
+            conn.execute("UPDATE wechat_configs SET enabled=1")
+            conn.execute(
+                "UPDATE projects SET repos=json_set(repos,'$[0].branch','draft') WHERE id='A'"
+            )
+        stale = self.user.get(progress).json()["platforms"][0]
+        self.assertFalse(stale["source_current"])
+        self.assertFalse(stale["wechat"]["can_refresh"])
+        self.assertEqual(self.user.post(url, json=refresh).status_code, 409)
+        with db.connect(write=True) as conn:
+            conn.execute(
+                "UPDATE projects SET repos=json_set(repos,'$[0].branch','main') WHERE id='A'"
+            )
+        with patch.dict(os.environ, BUGPILOT_PREVIEW_ID="copy"):
+            self.assertEqual(self.user.post(url, json=refresh).status_code, 409)
+        with patch("bugpilot.api.wechat.wake") as wake:
+            response = self.user.post(url, json=refresh)
+            self.assertEqual(response.status_code, 200, response.text)
+            self.assertEqual(
+                (response.json()["branch"], response.json()["commit"]), ("", "")
+            )
+            self.assertNotIn("wx1234567890abcdef", response.text)
+            updated = response.json()["platforms"][0]
+            self.assertEqual((updated["run_id"], updated["status"]), (rid, "ready"))
+            self.assertTrue(updated["wechat"]["qr_refreshing"])
+            self.assertEqual(self.user.post(url, json=refresh).status_code, 409)
+            wake.assert_called_once_with()
+
     def test_repo_changes_bind_consent_branch_and_auto_merge(self):
         url = "/api/projects/A"
         body = {"repo_paths": ["/test/A", "/test/B"]}

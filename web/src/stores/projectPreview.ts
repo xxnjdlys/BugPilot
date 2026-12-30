@@ -42,7 +42,7 @@ export const useProjectPreviewStore = defineStore('projectPreview', () => {
     if (existing) return existing
     const task = checked(
       api.GET('/api/projects/{pid}/preview', {
-        params: { path: { pid } },
+        params: { path: { pid }, query: { include_progress: true } },
         signal: AbortSignal.timeout(15_000),
       }),
     )

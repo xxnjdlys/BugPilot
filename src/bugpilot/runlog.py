@@ -20,6 +20,7 @@ import time
 
 from . import db
 from .cli_ui import Option, RUN_RESULT_META, RUN_STAGE_LABELS, UI
+from .models import ProjectBuildPreview
 
 _TOOL_LIMIT = 160
 _TEXT_LIMIT = 200
@@ -114,6 +115,51 @@ def tail(stage: str, run_id: int, limit: int = _TAIL_BYTES) -> str | None:
     return "\n".join(
         safe_line(line) for line in data.decode("utf-8", "replace").split("\n")
     )
+
+
+def project_summary(row, entry: ProjectBuildPreview) -> str:
+    """只摘录固定阶段名。即使已过滤凭据，也不向成员转发任意脚本输出。"""
+    steps = {
+        "依赖安装",
+        "断网编译",
+        "受控联网编译",
+        "构建安装包",
+        "编译与导出安装包",
+        "Flutter 依赖安装",
+        "CocoaPods 依赖安装",
+        "直接复制静态文件完成",
+    }
+    lines = [f"提交任务  {_format_time(row['started_at'])} UTC"]
+    log = tail(row["stage"], row["id"]) or ""
+    for line in log.splitlines():
+        if line.startswith("== ") and line.endswith(" ==") and line[3:-3] in steps:
+            lines.append(line[3:-3])
+        elif line.startswith("== 重新出码 微信预览 #"):
+            lines.append("刷新预览码")
+        elif line.startswith("== 出码（"):
+            lines.append("生成预览码")
+        elif line.startswith(("== 编译构建（", "== 执行脚本 ")):
+            lines.append("构建静态网页")
+    status = {
+        "queued": "排队中",
+        "building": "构建中",
+        "uploading": "正在生成预览码",
+        "ready": "已就绪",
+        "failed": "构建失败",
+        "stopped": "已停止",
+    }.get(entry.status, "尚未构建")
+    finished = row["finished_at"]
+    lines.append(f"{status}  {_format_time(finished)} UTC" if finished else status)
+    if entry.error:
+        lines.append(entry.error)
+    wx = entry.wechat
+    if wx and wx.qr_generated_at:
+        lines.append(f"最近出码  {_format_time(wx.qr_generated_at)} UTC")
+    if wx and wx.qr_refreshing:
+        lines.append("正在刷新预览码")
+    elif wx and wx.qr_error:
+        lines.append(f"刷新失败，已保留旧码。{wx.qr_error}")
+    return "\n".join(lines)
 
 
 def _short(text, limit):

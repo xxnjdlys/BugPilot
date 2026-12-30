@@ -696,6 +696,9 @@ class ProjectBuildPreview(BaseModel):
     commit: str
     configured: bool
     build_ready: bool
+    # 成员只需知道产物是否仍匹配主分支，不返回当前分支头或仓库诊断。
+    source_current: bool | None = None
+    can_view_log: bool = False
 
 
 class ProjectPreview(BaseModel):
@@ -709,6 +712,7 @@ class ProjectPreviewAction(Input):
     action: Literal["start", "stop", "refresh_qr"]
     platform: ProjectPlatform
     expected_run_id: int | None = Field(strict=True, gt=0)
+    expected_status: BuildStatus | None = None
     expected_commit: str = Field(default="", pattern=r"^[0-9a-f]{40}([0-9a-f]{24})?$")
 
 

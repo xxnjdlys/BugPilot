@@ -15,6 +15,7 @@ const props = defineProps<{
   /** 放大后二维码下方的提示 */
   hint?: string
   unavailableText?: string | undefined
+  retryable?: boolean
 }>()
 const dialogId = useId()
 const dialog = useTemplateRef<HTMLDialogElement>('dialog')
@@ -68,6 +69,14 @@ function openQr() {
     </figure>
     <p v-else class="inline-error qr-unavailable small" role="status">
       {{ unavailableText ?? '二维码暂不可用，请刷新问题详情。' }}
+      <button
+        v-if="retryable && failed && src"
+        type="button"
+        class="button qr-link"
+        @click="failed = false"
+      >
+        重新加载图片
+      </button>
     </p>
     <dialog
       ref="dialog"

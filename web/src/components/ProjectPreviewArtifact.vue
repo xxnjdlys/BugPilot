@@ -5,7 +5,7 @@ import { api, checked, errorText } from '../api'
 import type { InstallLink, ProjectBuildPreview, User } from '../api'
 import { platformLabel } from '../buildPlatforms'
 import { requestInstallLink, safePackageDownloadUrl } from '../installLink'
-import { copyText, formatSize } from '../presentation'
+import { copyText, dateText, formatSize } from '../presentation'
 import LanCertDialog from './LanCertDialog.vue'
 import QrFigure from './QrFigure.vue'
 import WechatPreviewQr from './WechatPreviewQr.vue'
@@ -151,24 +151,29 @@ async function installOta() {
     <LanCertDialog v-if="staticInfo.access === 'lan' && !user.preview" ref="certificate" />
   </div>
   <div v-else-if="entry.platform === 'wechat' && entry.wechat" class="stack">
-    <p v-if="entry.wechat.placeholder" class="notice notice-warn small">
-      占位二维码：未上传微信，不可扫码。
-    </p>
     <WechatPreviewQr
       :url="entry.wechat.qr_url ?? ''"
       :run-id="runId"
       :generated-at="entry.wechat.qr_generated_at ?? ''"
       :placeholder="entry.wechat.placeholder ?? false"
-      unavailable-text="二维码暂不可用，请稍后重试。"
+      unavailable-text="预览码图片加载失败。"
+      retryable
     />
-    <p v-if="!entry.wechat.placeholder" class="quiet small">
-      请使用有开发版权限的微信账号扫码；二维码有效期以微信为准。
+    <div class="quiet small">
+      <p v-if="entry.wechat.qr_generated_at">
+        生成时间
+        <time class="mono" :datetime="entry.wechat.qr_generated_at">{{
+          dateText(entry.wechat.qr_generated_at, true)
+        }}</time>
+      </p>
+      <p v-if="entry.wechat.placeholder">未上传至微信，仅用于本地测试。</p>
+      <p v-else>请使用有开发版权限的微信账号扫码。有效期以微信为准。</p>
+    </div>
+    <p v-if="entry.wechat.qr_refreshing" class="notice small" role="status">
+      正在刷新预览码，暂时显示旧码。新码生成后会自动替换。
     </p>
-    <p v-if="entry.wechat.qr_refreshing" class="quiet small" role="status">
-      正在重新出码，暂时保留旧码。
-    </p>
-    <p v-else-if="entry.wechat.qr_error && user.admin && !user.preview" class="inline-error small">
-      {{ entry.wechat.qr_error }} 旧码仍可查看。
+    <p v-else-if="entry.wechat.qr_error" class="inline-error small" role="alert">
+      刷新失败，已保留旧码。{{ entry.wechat.qr_error }}
     </p>
   </div>
   <div v-else-if="pkg" class="stack">

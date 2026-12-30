@@ -9,6 +9,7 @@ const props = defineProps<{
   generatedAt: string
   placeholder?: boolean
   unavailableText?: string
+  retryable?: boolean
 }>()
 // 占位出码时图注与替代文本直接说明不可扫码，避免被当成可用预览码。
 const caption = computed(() => (props.placeholder ? '占位二维码，不可扫码' : '用微信扫一扫'))
@@ -26,6 +27,7 @@ const alt = computed(() =>
     :filename="`微信预览-${runId}.png`"
     title="微信预览二维码"
     :unavailable-text="unavailableText"
+    :retryable="retryable"
   >
     <template #subject
       >微信预览 <span class="mono">#{{ runId }}</span></template

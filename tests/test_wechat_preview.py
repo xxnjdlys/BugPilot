@@ -1120,11 +1120,13 @@ class ExecutorTest(WechatCase):
                 "SELECT robot, robots FROM wechat_configs WHERE project_id='P0002'"
             ).fetchone()
             legacy_run = conn.execute(
-                "SELECT ready_slot, robot FROM wechat_runs WHERE run_id=?", (rid,)
+                "SELECT ready_slot, robot, qr_refresh_member_id FROM wechat_runs WHERE run_id=?",
+                (rid,),
             ).fetchone()
         self.assertEqual((p1["robot"], p1["robots"]), (30, "1-30"))
         self.assertEqual((p2["robot"], p2["robots"]), (7, "7"))
         self.assertEqual((legacy_run["ready_slot"], legacy_run["robot"]), (0, 0))
+        self.assertIsNone(legacy_run["qr_refresh_member_id"])
 
     def test_failures_are_classified_clean_up_and_leave_the_issue_modified(self):
         self.enable()
@@ -1714,6 +1716,142 @@ class ProjectRunTest(WechatCase):
         for (argv, cwd), command in zip(calls, ("ci", "run"), strict=True):
             self.assertEqual(cwd.name, "client")
             self.assertEqual(argv[2:5], ["--prefix", str(cwd), command])
+
+    def test_member_refreshes_shared_test_qr_without_creating_a_build_or_issue_event(
+        self,
+    ):
+        run_id = self.queue_project()
+        url = f"/api/projects/{PID}/preview"
+        with self.no_issue_effects():
+            self.execute()
+            self.backdate(run_id)
+            response = self.member.post(
+                url,
+                json=dict(
+                    action="refresh_qr", platform="wechat", expected_run_id=run_id
+                ),
+            )
+            self.assertEqual(response.status_code, 200, response.text)
+            self.assertTrue(response.json()["platforms"][0]["wechat"]["qr_refreshing"])
+            self.execute()
+        entry = self.member.get(url + "?include_progress=true").json()["platforms"][0]
+        self.assertEqual((entry["run_id"], entry["status"]), (run_id, "ready"))
+        self.assertEqual(entry["wechat"]["qr_count"], 2)
+        self.assertFalse(entry["wechat"]["qr_refreshing"])
+        self.assertEqual(self.member.get(entry["wechat"]["qr_url"]).status_code, 200)
+        summary = self.member.get(f"/api/projects/{PID}/runs/{run_id}/log").json()[
+            "text"
+        ]
+        self.assertIn("刷新预览码", summary)
+        self.assertNotIn("robot", summary)
+        self.assertNotIn(str(self.root), summary)
+
+    def test_project_refresh_revocation_cancels_only_the_requester(self):
+        run_id = self.queue_project()
+        self.execute()
+        self.backdate(run_id)
+        url = f"/api/projects/{PID}/preview"
+        body = dict(action="refresh_qr", platform="wechat", expected_run_id=run_id)
+        uid = self.member.get("/api/me").json()["id"]
+        self.assertEqual(self.member.post(url, json=body).status_code, 200)
+        with db.connect(write=True) as conn:
+            projects.set_grants(conn, uid, {PID}, set())
+            projects.set_grants(conn, uid, set(), {PID})
+        self.assertEqual(self.member.post(url, json=body).status_code, 401)
+        self.assertFalse(self.state(run_id)[1]["qr_refreshing"])
+        with patch.object(Executor, "_code") as code:
+            self.execute()
+        code.assert_not_called()
+        self.assertEqual(self.state(run_id)[1]["qr_count"], 1)
+        self.backdate(run_id)
+        self.assertEqual(self.client.post(url, json=body).status_code, 200)
+        self.assertEqual(
+            self.client.delete(f"/api/team/members/{uid}").status_code, 200
+        )
+        self.execute()
+        self.assertEqual(self.state(run_id)[1]["qr_count"], 2)
+
+    def test_project_refresh_rechecks_membership_just_before_sending(self):
+        run_id = self.queue_project()
+        self.execute()
+        self.backdate(run_id)
+        uid = self.member.get("/api/me").json()["id"]
+        url = f"/api/projects/{PID}"
+        body = dict(action="refresh_qr", platform="wechat", expected_run_id=run_id)
+        self.assertEqual(self.member.post(url + "/preview", json=body).status_code, 200)
+        prepare = Executor._code_command
+
+        def revoke(executor, *args):
+            command = prepare(executor, *args)
+            self.assertEqual(
+                self.client.delete(f"{url}/members/{uid}").status_code, 200
+            )
+            return command
+
+        with (
+            patch.object(Executor, "_code_command", revoke),
+            patch.object(shared, "run_logged", return_value=(1, 0)) as send,
+        ):
+            self.execute()
+        send.assert_not_called()
+        self.assertEqual(self.state(run_id)[1]["qr_count"], 1)
+
+    def test_revoked_refresh_cannot_replace_or_cancel_a_new_request(self):
+        run_id = self.queue_project()
+        self.execute()
+        self.backdate(run_id)
+        old = wechat.read_qr(PID, run_id)
+        uid = self.member.get("/api/me").json()["id"]
+        url = f"/api/projects/{PID}/preview"
+        body = dict(action="refresh_qr", platform="wechat", expected_run_id=run_id)
+        self.assertEqual(self.member.post(url, json=body).status_code, 200)
+        interrupted = {}
+
+        def replace(*args):
+            wechat._lock_update(run_id, 12345)
+            interrupted.update(wechat._lock_state(), pid=999999)
+            self.assertEqual(
+                self.client.delete(f"/api/team/members/{uid}").status_code, 200
+            )
+            self.backdate(run_id)
+            self.assertEqual(self.client.post(url, json=body).status_code, 200)
+            return self.image("PNG", width=32)
+
+        with wechat._lock(), patch.object(Executor, "_code", side_effect=replace):
+            Executor().refresh(run_id)
+        extra = self.state(run_id)[1]
+        self.assertEqual(
+            (extra["qr_refreshing"], extra["qr_error"], extra["qr_count"]), (1, "", 1)
+        )
+        # 崩溃恢复看到旧请求的锁记录时，也不能清掉同一运行的新请求。
+        self.assertEqual(interrupted["run"], run_id)
+        with db.connect(write=True) as conn:
+            wechat.recover(conn, interrupted)
+        self.assertTrue(self.state(run_id)[1]["qr_refreshing"])
+        self.assertEqual(wechat.read_qr(PID, run_id), old)
+        self.execute()
+        self.assertEqual(self.state(run_id)[1]["qr_count"], 2)
+
+    def test_project_refresh_revoked_before_child_receives_input(self):
+        run_id = self.queue_project()
+        self.execute()
+        self.backdate(run_id)
+        uid = self.member.get("/api/me").json()["id"]
+        url = f"/api/projects/{PID}"
+        body = dict(action="refresh_qr", platform="wechat", expected_run_id=run_id)
+        self.assertEqual(self.member.post(url + "/preview", json=body).status_code, 200)
+
+        def launch(*args, on_start, **kwargs):
+            self.assertEqual(
+                self.client.delete(f"{url}/members/{uid}").status_code, 200
+            )
+            on_start(12345)
+            self.fail("撤权后不能继续向出码子进程交付参数")
+
+        with patch.object(shared, "run_logged", side_effect=launch) as send:
+            self.execute()
+        send.assert_called_once()
+        self.assertEqual(self.state(run_id)[1]["qr_count"], 1)
 
     def test_project_test_run_ready_view_refresh_failure_and_stop(self):
         run_id = self.queue_project()

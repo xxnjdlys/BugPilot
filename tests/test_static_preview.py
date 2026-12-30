@@ -1260,6 +1260,11 @@ class StaticPreviewTest(unittest.TestCase):
                             member_lan.platforms[0].static.qr_url,
                             f"/api/projects/P0002/runs/{run_id}/preview/qr.png",
                         )
+                        progress = preview.project_view(
+                            conn, p2_row, admin=False, include_progress=True
+                        )
+                        self.assertTrue(progress.platforms[0].can_view_log)
+                        self.assertEqual(progress.platforms[0].static.dist, "")
                     preview._save(
                         preview._root(),
                         status="ready",
@@ -1274,6 +1279,12 @@ class StaticPreviewTest(unittest.TestCase):
                         member_local = preview.project_view(conn, p2_row, admin=False)
                         admin_local = preview.project_view(conn, p2_row, admin=True)
                         self.assertEqual(member_local.platforms, [])
+                        self.assertEqual(
+                            preview.project_view(
+                                conn, p2_row, admin=False, include_progress=True
+                            ).platforms,
+                            [],
+                        )
                         self.assertEqual(
                             admin_local.platforms[0].static.url,
                             "http://127.0.0.1:19444",

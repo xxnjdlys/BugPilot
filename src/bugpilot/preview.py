@@ -1198,6 +1198,13 @@ def _project_static_entry(
     qr_url = ""
     if row:
         raw_result = row["result"]
+        if not admin:
+            # 不能因后续改成局域网配方而公开旧的本机运行。
+            access = (
+                "lan"
+                if row["summary"].startswith(_STATIC_LAN_QUEUE_LABEL)
+                else "loopback"
+            )
         if raw_result == "starting":
             status = "building"
             if row["summary"] and row["summary"].startswith(_STATIC_LAN_QUEUE_LABEL):
@@ -1286,22 +1293,49 @@ def recommended_previews(repos: list[Repo]) -> list[str]:
     return candidates
 
 
-def project_view(conn, project: sqlite3.Row, *, admin: bool) -> ProjectPreview:
-    """Current baseline and independent runs. Members see only offered artifacts."""
+def _member_preview_error(reason: str) -> str:
+    """只返回已知分类，构建命令、路径和异常原文留给管理员。"""
+    if not reason:
+        return ""
+    for key, label in (
+        ("项目权限已撤销", "刷新请求已取消"),
+        ("主分支", "主分支已变化或暂时无法核对"),
+        ("依赖安装", "依赖安装失败"),
+        ("编译", "编译失败"),
+        ("包体超过微信限制", "包体超过微信限制"),
+        ("网络失败", "连接微信失败，请稍后重试"),
+        ("微信侧 IP 白名单", "微信拒绝了出码请求，请联系管理员"),
+        ("私钥", "微信出码配置异常，请联系管理员"),
+        ("超时", "运行超时，请稍后重试"),
+    ):
+        if key in reason:
+            return label
+    return "请联系管理员检查构建日志"
+
+
+def project_view(
+    conn, project: sqlite3.Row, *, admin: bool, include_progress: bool = False
+) -> ProjectPreview:
+    """成员默认只读就绪产物。项目预览页面另取可共享端的进度和操作权限。"""
     pid = project["id"]
     repos = json.loads(project["repos"])
     view = ProjectPreview(branch="", commit="", error="", platforms=[])
     if os.getenv("BUGPILOT_PREVIEW_ID"):
         view.error = "隔离预览副本不提供项目预览"
         return view
-    if admin:
+    head = None
+    if admin or include_progress:
         try:
             repo = shared.project_head(repos)
-            view.branch, view.commit = repo.branch, repo.base
+            head = (repo.branch, repo.base)
+            if admin:
+                view.branch, view.commit = head
         except PreviewError as exc:
-            view.error = str(exc)
+            if admin:
+                view.error = str(exc)
         except OSError:
-            view.error = "无法读取主分支，请检查本机仓库"
+            if admin:
+                view.error = "无法读取主分支，请检查本机仓库"
     entries = {
         entry.platform: entry
         for entry in _platform_views(
@@ -1320,12 +1354,28 @@ def project_view(conn, project: sqlite3.Row, *, admin: bool) -> ProjectPreview:
             configured_keys.add("static")
         show = configured_keys | recommended
     else:
-        show = {key for key, entry in entries.items() if entry.status == "ready"}
+        show = {
+            key
+            for key, item in entries.items()
+            if item.status == "ready"
+            or (
+                include_progress
+                and item.enabled
+                and not item.reserved
+                and (key == "wechat" or item.run_id is not None)
+            )
+        }
         if (
-            static_entry.status == "ready"
-            and static_entry.static is not None
+            static_entry.static is not None
             and static_entry.static.access == "lan"
-            and bool(static_entry.static.url)
+            and (
+                (static_entry.status == "ready" and static_entry.static.url)
+                or (
+                    include_progress
+                    and static_entry.enabled
+                    and static_entry.run_id is not None
+                )
+            )
         ):
             show.add("static")
     if "static" in show:
@@ -1352,6 +1402,36 @@ def project_view(conn, project: sqlite3.Row, *, admin: bool) -> ProjectPreview:
                 commit=_fix_oid(json.loads(run["commits"])) if run else "",
             )
         )
+    for item in view.platforms:
+        if item.run_id is not None:
+            item.can_view_log = admin or include_progress
+            if head:
+                item.source_current = (item.branch, item.commit) == head
+        if item.wechat and item.status != "ready":
+            item.wechat.qr_error = ""
+        if admin:
+            continue
+        if item.status != "ready":
+            item.branch = item.commit = ""
+        item.error = (
+            _member_preview_error(item.error) if item.status == "failed" else ""
+        )
+        if item.static:
+            item.static.dist = ""
+        if item.wechat:
+            wx = item.wechat
+            wx.appid = ""
+            wx.robot = 0
+            wx.targets = [wx.target]
+            wx.qr_error = _member_preview_error(wx.qr_error)
+            wx.can_refresh = (
+                include_progress
+                and item.enabled
+                and item.status == "ready"
+                and item.source_current is True
+                and wx.target == "test"
+                and wx.origin == "manual"
+            )
     return view
 
 

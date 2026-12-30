@@ -144,20 +144,34 @@ def detail(pid: str, number: int, ctx: Context) -> Detail:
     )
 
 
-def project_preview(pid: str, ctx: Context) -> ProjectPreview:
-    return preview.project_view(ctx.conn, ctx.require(pid), admin=ctx.user.admin)
+def project_preview(
+    pid: str, ctx: Context, *, include_progress: bool = False
+) -> ProjectPreview:
+    return preview.project_view(
+        ctx.conn,
+        ctx.require(pid),
+        admin=ctx.user.admin,
+        include_progress=include_progress,
+    )
 
 
 def run_log(pid: str, run_id: int, ctx: Context) -> dict[str, str | None]:
-    """The scrubbed tail of one WeChat, Android, iOS or static preview run's build log,
-    for admins only. Repair logs stay on the Mac (`bugpilot log`). None means the
-    executor has not written anything yet."""
-    ctx.require_admin()
-    ctx.require(pid)
+    """Only the current shared project run can supply a member's log summary."""
+    project = ctx.require(pid)
     row = ctx.conn.execute(
-        "SELECT stage FROM runs WHERE id=? AND project_id=? AND stage IN ('wechat','build','preview')",
+        "SELECT id,stage,number,started_at,finished_at FROM runs WHERE id=? AND project_id=? "
+        "AND stage IN ('wechat','build','preview')",
         (run_id, pid),
     ).fetchone()
+    if not ctx.user.admin:
+        if row and row["number"] is None:
+            current = preview.project_view(
+                ctx.conn, project, admin=False, include_progress=True
+            )
+            for item in current.platforms:
+                if item.run_id == run_id and item.can_view_log:
+                    return {"text": runlog.project_summary(row, item)}
+        raise HTTPException(403, "只能查看当前项目预览的脱敏日志")
     if not row:
         raise HTTPException(404, "运行不存在或没有可查看的日志")
     return {"text": runlog.tail(row["stage"], run_id)}

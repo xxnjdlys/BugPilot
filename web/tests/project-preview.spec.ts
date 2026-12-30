@@ -36,6 +36,7 @@ const wechat = platform('wechat', {
   run_id: 12,
   wechat: { can_refresh: true, qr_url: wechatQr, target: 'test' },
 })
+const sharedWechat = { ...wechat, can_view_log: true, source_current: true }
 const android = platform('android', {
   status: 'ready',
   run_id: 13,
@@ -114,7 +115,7 @@ describe('项目预览', () => {
     )
   })
 
-  it('成员只看就绪的端和各自产物来源，不显示项目级写入口或日志', async () => {
+  it('未返回进度和日志权限时，成员只看就绪产物，不显示项目级写入口或日志', async () => {
     vi.spyOn(api, 'GET').mockResolvedValue(
       ok({
         ...preview(
@@ -135,8 +136,273 @@ describe('项目预览', () => {
     await view.get('.preview-controls button').trigger('click')
     expect(view.get('.preview-dialog').text()).toContain('运行 #13')
     expect(view.get('.preview-dialog a[download]').attributes('href')).toBe(apk)
-    expect(view.text()).not.toMatch(/查看日志|停止并移除|重新构建/)
+    expect(view.text()).not.toMatch(/查看日志|停止并移除|重新构建|移除安装包|刷新预览码/)
     expect(post).not.toHaveBeenCalled()
+  })
+
+  it('成员看到微信各阶段和日志入口，只有管理员能启动、停止和重建', async () => {
+    let state = platform('wechat', { wechat: { target: 'test' } })
+    const get = vi.spyOn(api, 'GET').mockImplementation(() => Promise.resolve(ok(preview(state))))
+    const { view } = await setup(reporter)
+    expect(get).toHaveBeenCalledWith(
+      '/api/projects/{pid}/preview',
+      expect.objectContaining({
+        params: { path: { pid: project.id }, query: { include_progress: true } },
+      }),
+    )
+    expect(view.text()).toContain('尚未生成预览码')
+    expect(view.text()).toContain('请联系管理员')
+    expect(view.find('.preview-controls button').exists()).toBe(false)
+    for (const [status, label] of [
+      ['queued', '排队中'],
+      ['building', '构建中'],
+      ['uploading', '正在生成预览码'],
+      ['failed', '生成失败'],
+      ['stopped', '已停止'],
+    ] as const) {
+      state = {
+        ...state,
+        status,
+        can_view_log: true,
+        run_id: 12,
+        error: status === 'failed' ? '编译失败' : '',
+      }
+      visibility('visible')
+      await flushPromises()
+      expect(view.get('.preview-status').text()).toContain(label)
+      expect(view.get('.preview-controls').text()).toBe('查看日志')
+      expect(view.find('.preview-controls a').exists()).toBe(false)
+      if (status === 'failed') expect(view.text()).toContain('编译失败')
+    }
+  })
+
+  it('成员可重载图片、查看脱敏日志并确认刷新，保持同一弹窗，冷却结束再允许刷新', async () => {
+    vi.useFakeTimers()
+    const stamp = new Date(Date.now() - 120_000).toISOString()
+    let state = { ...sharedWechat, wechat: { ...wechat.wechat, qr_generated_at: stamp } }
+    vi.spyOn(api, 'GET').mockImplementation((endpoint) =>
+      Promise.resolve(
+        endpoint === '/api/projects/{pid}/runs/{run_id}/log'
+          ? ok({ text: '依赖安装\n已就绪' })
+          : ok({ ...preview(state), branch: '', commit: '' }),
+      ),
+    )
+    const post = vi.spyOn(api, 'POST').mockImplementation(() => {
+      state = {
+        ...state,
+        wechat: {
+          ...state.wechat,
+          qr_refreshing: true,
+          qr_refresh_requested_at: new Date().toISOString(),
+        },
+      }
+      return Promise.resolve(ok(preview(state)))
+    })
+    const { view } = await setup(reporter)
+    await view.get('.preview-main-control').trigger('click')
+    const dialog = view.get('.preview-dialog')
+    expect(dialog.get('time').attributes('datetime')).toBe(stamp)
+    expect(dialog.findAll('.result-controls button').map((b) => b.text())).toEqual([
+      '查看日志',
+      '刷新预览码',
+    ])
+    await dialog.get('.qr-image').trigger('error')
+    expect(dialog.text()).toContain('预览码图片加载失败')
+    await dialog.get('.qr-unavailable button').trigger('click')
+    expect(dialog.get('.qr-image').attributes('src')).toContain(wechatQr)
+    await dialog.get('.result-controls button').trigger('click')
+    await flushPromises()
+    expect(dialog.text()).toContain('脱敏日志')
+    expect(dialog.get('pre').text()).toContain('依赖安装')
+    await dialog.get('.back-to-qr').trigger('click')
+    const refresh = () => dialog.get('.result-controls button:last-child')
+    await refresh().trigger('click')
+    expect(view.get('.confirm-dialog').text()).toContain('发送后无法撤回')
+    expect(view.get('.confirm-dialog').text()).toContain('同一构建包')
+    expect(post).not.toHaveBeenCalled()
+    await view.get('.confirm-dialog form').trigger('submit')
+    await flushPromises()
+    expect(post).toHaveBeenCalledExactlyOnceWith(
+      '/api/projects/{pid}/preview',
+      expect.objectContaining({
+        body: { action: 'refresh_qr', platform: 'wechat', expected_run_id: 12 },
+      }),
+    )
+    expect(dialog.text()).toContain('暂时显示旧码')
+    expect(refresh().attributes('disabled')).toBeDefined()
+    state = {
+      ...state,
+      wechat: { ...state.wechat, qr_refreshing: false, qr_error: '连接微信失败' },
+    }
+    await vi.advanceTimersByTimeAsync(2500)
+    expect(dialog.text()).toContain('刷新失败，已保留旧码')
+    expect(dialog.text()).toContain('连接微信失败')
+    expect(dialog.text()).toContain('秒后可再次刷新')
+    expect(refresh().attributes('disabled')).toBeDefined()
+    expect(dialog.get('time').attributes('datetime')).toBe(stamp)
+    await vi.advanceTimersByTimeAsync(58_000)
+    expect(refresh().attributes('disabled')).toBeUndefined()
+    const updated = new Date().toISOString()
+    state = { ...state, wechat: { ...state.wechat, qr_error: '', qr_generated_at: updated } }
+    visibility('visible')
+    await flushPromises()
+    expect(dialog.get('time').attributes('datetime')).toBe(updated)
+    expect(decodeURIComponent(dialog.get('.qr-image').attributes('src') ?? '')).toContain(updated)
+    expect(refresh().attributes('disabled')).toBeDefined()
+    expect(dialog.text()).not.toContain('刷新失败')
+  })
+
+  it('成员确认期间主分支变化时阻止外发，保留旧码并引导联系管理员', async () => {
+    let state = sharedWechat
+    vi.spyOn(api, 'GET').mockImplementation(() => Promise.resolve(ok(preview(state))))
+    const post = vi.spyOn(api, 'POST')
+    const { view } = await setup(reporter)
+    await view.get('.preview-main-control').trigger('click')
+    await view.get('.result-controls button:last-child').trigger('click')
+    state = { ...state, source_current: false }
+    visibility('visible')
+    await flushPromises()
+    await view.get('.confirm-dialog form').trigger('submit')
+    expect(post).not.toHaveBeenCalled()
+    expect(view.get('.preview-dialog').text()).toContain('主分支已更新，请联系管理员重新构建')
+    expect(view.get('.preview-dialog img').attributes('src')).toContain(wechatQr)
+    expect(view.get('.result-controls').text()).toBe('查看日志')
+    state = { ...sharedWechat, enabled: false }
+    visibility('visible')
+    await flushPromises()
+    expect(view.get('.preview-dialog').text()).toContain('该端已停用')
+    expect(view.get('.result-controls').text()).toBe('查看日志')
+  })
+
+  it('预览停止时收起旧码，换了运行后由成员选择查看新码', async () => {
+    let state: ProjectBuildPreview = sharedWechat
+    vi.spyOn(api, 'GET').mockImplementation(() => Promise.resolve(ok(preview(state))))
+    const { view } = await setup(reporter)
+    await view.get('.preview-main-control').trigger('click')
+    const dialog = view.get('.preview-dialog')
+    state = { ...state, status: 'stopped' }
+    visibility('visible')
+    await flushPromises()
+    expect(dialog.text()).toContain('当前预览已停止')
+    expect(dialog.find('img').exists()).toBe(false)
+    state = {
+      ...sharedWechat,
+      run_id: 21,
+      wechat: { ...wechat.wechat, qr_url: wechatQr.replace('12', '21') },
+    }
+    visibility('visible')
+    await flushPromises()
+    expect(dialog.text()).toContain('最新运行 #21')
+    expect(dialog.find('img').exists()).toBe(false)
+    await dialog.get('.button-primary').trigger('click')
+    expect(dialog.get('img').attributes('src')).toContain('/21/qr')
+  })
+
+  it('其他成员在两次轮询间完成刷新时，打开的日志跟随出码结果更新', async () => {
+    let state: ProjectBuildPreview = sharedWechat
+    const log = vi.fn(() =>
+      ok({ text: state.wechat?.qr_error || state.wechat?.qr_generated_at || '原日志' }),
+    )
+    vi.spyOn(api, 'GET').mockImplementation((endpoint) =>
+      Promise.resolve(
+        endpoint === '/api/projects/{pid}/runs/{run_id}/log' ? log() : ok(preview(state)),
+      ),
+    )
+    const { view } = await setup(reporter)
+    await view.get('.preview-main-control').trigger('click')
+    await view.get('.result-controls button').trigger('click')
+    await flushPromises()
+    expect(view.get('.preview-dialog pre').text()).toBe('原日志')
+    const stamp = '2026-06-01T12:00:00Z'
+    state = { ...state, wechat: { ...state.wechat, qr_generated_at: stamp } }
+    visibility('visible')
+    await flushPromises()
+    expect(view.get('.preview-dialog pre').text()).toBe(stamp)
+    state = { ...state, wechat: { ...state.wechat, qr_error: '刷新失败，已保留旧码' } }
+    visibility('visible')
+    await flushPromises()
+    expect(view.get('.preview-dialog pre').text()).toBe('刷新失败，已保留旧码')
+    const calls = log.mock.calls.length
+    visibility('visible')
+    await flushPromises()
+    expect(log).toHaveBeenCalledTimes(calls)
+  })
+
+  it('成员在日志中等到出码后可直接查看，占位模式说明不会外发', async () => {
+    let state: ProjectBuildPreview = { ...sharedWechat, status: 'building' }
+    vi.spyOn(api, 'GET').mockImplementation((endpoint) =>
+      Promise.resolve(
+        endpoint === '/api/projects/{pid}/runs/{run_id}/log'
+          ? ok({ text: state.status === 'ready' ? '已就绪' : '构建中' })
+          : ok(preview(state)),
+      ),
+    )
+    const { view } = await setup(reporter)
+    await view.get('.preview-main-control').trigger('click')
+    await flushPromises()
+    expect(view.get('.preview-dialog pre').text()).toBe('构建中')
+    state = { ...sharedWechat, wechat: { ...wechat.wechat, placeholder: true } }
+    visibility('visible')
+    await flushPromises()
+    expect(view.get('.preview-dialog pre').text()).toBe('已就绪')
+    await view.get('.back-to-qr').trigger('click')
+    expect(view.get('.preview-dialog').text()).toContain('不可扫码')
+    await view.get('.result-controls button:last-child').trigger('click')
+    expect(view.get('.confirm-dialog').text()).toContain('不会上传至微信')
+  })
+
+  it.each([
+    ['queued', '取消任务'],
+    ['building', '停止构建'],
+    ['uploading', '停止出码'],
+  ] as const)('管理员的微信任务在 %s 时显示%s，确认文案与操作一致', async (status, label) => {
+    vi.spyOn(api, 'GET').mockResolvedValue(ok(preview({ ...wechat, status })))
+    const { view } = await setup()
+    const stop = view.get('.preview-main-control')
+    expect(stop.text()).toBe(label)
+    await stop.trigger('click')
+    expect(view.get('.confirm-dialog h2').text()).toBe(label + '？')
+    expect(view.get('.confirm-dialog .button-danger').text()).toBe('确认' + label)
+  })
+
+  it('取消任务时提交确认时的状态，遇到同一运行已就绪则提示重新确认且不重试', async () => {
+    vi.spyOn(api, 'GET')
+      .mockResolvedValueOnce(ok(preview({ ...wechat, status: 'queued' })))
+      .mockResolvedValue(ok(preview(wechat)))
+    const post = vi.spyOn(api, 'POST').mockResolvedValue({
+      response: new Response(null, { status: 409 }),
+      error: { detail: '预览状态已变化，请核对后重新确认' },
+    })
+    const { view } = await setup()
+    await view.get('.preview-main-control').trigger('click')
+    await view.get('.confirm-dialog form').trigger('submit')
+    await flushPromises()
+    expect(post).toHaveBeenCalledExactlyOnceWith(
+      '/api/projects/{pid}/preview',
+      expect.objectContaining({
+        body: {
+          action: 'stop',
+          platform: 'wechat',
+          expected_run_id: 12,
+          expected_status: 'queued',
+        },
+      }),
+    )
+    expect(view.text()).toContain('预览状态已变化，请核对后重新确认')
+    await view.get('.preview-main-control').trigger('click')
+    expect(view.get('.preview-dialog img').attributes('src')).toContain(wechatQr)
+  })
+
+  it.each([android, ios])('就绪的 $platform 只由管理员移除安装包', async (entry) => {
+    vi.spyOn(api, 'GET').mockResolvedValue(ok(preview({ ...entry, can_view_log: true })))
+    const { view } = await setup()
+    await view.get('.preview-main-control').trigger('click')
+    expect(view.get('.remove-preview').text()).toBe('移除安装包')
+    await view.get('.remove-preview').trigger('click')
+    expect(view.get('.confirm-dialog').text()).toContain('安装链接也会失效')
+    const member = await setup(reporter)
+    await member.view.get('.preview-main-control').trigger('click')
+    expect(member.view.get('.result-controls').text()).toBe('查看日志')
   })
 
   it.each([401, 403, 404])('预览刷新返回 %i 时关闭详情并清空该项目缓存', async (status) => {
@@ -185,7 +451,7 @@ describe('项目预览', () => {
     expect(view.find('.preview-foot').exists()).toBe(false)
     await view.get('.preview-controls button').trigger('click')
     expect(view.get('.preview-dialog a[download]').attributes('href')).toBe(apk)
-    expect(view.text()).not.toMatch(/查看日志|停止并移除|重新构建/)
+    expect(view.text()).not.toMatch(/查看日志|停止并移除|重新构建|移除安装包|刷新预览码/)
     expect(post).not.toHaveBeenCalled()
     expect(fetch).not.toHaveBeenCalled()
   })
@@ -233,17 +499,18 @@ describe('项目预览', () => {
     expect(view.get('.preview-source').text()).toContain('developabcde01')
     const row = view.get('[data-platform="wechat"]')
     expect(row.text()).toContain('产物来源：main · abcde02')
-    expect(row.text()).toContain('不是当前提交')
+    expect(row.text()).toContain('主分支已更新，请重新构建')
     await row.get('.button-primary').trigger('click')
     expect(view.get('.preview-dialog').text()).toContain('main · abcde02')
     expect(view.get('.preview-dialog img').attributes('src')).toContain(wechatQr)
-    expect(view.get('.preview-dialog').text()).toContain('重新生成预览码')
+    expect(view.get('.preview-dialog').text()).toContain('重新构建')
+    expect(view.get('.preview-dialog').text()).not.toContain('刷新预览码')
     await view.get('.preview-dialog').get('.button-icon').trigger('click')
-    expect(row.find('[aria-label="微信小程序：重新出码"]').exists()).toBe(false)
+    expect(row.find('[aria-label="微信小程序：刷新预览码"]').exists()).toBe(false)
     state = preview(wechat, android)
     visibility('visible')
     await flushPromises()
-    await row.get('[aria-label="微信小程序：重新出码"]').trigger('click')
+    await row.get('[aria-label="微信小程序：刷新预览码"]').trigger('click')
     expect(view.get('.confirm-dialog').text()).toContain('发送后无法撤回')
     await view.get('.confirm-dialog form').trigger('submit')
     await flushPromises()
@@ -256,16 +523,17 @@ describe('项目预览', () => {
     await row.get('.button-primary').trigger('click')
     const stop = view
       .findAll('.result-controls button')
-      .find((button) => button.text().includes('停止并移除'))
+      .find((button) => button.text().includes('移除当前预览'))
     await stop?.trigger('click')
-    expect(view.get('.confirm-dialog').text()).toContain('将移除产物')
+    expect(view.get('.confirm-dialog').text()).toContain('所有项目成员都无法再从 BugPilot 查看')
+    expect(view.get('.confirm-dialog').text()).toContain('已保存的二维码仍可能有效')
     state = preview(platform('wechat', { status: 'stopped', run_id: 12 }), android)
     await view.get('.confirm-dialog form').trigger('submit')
     await flushPromises()
     expect(post).toHaveBeenLastCalledWith(
       '/api/projects/{pid}/preview',
       expect.objectContaining({
-        body: { action: 'stop', platform: 'wechat', expected_run_id: 12 },
+        body: { action: 'stop', platform: 'wechat', expected_run_id: 12, expected_status: 'ready' },
       }),
     )
     expect(row.text()).toContain('已停止')
@@ -435,7 +703,7 @@ describe('项目预览', () => {
     const { view } = await setup()
     expect(view.get('.preview-list').classes()).toContain('is-admin')
     const androidControls = view.findAll('[data-platform="android"] .preview-controls button')
-    expect(androidControls.map((item) => item.text().trim())).toEqual(['查看日志', '停止'])
+    expect(androidControls.map((item) => item.text().trim())).toEqual(['查看日志', '停止构建'])
     expect(androidControls[0]?.classes()).toContain('preview-aux-control')
     expect(androidControls[1]?.classes()).toContain('preview-main-control')
     const iosControls = view.findAll('[data-platform="ios"] .preview-controls button')
