@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { shallowRef, watch } from 'vue'
-import { AlertTriangle, ChevronRight, Clock } from 'lucide-vue-next'
+import { AlertTriangle, ChevronRight, Clock, GitMerge } from 'lucide-vue-next'
 import { RouterLink } from 'vue-router'
 import type { LocationQueryRaw } from 'vue-router'
 import type { BugListItem } from '../api'
@@ -66,6 +66,12 @@ watch(
                 class="issue-merge"
               >
                 <AlertTriangle :size="13" aria-hidden="true" />未自动合入
+              </span>
+              <span
+                v-else-if="issue.status === 'closed' && issue.merge_hint === 'manually_merged'"
+                class="issue-merge is-merged"
+              >
+                <GitMerge :size="13" aria-hidden="true" />已手动合入
               </span>
               <span
                 v-else-if="issue.status === 'closed' && issue.merge_hint === 'waiting'"
@@ -168,6 +174,9 @@ watch(
 }
 .issue-merge.is-waiting {
   color: var(--amber-ink);
+}
+.issue-merge.is-merged {
+  color: var(--good);
 }
 .issue-project {
   flex-shrink: 3;

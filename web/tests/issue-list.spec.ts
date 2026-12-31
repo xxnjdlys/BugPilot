@@ -325,6 +325,27 @@ describe('工作台状态筛选', () => {
 })
 
 describe('问题列表自动刷新', () => {
+  it('暂停项目的已关闭问题从未自动合入刷新为已手动合入', async () => {
+    vi.useFakeTimers()
+    const closed = { ...bug, status: 'closed' as const }
+    vi.spyOn(api, 'GET')
+      .mockResolvedValueOnce({
+        response: new Response(),
+        data: page([{ ...closed, merge_hint: 'manual' }]),
+      })
+      .mockResolvedValueOnce({
+        response: new Response(),
+        data: page([{ ...closed, merge_hint: 'manually_merged' }]),
+      })
+    const { mountList } = await listContext(`/p/${project.id}`)
+    const view = mountList({ ...project, enabled: false })
+    await flushPromises()
+    expect(view.get('.issue-merge').text()).toBe('未自动合入')
+    await vi.advanceTimersByTimeAsync(15_000)
+    expect(view.get('.issue-merge.is-merged').text()).toBe('已手动合入')
+    expect(view.get('.badge-closed').text()).toBe('已关闭')
+  })
+
   it('跨项目同号问题等待合入后，自动刷新分别清除提示和转为未自动合入', async () => {
     vi.useFakeTimers()
     const { workspace, mountList } = await listContext('/issues')

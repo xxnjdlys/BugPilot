@@ -3,14 +3,19 @@
 from __future__ import annotations
 
 import base64
+from collections.abc import Sequence
+import json
+import os
 import sqlite3
+from itertools import groupby
 from typing import TYPE_CHECKING, Annotated
 
 from fastapi import HTTPException
 from pydantic import Field, TypeAdapter
 
-from . import db
-from .models import BugListItem, BugPage, Run, RunPage, StatusFilter
+from . import db, mergeback, preview, repair
+from .models import Bug, BugListItem, BugPage, MergeHint, Run, RunPage, StatusFilter
+from .previews import shared
 
 if TYPE_CHECKING:
     from .operations import Context
@@ -31,6 +36,89 @@ def _scope(ctx: Context, project_id: str | None) -> tuple[str, list[str]]:
     ids = [p["id"] for p in projects]
     # 仅拼接绑定占位符。无可见项目时子句恒假。
     return ("project_id IN (" + ",".join("?" for _ in ids) + ")" if ids else "0"), ids
+
+
+def merge_hints(
+    conn: sqlite3.Connection, visible: Sequence[Bug]
+) -> dict[tuple[str, int], MergeHint]:
+    """Derive display state for the visible page or detail, without touching run history."""
+    closed = [(bug.project_id, bug.number) for bug in visible if bug.status == "closed"]
+    if not closed:
+        return {}
+    # Select the latest run before filtering by outcome. A conflict candidate
+    # supersedes the original failed merge, even if it has no merge run yet.
+    rows = conn.execute(
+        f"""
+        WITH latest AS (
+            SELECT project_id, number,
+                   max(id) FILTER (WHERE stage='merge') AS merge_id,
+                   max(id) FILTER (WHERE result='modified') AS fix_id
+            FROM runs WHERE (project_id, number) IN ({",".join("(?,?)" for _ in closed)})
+            AND (stage='merge' OR result='modified')
+            GROUP BY project_id, number
+        )
+        SELECT l.*, p.repos, m.result, m.commits AS merge_commits, f.commits,
+               a.repository, a.target_branch, a.repair_id, c.run_id, c.candidate
+        FROM latest l JOIN projects p ON p.id=l.project_id
+        LEFT JOIN merge_repairs c USING (project_id, number)
+        LEFT JOIN runs m ON m.id=l.merge_id AND (c.source_id IS NULL OR c.merge_id=m.id)
+        LEFT JOIN merge_authorizations a ON a.run_id=m.id
+        LEFT JOIN runs f ON f.id=l.fix_id
+        WHERE m.id IS NULL OR m.result IN ('manual','waiting')
+        ORDER BY l.project_id
+        """,
+        [value for key in closed for value in key],
+    )
+    hints: dict[tuple[str, int], MergeHint] = {}
+    for pid, group in groupby(rows, key=lambda r: r["project_id"]):
+        records = list(group)
+        for row in records:
+            if row["result"]:
+                hints[pid, row["number"]] = row["result"]
+        if os.getenv("BUGPILOT_PREVIEW_ID") or not any(
+            row["fix_id"] for row in records
+        ):
+            continue
+        repos = json.loads(records[0]["repos"])
+        if len(repos) != 1:
+            continue
+        item = repos[0]
+        identity = preview.repository_identity(item)
+        if not identity:
+            continue
+        candidates = {}
+        for row in records:
+            if row["repository"] is not None and (
+                row["repository"] != identity
+                or row["target_branch"] != item["branch"]
+                or row["repair_id"] != row["fix_id"]
+            ):
+                continue
+            if not row["fix_id"] or not (fix := shared.repair_fix(row, item["name"])):
+                continue
+            if row["merge_commits"] is not None:
+                merged = json.loads(row["merge_commits"])
+                if (
+                    len(merged) != 1
+                    or repair.commit_oid(merged[0], item["name"]) != fix
+                ):
+                    continue
+            if row["candidate"] is not None and (
+                row["run_id"] != row["fix_id"] or row["candidate"] != fix
+            ):
+                continue
+            candidates[row["number"]] = fix
+        if not candidates:
+            continue
+        try:
+            repo = shared.project_head(repos)
+        except (OSError, shared.PreviewError):
+            continue
+        merged_fixes = mergeback.merged_fixes(repo, set(candidates.values()))
+        for number, fix in candidates.items():
+            if fix in merged_fixes:
+                hints[pid, number] = "manually_merged"
+    return hints
 
 
 def bugs(
@@ -81,31 +169,15 @@ def bugs(
         stamp, number, pid = _after(cursor)
         where += " AND ((updated_at,number)<(?,?) OR ((updated_at,number)=(?,?) AND project_id>?))"
         params.extend((stamp, number, stamp, number, pid))
-    # 先分页，再按项目和问题取最新合入。只在取到最新记录后筛结果，避免旧异常重现。
     order = "ORDER BY b.updated_at DESC, b.number DESC, b.project_id"
     rows = ctx.conn.execute(
-        f"""
-        WITH page AS (
-            SELECT b.* FROM {source} WHERE {where} {order} LIMIT ?
-        ), latest_merge AS (
-            SELECT project_id, number, max(id) AS run_id FROM runs
-            WHERE stage='merge' AND (project_id, number) IN (
-                SELECT project_id, number FROM page WHERE status='closed'
-            )
-            AND NOT EXISTS (
-                SELECT 1 FROM merge_repairs c WHERE c.project_id=runs.project_id
-                AND c.number=runs.number AND c.merge_id IS NOT runs.id
-            )
-            GROUP BY project_id, number
-        )
-        SELECT b.*, r.result AS merge_hint FROM page b
-        LEFT JOIN latest_merge USING (project_id, number)
-        LEFT JOIN runs r ON r.id=latest_merge.run_id AND r.result IN ('manual','waiting')
-        {order}
-        """,
+        f"SELECT b.* FROM {source} WHERE {where} {order} LIMIT ?",
         [*params, limit + 1],
     ).fetchall()
     items = [BugListItem.model_validate(dict(row)) for row in rows[:limit]]
+    hints = merge_hints(ctx.conn, items)
+    for item in items:
+        item.merge_hint = hints.get((item.project_id, item.number))
     next_cursor = ""
     if len(rows) > limit:
         last = items[-1]

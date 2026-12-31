@@ -3,7 +3,15 @@ import { createPinia, setActivePinia } from 'pinia'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { routeLocationKey } from 'vue-router'
 import { api } from '../src/api'
-import type { Bug, BugEvent, BuildPreview, Preview, Run, WechatPreview } from '../src/api'
+import type {
+  Bug,
+  BugEvent,
+  BugListItem,
+  BuildPreview,
+  Preview,
+  Run,
+  WechatPreview,
+} from '../src/api'
 import { useWorkspace } from '../src/stores/workspace'
 import IssueView from '../src/views/IssueView.vue'
 import { admin, bug, project, reporter } from './fixtures'
@@ -27,6 +35,7 @@ function openIssue(
   current: {
     bug: Bug
     preview?: Preview
+    merge_hint?: BugListItem['merge_hint']
     conflict_run_id?: number
     conflict_progress?: { branch: string; merge_id: number | null; written: boolean }
   } = { bug },
@@ -138,6 +147,40 @@ it('等待合入不是失败，详情会重新读取合入状态', async () => {
   })
   await vi.advanceTimersByTimeAsync(10000)
   expect(view.get('.notice[role="status"]').text()).toBe('修复已合入本地基线分支；未推送、未部署。')
+})
+
+it('项目暂停时也跟进手动合入，只更新最新合入提示并保留冲突历史', async () => {
+  vi.useFakeTimers()
+  const run = mergeRun('manual', '合并冲突')
+  const closed = { ...bug, status: 'closed' as const }
+  const runs = [run, { ...run, id: 5 }]
+  const view = openIssue([], runs, { bug: closed, conflict_run_id: run.id, merge_hint: 'manual' })
+  useWorkspace().user = admin
+  await flushPromises()
+  expect(view.text()).toContain('AI 隔离解决冲突')
+  await view.setProps({ project: { ...project, enabled: false } })
+  vi.mocked(api.GET).mockResolvedValueOnce({
+    response: new Response(),
+    data: { bug: closed, events: [], runs, merge_hint: 'manually_merged' },
+  })
+  await vi.advanceTimersByTimeAsync(15_000)
+  expect(view.get('.notice-good[role="status"]').text()).toContain('已手动合入')
+  expect(view.text()).not.toContain('AI 隔离解决冲突')
+  const records = view.findAll('.run-record')
+  expect(records[0]?.get('.badge-positive').text()).toBe('已手动合入')
+  expect(records[0]?.text()).toContain('合并冲突')
+  expect(records[1]?.get('.badge').text()).toBe('待人工确认')
+})
+
+it('没有自动合入运行时也能显示手动合入，保持关闭状态', async () => {
+  const view = openIssue([], [], {
+    bug: { ...bug, status: 'closed' },
+    merge_hint: 'manually_merged',
+  })
+  await flushPromises()
+  expect(view.get('.notice-good strong').text()).toBe('已手动合入')
+  expect(view.get('.badge-closed').text()).toBe('已关闭')
+  expect(view.find('.run-record').exists()).toBe(false)
 })
 
 it('等待合入只有管理员能确认取消，并携带所见的运行编号', async () => {

@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { ArrowLeft, CircleX, Copy, RefreshCw } from 'lucide-vue-next'
+import { ArrowLeft, CircleX, Copy, GitMerge, RefreshCw } from 'lucide-vue-next'
 import { computed, nextTick, shallowRef, useTemplateRef, watch } from 'vue'
 import { RouterLink, useRoute } from 'vue-router'
 import { ApiError, api, checked } from '../api'
@@ -51,6 +51,11 @@ const attachments = computed(
 )
 const runs = computed(() => [...(detail.data.value?.runs ?? [])].sort((a, b) => b.id - a.id))
 const progress = computed(() => detail.data.value?.conflict_progress)
+const manuallyMerged = computed(
+  () =>
+    detail.data.value?.bug.status === 'closed' &&
+    detail.data.value.merge_hint === 'manually_merged',
+)
 const latestMerge = computed(() =>
   runs.value.find(
     (run) => run.stage === 'merge' && (!progress.value || run.id === progress.value.merge_id),
@@ -62,6 +67,7 @@ const conflictId = computed(() => {
   const current = detail.data.value
   return workspace.user?.admin &&
     !workspace.user.preview &&
+    !manuallyMerged.value &&
     current?.bug.status === 'closed' &&
     latestMerge.value?.result === 'manual' &&
     latestMerge.value.id === current.conflict_run_id
@@ -179,6 +185,11 @@ const pollingMs = computed(() => {
   if ((preview?.platforms ?? []).some(isBuilding) || refreshing) intervals.push(5000)
   if (merge === 'queued' || merge === 'running') intervals.push(2000)
   else if (merge === 'waiting') intervals.push(10000)
+  else if (
+    bugStatus === 'closed' &&
+    (merge === 'manual' || (!merge && runs.value.some((run) => run.result === 'modified')))
+  )
+    intervals.push(15000)
   return intervals.length ? Math.min(...intervals) : 0
 })
 useVisibleRefresh(pollingMs, () => {
@@ -325,8 +336,17 @@ async function copyDetail() {
                   }}</code></span
                 >
               </div>
+              <div v-if="manuallyMerged" class="notice notice-good" role="status">
+                <GitMerge :size="18" />
+                <span
+                  ><strong>已手动合入</strong>本地基线。<template
+                    v-if="latestMerge?.result === 'waiting'"
+                    >原合入任务仍在等待重试。</template
+                  ></span
+                >
+              </div>
               <div
-                v-if="latestMerge"
+                v-else-if="latestMerge"
                 class="notice"
                 :class="{ 'notice-warn': latestMerge.result !== 'merged' }"
                 role="status"
@@ -515,7 +535,14 @@ async function copyDetail() {
               <span class="badge mono">{{ runs.length }}</span>
             </div>
             <template v-if="runs.length">
-              <RunRecord v-for="entry in runs" :key="entry.id" :run="entry">
+              <RunRecord
+                v-for="entry in runs"
+                :key="entry.id"
+                :run="entry"
+                :manually-merged="
+                  manuallyMerged && entry.id === latestMerge?.id && entry.result === 'manual'
+                "
+              >
                 <div v-if="entry.id === conflictId" class="stack">
                   <div class="inline-actions">
                     <button

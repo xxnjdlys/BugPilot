@@ -1065,6 +1065,7 @@ class ReleaseMergeTest(unittest.TestCase):
         results = worker.drain_requests(wait=False)
         self.assertEqual([item["result"] for item in results], ["merged"])
         self.assertEqual(self.git(self.repo, "rev-parse", "main"), self.fix)
+        self.assertIsNone(self.client.get(self.detail).json().get("merge_hint"))
         # The developer's uncommitted draft in the business checkout survives.
         self.assertEqual((self.repo / "pagination.py").read_text(), self.draft)
         self.assertTrue((self.repo / "fix.txt").is_file())
@@ -1092,6 +1093,58 @@ class ReleaseMergeTest(unittest.TestCase):
         self.close().assert_not_called()
         self.assertEqual(self.merges(), [])
         self.assertNotEqual(self.git(self.repo, "rev-parse", "main"), self.fix)
+
+    def test_manual_merge_on_paused_project_updates_views_but_keeps_history(self):
+        self.start_conflict(enqueue=False)
+        [run] = self.merges()
+        with db.connect(write=True) as conn:
+            conn.execute("UPDATE projects SET enabled=0 WHERE id='P0001'")
+            # Historical conflicts predate the structured failure code.
+            conn.execute("UPDATE merge_authorizations SET failure=''")
+        before = self.client.get(self.detail).json()
+        self.assertIsNone(before["conflict_run_id"])
+        self.assertEqual(before.get("merge_hint"), "manual")
+        self.git(self.repo, "merge", "-q", "--no-edit", "-X", "theirs", self.fix)
+        self.git(self.repo, "commit", "-q", "--allow-empty", "-m", "later change")
+        for client in (self.client, self.member):
+            for params in ({}, {"project_id": "P0001"}):
+                page = client.get("/api/bugs", params={"status": "closed", **params})
+                [item] = page.json()["bugs"]
+                self.assertEqual(item.get("merge_hint"), "manually_merged")
+            detail = client.get(self.detail).json()
+            self.assertEqual(detail.get("merge_hint"), "manually_merged")
+            self.assertEqual(detail["bug"], before["bug"])
+            self.assertEqual(detail["events"], before["events"])
+            self.assertIsNone(detail["conflict_run_id"])
+        with db.connect(write=True) as conn:
+            conn.execute("UPDATE projects SET enabled=1 WHERE id='P0001'")
+        self.assertIsNone(self.client.get(self.detail).json()["conflict_run_id"])
+        self.assertEqual([dict(r) for r in self.merges()], [dict(run)])
+        self.assertEqual((self.repo / "pagination.py").read_text(), self.draft)
+        with patch("bugpilot.mergeback._git_result", side_effect=OSError):
+            self.assertEqual(
+                self.client.get(self.detail).json()["merge_hint"], "manual"
+            )
+        with db.connect(write=True) as conn:
+            conn.execute("UPDATE merge_authorizations SET target_branch='old-target'")
+        self.assertEqual(self.client.get(self.detail).json()["merge_hint"], "manual")
+
+    def test_manual_fast_forward_without_a_merge_run_uses_the_registered_branch(self):
+        self.release()
+        self.close().assert_not_called()
+        self.git(self.repo, "checkout", "-qb", "unrelated")
+        self.git(self.repo, "merge", "-q", "--ff-only", self.fix)
+        self.assertIsNone(self.client.get(self.detail).json().get("merge_hint"))
+        old = self.git(self.repo, "rev-parse", "main")
+        self.git(self.repo, "branch", "-f", "main", self.fix)
+        self.assertEqual(
+            self.member.get(self.detail).json().get("merge_hint"), "manually_merged"
+        )
+        with patch.dict(os.environ, BUGPILOT_PREVIEW_ID="isolated"):
+            self.assertIsNone(self.member.get(self.detail).json().get("merge_hint"))
+        self.git(self.repo, "branch", "-f", "main", old)
+        self.assertIsNone(self.member.get(self.detail).json().get("merge_hint"))
+        self.assertEqual(self.merges(), [])
 
     def test_newer_repair_after_release_is_not_merged(self):
         self.enable()

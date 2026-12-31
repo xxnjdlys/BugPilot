@@ -16,6 +16,7 @@ from . import repair
 
 _OID = re.compile(r"[0-9a-fA-F]{40}(?:[0-9a-fA-F]{24})?\Z")
 _FIX_REF = "refs/heads/bugpilot/"
+_RECENT_COMMITS = 2048
 _DRAFT_LIMIT = 1024 * 1024
 _DIRTY_ENTRY = re.compile(
     rb"error: Entry '([^\r\n]+)' not uptodate\. Cannot merge\.\n?"
@@ -55,7 +56,9 @@ def _oid(value: bytes) -> str:
     return oid.lower()
 
 
-def _git_result(repo: repair.Repo, home, *args) -> subprocess.CompletedProcess:
+def _git_result(
+    repo: repair.Repo, home, *args, timeout=120
+) -> subprocess.CompletedProcess:
     return subprocess.run(
         [
             repair._GIT,
@@ -80,9 +83,62 @@ def _git_result(repo: repair.Repo, home, *args) -> subprocess.CompletedProcess:
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         env=repair._git_env(home),
-        timeout=120,
+        timeout=timeout,
         check=False,
     )
+
+
+def merged_fixes(repo: repair.Repo, fixes: set[str]) -> set[str]:
+    """Read a validated project head. The original repair ref may already be gone."""
+    try:
+        with tempfile.TemporaryDirectory() as directory:
+            home = Path(directory)
+            ref = f"refs/heads/{repo.branch}"
+            # Require the exact local branch, not a tag or a symbolic alias.
+            current = _git_result(
+                repo,
+                home,
+                "for-each-ref",
+                "--count=1",
+                "--format=%(refname) %(objectname) %(symref)",
+                ref,
+                timeout=2,
+            )
+            if current.returncode or current.stdout.split() != [
+                ref.encode(),
+                repo.base.encode(),
+            ]:
+                return set()
+            # One bounded history walk for a whole page. Never treat a missing
+            # hash in a truncated walk as proof that it has not been merged.
+            found = set()
+            if len(fixes) > 1:
+                history = _git_result(
+                    repo,
+                    home,
+                    "rev-list",
+                    f"--max-count={_RECENT_COMMITS}",
+                    repo.base,
+                    timeout=2,
+                )
+                if history.returncode:
+                    return set()
+                recent = history.stdout.decode("ascii").splitlines()
+                found = fixes.intersection(recent)
+                if len(recent) < _RECENT_COMMITS:
+                    return found
+            for fix in fixes - found:
+                if not _OID.fullmatch(fix):
+                    continue
+                check = _git_result(
+                    repo, home, "merge-base", "--is-ancestor", fix, repo.base, timeout=2
+                )
+                if check.returncode == 0:
+                    found.add(fix)
+            return found
+    except (OSError, subprocess.SubprocessError):
+        # Unavailable Git evidence must never erase the original merge warning.
+        return set()
 
 
 class _ContentConflict(repair.RepairError):

@@ -426,8 +426,11 @@ class Bug(Submission):
     test_version: str
 
 
+MergeHint = Literal["manual", "waiting", "manually_merged"]
+
+
 class BugListItem(Bug):
-    merge_hint: Literal["manual", "waiting"] | None = Field(
+    merge_hint: MergeHint | None = Field(
         default=None, exclude_if=lambda value: value is None
     )
 
@@ -813,6 +816,9 @@ class Detail(BaseModel):
     bug: Bug
     events: list[Event]
     runs: list[Run]
+    merge_hint: MergeHint | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
     preview: Preview = Field(default_factory=Preview)
     repair_risk: RepairRisk | None = None
     conflict_run_id: int | None = None

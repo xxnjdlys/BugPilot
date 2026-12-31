@@ -3,6 +3,7 @@ from pathlib import Path
 import subprocess
 import tempfile
 import unittest
+from unittest.mock import patch
 
 from bugpilot import mergeback, repair
 
@@ -65,6 +66,19 @@ class MergebackTest(unittest.TestCase):
             guides=[],
             work_branch="refs/heads/bugpilot/bug-P0001-1",
         )
+
+    def test_merged_fixes_follows_all_parents_and_checks_older_commits(self):
+        git(self.source, "commit", "--allow-empty", "-qm", "Developer change")
+        git(self.source, "merge", "-q", "--no-edit", self.fix)
+        tip = git(self.source, "rev-parse", "HEAD")
+        self.repo.base = tip
+        fixes = {tip, self.base, self.fix}
+        self.assertEqual(mergeback.merged_fixes(self.repo, fixes), fixes)
+        with patch.object(mergeback, "_RECENT_COMMITS", 1):
+            self.assertEqual(mergeback.merged_fixes(self.repo, fixes), fixes)
+        git(self.source, "branch", "other", tip)
+        git(self.source, "symbolic-ref", "refs/heads/develop", "refs/heads/other")
+        self.assertEqual(mergeback.merged_fixes(self.repo, fixes), set())
 
     def test_fast_forward_updates_clean_checkout_and_preserves_fix_branch(self):
         hook = self.source / ".git/hooks/post-merge"

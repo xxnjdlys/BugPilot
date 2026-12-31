@@ -4,7 +4,7 @@ import { RouterLink } from 'vue-router'
 import type { Run } from '../api'
 import { dateText, runStageLabel, runStatus, runTarget } from '../presentation'
 
-defineProps<{ run: Run; projectName?: string; issueLink?: boolean }>()
+defineProps<{ run: Run; projectName?: string; issueLink?: boolean; manuallyMerged?: boolean }>()
 const tones: Record<string, string> = {
   queued: 'badge-more',
   running: 'badge-fixing',
@@ -52,8 +52,9 @@ function errorTitle(run: Run) {
         <time class="mono quiet small run-date" :datetime="run.started_at">{{
           dateText(run.started_at, true)
         }}</time>
-        <span class="badge" :class="tones[run.result]"
-          ><span class="badge-dot" aria-hidden="true"></span>{{ runStatus(run) }}</span
+        <span class="badge" :class="manuallyMerged ? 'badge-positive' : tones[run.result]"
+          ><span class="badge-dot" aria-hidden="true"></span
+          >{{ manuallyMerged ? '已手动合入' : runStatus(run) }}</span
         >
         <ChevronDown class="run-chevron quiet" :size="16" />
       </summary>
@@ -101,8 +102,11 @@ function errorTitle(run: Run) {
             </li>
           </ul>
         </section>
-        <section v-if="run.error" :class="{ 'inline-error': run.result !== 'waiting' }">
-          <h3>{{ errorTitle(run) }}</h3>
+        <section
+          v-if="run.error"
+          :class="{ 'inline-error': run.result !== 'waiting' && !manuallyMerged }"
+        >
+          <h3>{{ manuallyMerged ? '此前未自动合入的原因' : errorTitle(run) }}</h3>
           <p class="pre-wrap">{{ run.error }}</p>
         </section>
         <slot />

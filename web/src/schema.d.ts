@@ -1410,7 +1410,7 @@ export interface components {
             /** Expected */
             expected: string;
             /** Merge Hint */
-            merge_hint?: ("manual" | "waiting") | null;
+            merge_hint?: ("manual" | "waiting" | "manually_merged") | null;
             /** Module */
             module: string;
             /** Number */
@@ -1549,6 +1549,8 @@ export interface components {
             conflict_run_id?: number | null;
             /** Events */
             events: components["schemas"]["Event"][];
+            /** Merge Hint */
+            merge_hint?: ("manual" | "waiting" | "manually_merged") | null;
             preview?: components["schemas"]["Preview"];
             repair_risk?: components["schemas"]["RepairRisk"] | null;
             /** Runs */

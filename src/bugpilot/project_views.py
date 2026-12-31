@@ -9,7 +9,7 @@ from typing import TYPE_CHECKING
 
 from fastapi import HTTPException
 
-from . import db, preview, runlog, schedule, worker
+from . import db, lists, preview, runlog, schedule, worker
 from .models import (
     ConflictProgress,
     Detail,
@@ -139,13 +139,15 @@ def detail(pid: str, number: int, ctx: Context) -> Detail:
         "WHERE r.project_id=? AND r.number=? ORDER BY r.id DESC",
         (pid, number),
     )
+    hint = lists.merge_hints(ctx.conn, [bug]).get((pid, number))
     source = (
         worker.conflict_source(ctx.conn, pid, number)
-        if ctx.user.admin and bug.status == "closed"
+        if ctx.user.admin and hint == "manual"
         else None
     )
     state = db.merge_repair(ctx.conn, pid, number)
     return Detail(
+        merge_hint=hint,
         conflict_run_id=source["id"] if source else None,
         conflict_progress=ConflictProgress(
             branch=state["original_branch"],

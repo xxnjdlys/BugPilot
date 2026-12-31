@@ -168,6 +168,37 @@ class ListTest(unittest.TestCase):
                 self.assertEqual((page["total"], page["available"]), (1, 2))
                 self.assertEqual(page["bugs"][0].get("merge_hint"), hint)
 
+    def test_manual_merge_check_only_reads_visible_page_once_per_project(self):
+        first, second = "a" * 40, "b" * 40
+        with db.connect(write=True) as conn:
+            conn.execute("UPDATE bugs SET status='closed'")
+            conn.execute(
+                "UPDATE projects SET repos=?",
+                (json.dumps([{"name": "client", "branch": "main", "path": "/test"}]),),
+            )
+            conn.executemany(
+                "INSERT INTO runs(project_id,number,stage,result,started_at,heartbeat,branch,commits) "
+                "VALUES(?,?,'finished','modified','2026-01-01',0,'fix',?)",
+                [
+                    ("A", 1, json.dumps([first])),
+                    ("A", 2, json.dumps([second])),
+                    ("B", 1, json.dumps(["c" * 40])),
+                ],
+            )
+        with (
+            patch("bugpilot.preview.repository_identity", return_value="repo"),
+            patch("bugpilot.previews.shared.project_head") as head,
+            patch("bugpilot.mergeback.merged_fixes", return_value={first}) as merged,
+        ):
+            self.page(self.member, status="closed", limit=1)
+            merged.assert_called_once_with(head.return_value, {second})
+            merged.reset_mock()
+            items = self.page(self.member, status="closed")["bugs"]
+            merged.assert_called_once_with(head.return_value, {first, second})
+            self.assertEqual(
+                [b.get("merge_hint") for b in items], [None, "manually_merged"]
+            )
+
     def test_search_and_filters_apply_before_paging(self):
         for q in ("  äB%_C ", "%", "_", "#2 äb", "甲 编辑", "编辑 v1 客户端"):
             with self.subTest(q=q):
