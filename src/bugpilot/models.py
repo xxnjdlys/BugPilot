@@ -502,6 +502,10 @@ class Run(BaseModel):
     number: int | None
     stage: str
     result: str
+    # 分页运行记录的当前合入状态，保留原始 result 和 error。
+    merge_hint: Literal["manually_merged"] | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
     started_at: str
     finished_at: str
     analysis: str

@@ -276,6 +276,48 @@ describe('工作台空状态核对', () => {
   })
 })
 
+it('暂停项目的最新合入记录同步刷新，展开的冲突原因和历史记录保留', async () => {
+  vi.useFakeTimers()
+  const paused = { ...project, enabled: false }
+  const merge = {
+    ...run,
+    id: 172,
+    number: 29,
+    stage: 'merge',
+    result: 'manual',
+    error: '合并冲突：page.vue',
+  }
+  const older = { ...merge, id: 170 }
+  const merged = { ...merge, merge_hint: 'manually_merged' as const }
+  let current: Run = merge
+  vi.spyOn(api, 'GET').mockImplementation((endpoint) =>
+    Promise.resolve(
+      response(endpoint === '/api/runs/page' ? historyPage([current, older]) : [paused]),
+    ),
+  )
+  const context = await dashboardContext([paused])
+  const global = { plugins: [context.pinia, context.router], stubs: { RouterLink: RouterLinkStub } }
+  const all = mount(RunsView, { global })
+  const single = mount(RunsView, { global, props: { project: paused } })
+  const dashboard = mountDashboard(context)
+  await flushPromises()
+  const details = single.get<HTMLDetailsElement>('details').element
+  details.open = true
+  expect(single.get('.badge').text()).toBe('待人工确认')
+  current = merged
+  await vi.advanceTimersByTimeAsync(15_000)
+  await flushPromises()
+  for (const view of [single, all]) {
+    expect(view.get('.badge-positive').text()).toBe('已手动合入')
+    expect(view.get('.run-details').text()).toContain('此前未自动合入的原因')
+    expect(view.get('.run-details').text()).toContain(merge.error)
+    expect(view.findAll('.badge')[1]?.text()).toBe('待人工确认')
+  }
+  expect(single.get('details').element).toBe(details)
+  expect(details.open).toBe(true)
+  expect(dashboard.get('.recent-run').text()).toContain('已手动合入')
+})
+
 it('运行记录以 ID 翻页，切换项目清空上一项目游标，查看项目页只查询该项目', async () => {
   const context = await dashboardContext()
   const get = vi

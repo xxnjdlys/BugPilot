@@ -2483,6 +2483,8 @@ export interface components {
              * @default false
              */
             ipa?: boolean;
+            /** Merge Hint */
+            merge_hint?: "manually_merged" | null;
             /** Number */
             number: number | null;
             /**

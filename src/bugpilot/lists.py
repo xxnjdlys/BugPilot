@@ -42,32 +42,50 @@ def merge_hints(
     conn: sqlite3.Connection, visible: Sequence[Bug]
 ) -> dict[tuple[str, int], MergeHint]:
     """Derive display state for the visible page or detail, without touching run history."""
-    closed = [(bug.project_id, bug.number) for bug in visible if bug.status == "closed"]
-    if not closed:
+    return _merge_hints(
+        conn,
+        {
+            (bug.project_id, bug.number): None
+            for bug in visible
+            if bug.status == "closed"
+        },
+    )
+
+
+def _merge_hints(
+    conn: sqlite3.Connection, targets: dict[tuple[str, int], int | None]
+) -> dict[tuple[str, int], MergeHint]:
+    """An optional run ID restricts a hint to that exact merge, even on an older page."""
+    if not targets:
         return {}
     # Select the latest run before filtering by outcome. A conflict candidate
     # supersedes the original failed merge, even if it has no merge run yet.
     rows = conn.execute(
         f"""
-        WITH latest AS (
+        WITH requested(project_id, number, expected_id) AS (
+            VALUES {",".join("(?,?,?)" for _ in targets)}
+        ), latest AS (
             SELECT project_id, number,
                    max(id) FILTER (WHERE stage='merge') AS merge_id,
                    max(id) FILTER (WHERE result='modified') AS fix_id
-            FROM runs WHERE (project_id, number) IN ({",".join("(?,?)" for _ in closed)})
+            FROM runs WHERE (project_id, number) IN (SELECT project_id, number FROM requested)
             AND (stage='merge' OR result='modified')
             GROUP BY project_id, number
         )
         SELECT l.*, p.repos, m.result, m.commits AS merge_commits, f.commits,
                a.repository, a.target_branch, a.repair_id, c.run_id, c.candidate
-        FROM latest l JOIN projects p ON p.id=l.project_id
+        FROM latest l JOIN requested q USING (project_id, number)
+        JOIN bugs b USING (project_id, number)
+        JOIN projects p ON p.id=l.project_id
         LEFT JOIN merge_repairs c USING (project_id, number)
         LEFT JOIN runs m ON m.id=l.merge_id AND (c.source_id IS NULL OR c.merge_id=m.id)
         LEFT JOIN merge_authorizations a ON a.run_id=m.id
         LEFT JOIN runs f ON f.id=l.fix_id
-        WHERE m.id IS NULL OR m.result IN ('manual','waiting')
+        WHERE b.status='closed' AND (q.expected_id IS NULL OR q.expected_id=m.id)
+          AND (m.id IS NULL OR m.result IN ('manual','waiting'))
         ORDER BY l.project_id
         """,
-        [value for key in closed for value in key],
+        [value for key, run_id in targets.items() for value in (*key, run_id)],
     )
     hints: dict[tuple[str, int], MergeHint] = {}
     for pid, group in groupby(rows, key=lambda r: r["project_id"]):
@@ -244,8 +262,18 @@ def runs(
         ids,
     ).fetchone()
     rows = _runs(ctx.conn, scope, ids, before=before, limit=limit + 1)
+    items = rows[:limit]
+    # Rows are newest first. Waiting runs still need their retry status.
+    manual = {}
+    for run in items:
+        if run.stage == "merge" and run.result == "manual" and run.number is not None:
+            manual.setdefault((run.project_id, run.number), run)
+    hints = _merge_hints(ctx.conn, {key: run.id for key, run in manual.items()})
+    for key, hint in hints.items():
+        if hint == "manually_merged":
+            manual[key].merge_hint = hint
     return RunPage(
-        runs=rows[:limit],
+        runs=items,
         total=total,
         running_count=running,
         next_before=rows[limit - 1].id if len(rows) > limit else None,

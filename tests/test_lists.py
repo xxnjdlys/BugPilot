@@ -258,6 +258,52 @@ class ListTest(unittest.TestCase):
             first["bugs"] + last["bugs"], self.page(self.admin, status="open")["bugs"]
         )
 
+    def test_run_hint_only_checks_visible_latest_merge_of_a_closed_issue(self):
+        fix = "a" * 40
+        with db.connect(write=True) as conn:
+            conn.execute(
+                "UPDATE projects SET repos=?",
+                (json.dumps([{"name": "client", "branch": "main", "path": "/test"}]),),
+            )
+            conn.execute("UPDATE bugs SET status='closed' WHERE project_id='B'")
+            for pid, number in (("A", 1), ("A", 2), ("B", 1)):
+                for stage, result in (
+                    ("finished", "modified"),
+                    ("merge", "manual"),
+                    ("merge", "manual"),
+                ):
+                    conn.execute(
+                        "INSERT INTO runs(project_id,number,stage,result,started_at,heartbeat,branch,commits)"
+                        " VALUES(?,?,?,?,'2026-01-01',0,'fix',?)",
+                        (pid, number, stage, result, json.dumps([fix])),
+                    )
+        with (
+            patch("bugpilot.preview.repository_identity", return_value="repo"),
+            patch("bugpilot.previews.shared.project_head") as head,
+            patch("bugpilot.mergeback.merged_fixes", return_value={fix}) as merged,
+        ):
+            # Only the open issue is visible here. The extra row is for pagination.
+            first = self.page(self.member, "/api/runs/page", limit=3)
+            self.assertTrue(all("merge_hint" not in r for r in first["runs"]))
+            merged.assert_not_called()
+            second = self.page(
+                self.member, "/api/runs/page", limit=1, before=first["next_before"]
+            )
+            self.assertEqual(second["runs"][0]["merge_hint"], "manually_merged")
+            merged.assert_called_once_with(head.return_value, {fix})
+            merged.reset_mock()
+            older = self.page(
+                self.member, "/api/runs/page", before=second["next_before"]
+            )
+            self.assertTrue(all("merge_hint" not in r for r in older["runs"]))
+            self.assertTrue(
+                all("merge_hint" not in r for r in self.page(self.member, "/api/runs"))
+            )
+            merged.assert_not_called()
+            current = self.page(self.member, "/api/runs/page")["runs"]
+            self.assertEqual([r for r in current if "merge_hint" in r], second["runs"])
+            merged.assert_called_once_with(head.return_value, {fix})
+
     def test_run_order_counts_scope_and_old_history(self):
         first = self.page(self.admin, "/api/runs/page", limit=2)
         self.assertEqual(first["next_before"], 3)

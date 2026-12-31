@@ -1104,6 +1104,11 @@ class ReleaseMergeTest(unittest.TestCase):
         before = self.client.get(self.detail).json()
         self.assertIsNone(before["conflict_run_id"])
         self.assertEqual(before.get("merge_hint"), "manual")
+        original = self.client.get("/api/runs/page").json()["runs"][0]
+        self.assertEqual(original["id"], run["id"])
+        self.assertEqual(original["result"], "manual")
+        self.assertIn("合并冲突", original["error"])
+        self.assertNotIn("merge_hint", original)
         self.git(self.repo, "merge", "-q", "--no-edit", "-X", "theirs", self.fix)
         self.git(self.repo, "commit", "-q", "--allow-empty", "-m", "later change")
         for client in (self.client, self.member):
@@ -1111,6 +1116,9 @@ class ReleaseMergeTest(unittest.TestCase):
                 page = client.get("/api/bugs", params={"status": "closed", **params})
                 [item] = page.json()["bugs"]
                 self.assertEqual(item.get("merge_hint"), "manually_merged")
+                runs = client.get("/api/runs/page", params=params).json()["runs"]
+                self.assertEqual(runs[0], original | {"merge_hint": "manually_merged"})
+                self.assertFalse(any("merge_hint" in row for row in runs[1:]))
             detail = client.get(self.detail).json()
             self.assertEqual(detail.get("merge_hint"), "manually_merged")
             self.assertEqual(detail["bug"], before["bug"])
@@ -1124,6 +1132,9 @@ class ReleaseMergeTest(unittest.TestCase):
         with patch("bugpilot.mergeback._git_result", side_effect=OSError):
             self.assertEqual(
                 self.client.get(self.detail).json()["merge_hint"], "manual"
+            )
+            self.assertEqual(
+                self.client.get("/api/runs/page").json()["runs"][0], original
             )
         with db.connect(write=True) as conn:
             conn.execute("UPDATE merge_authorizations SET target_branch='old-target'")

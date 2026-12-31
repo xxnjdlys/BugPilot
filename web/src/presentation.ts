@@ -143,6 +143,7 @@ export const stageLabels: Record<string, string> = {
   finished: '已结束',
 }
 export function runStatus(run: Run) {
+  if (run.merge_hint === 'manually_merged') return '已手动合入'
   return resultLabels[run.result] ?? (run.result || '无结果')
 }
 // 构建运行按端命名：Android 与 iOS 各有自己的预览，看不出端时退回通用叫法。

@@ -8,6 +8,7 @@ import ListPager from '../components/ListPager.vue'
 import RunRecord from '../components/RunRecord.vue'
 import { useCursor } from '../composables/useCursor'
 import { useQuery } from '../composables/useQuery'
+import { useVisibleRefresh } from '../composables/useVisibleRefresh'
 import { useWorkspace } from '../stores/workspace'
 
 const props = defineProps<{ project?: Project }>()
@@ -26,6 +27,15 @@ const runs = useQuery(
   (query, signal) => checked(api.GET('/api/runs/page', { params: { query }, signal })),
 )
 const visible = computed(() => runs.data.value?.runs ?? [])
+const hasManualMerge = computed(() =>
+  visible.value.some((run) => run.stage === 'merge' && run.result === 'manual'),
+)
+useVisibleRefresh(
+  () => (hasManualMerge.value ? 15_000 : 0),
+  () => {
+    if (hasManualMerge.value && !runs.pending.value) runs.reloadSilent()
+  },
+)
 watch(runs.data, (result) => {
   if (cursor.value && result && !result.runs.length) first()
 })
@@ -66,7 +76,7 @@ function projectName(id: string) {
           <button
             class="button button-secondary"
             type="button"
-            :disabled="runs.pending.value"
+            :disabled="runs.reloading.value"
             @click="runs.reload"
           >
             <RefreshCw :size="15" /> 刷新
@@ -74,7 +84,7 @@ function projectName(id: string) {
         </div>
       </div>
       <AsyncState
-        :pending="runs.pending.value"
+        :pending="runs.pending.value && !runs.data.value"
         :error="runs.error.value"
         label="正在加载运行记录…"
         @retry="runs.reload"
@@ -84,6 +94,7 @@ function projectName(id: string) {
             v-for="item in visible"
             :key="item.id"
             :run="item"
+            :manually-merged="item.merge_hint === 'manually_merged'"
             :project-name="projectName(item.project_id)"
             issue-link
         /></template>
