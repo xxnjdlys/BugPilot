@@ -100,6 +100,35 @@ class WidthAndModeTest(unittest.TestCase):
 
 
 class PromptInteractionTest(unittest.TestCase):
+    def raw_ui(self, out):
+        # A stub claiming fd 0 would be the host terminal under a real PTY.
+        master, slave = os.openpty()
+        self.addCleanup(os.close, master)
+        inp = self.enterContext(os.fdopen(slave, "r"))
+        ui = UI(stdin=inp, stdout=out)
+        self.assertTrue(ui.raw_tty)
+        return ui
+
+    def test_host_pty_never_reads_into_a_captured_prompt(self):
+        master, slave = os.openpty()
+        self.addCleanup(os.close, master)
+        with (
+            os.fdopen(slave, "r") as inp,
+            patch("sys.__stdin__", inp),
+            patch("sys.stdin", inp),
+            patch("sys.stdout", _TTYBuffer()),
+            patch.dict(os.environ, BUGPILOT_NO_PROMPT="0"),
+            patch("builtins.input", side_effect=AssertionError("invisible prompt")),
+        ):
+            for ui in (UI(), UI(plain=True), UI(stdin=inp)):
+                self.assertFalse(ui.can_confirm)
+                self.assertFalse(ui.interactive)
+                self.assertFalse(ui.raw_tty)
+                self.assertFalse(ui.confirm("继续？", default=True))
+                self.assertIsNone(ui.multiselect("选择", [Option("a", "A")]))
+                with self.assertRaisesRegex(ValueError, "非交互"):
+                    ui.text_input("输入")
+
     def test_confirmation_on_real_pty_shows_risk_and_cancels_before_effect(self):
         question = "修复后自动执行仓库构建脚本并向微信发送测试构建包（可能经 COS）？"
         setcbreak = cli_ui.tty.setcbreak
@@ -181,10 +210,7 @@ class PromptInteractionTest(unittest.TestCase):
             Option("c", "第三项", "说明 C"),
         ]
         out = _TTYBuffer()
-        fake_in = _TTYBuffer()
-        fake_in.fileno = lambda: 0  # type: ignore[method-assign]
-        ui = UI(stdin=fake_in, stdout=out)
-        ui.raw_tty = True
+        ui = self.raw_ui(out)
 
         keys = iter(["down", "enter"])
         with (
@@ -202,10 +228,7 @@ class PromptInteractionTest(unittest.TestCase):
     def test_select_raw_tty_supports_number_shortcut_and_esc_cancel(self):
         options = [Option("x", "甲"), Option("y", "乙")]
         out = _TTYBuffer()
-        fake_in = _TTYBuffer()
-        fake_in.fileno = lambda: 0  # type: ignore[method-assign]
-        ui = UI(stdin=fake_in, stdout=out)
-        ui.raw_tty = True
+        ui = self.raw_ui(out)
 
         with (
             patch.object(cli_ui.termios, "tcgetattr", return_value=[]),
@@ -225,10 +248,7 @@ class PromptInteractionTest(unittest.TestCase):
 
     def test_confirm_raw_tty_toggles_with_arrows_and_shortcuts(self):
         out = _TTYBuffer()
-        fake_in = _TTYBuffer()
-        fake_in.fileno = lambda: 0  # type: ignore[method-assign]
-        ui = UI(stdin=fake_in, stdout=out)
-        ui.raw_tty = True
+        ui = self.raw_ui(out)
 
         keys = iter(["right", "enter"])
         with (

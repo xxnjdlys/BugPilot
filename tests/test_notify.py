@@ -1,6 +1,7 @@
 import atexit
 import json
 import os
+import shlex
 import shutil
 import sqlite3
 import stat
@@ -17,9 +18,7 @@ from bugpilot import db, notify
 from bugpilot.api import create_app
 
 
-_STUB_SCRIPT = (
-    f"#!{sys.executable} -S\n"
-    + """import json
+_STUB_SCRIPT = """import json
 import os
 import sys
 from pathlib import Path
@@ -117,7 +116,6 @@ if args[:3] == ["message", "aibot", "send"]:
     sys.exit(0)
 print(json.dumps({"ok": True}))
 """
-)
 
 _NOTIFY_REPO_TEMPLATE: tempfile.TemporaryDirectory[str] | None = None
 
@@ -125,11 +123,9 @@ _NOTIFY_REPO_TEMPLATE: tempfile.TemporaryDirectory[str] | None = None
 def _notify_repo_template() -> Path:
     global _NOTIFY_REPO_TEMPLATE
     if _NOTIFY_REPO_TEMPLATE is None:
-        _NOTIFY_REPO_TEMPLATE = tempfile.TemporaryDirectory(
-            prefix="bugpilot-notify-tpl-"
-        )
-        atexit.register(_NOTIFY_REPO_TEMPLATE.cleanup)
-        tpl = Path(_NOTIFY_REPO_TEMPLATE.name).resolve() / "repo"
+        template = tempfile.TemporaryDirectory(prefix="bugpilot-notify-tpl-")
+        atexit.register(template.cleanup)
+        tpl = Path(template.name).resolve() / "repo"
         tpl.mkdir()
         git_env = {
             "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
@@ -166,6 +162,7 @@ def _notify_repo_template() -> Path:
             check=True,
             stdout=subprocess.DEVNULL,
         )
+        _NOTIFY_REPO_TEMPLATE = template
     return Path(_NOTIFY_REPO_TEMPLATE.name).resolve() / "repo"
 
 
@@ -180,7 +177,12 @@ class NotifyTests(unittest.TestCase):
 
         self.stub_log = self.root / "stub.jsonl"
         self.stub_bin = self.root / "wecom-cli-stub"
-        self.stub_bin.write_text(_STUB_SCRIPT, encoding="utf-8")
+        # Kernel shebangs cannot quote a Python path or hold arbitrarily long paths.
+        self.stub_bin.with_suffix(".py").write_text(_STUB_SCRIPT, encoding="utf-8")
+        self.stub_bin.write_text(
+            f'#!/bin/sh\nexec {shlex.quote(sys.executable)} -S "$0.py" "$@"\n',
+            encoding="utf-8",
+        )
         self.stub_bin.chmod(stat.S_IRWXU)
 
         self.old_env = {

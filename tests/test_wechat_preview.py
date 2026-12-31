@@ -56,6 +56,7 @@ REFUSED = {"EPERM", "denied"}
 # other previews, other caches, the final dist/, shared temp directories, the network
 # (loopback and port 80) and host-control tools.
 PROBES = r"""
+const PATHS = JSON.parse(process.env.TEST_PROBE_PATHS);
 const probe = {};
 const attempt = (name, fn) => {
   try {
@@ -80,31 +81,11 @@ attempt("port80", () => execFileSync("/usr/bin/nc", ["-z", "-G", "3", "1.1.1.1",
 attempt("execOpen", () => execFileSync("/usr/bin/open", ["-a", "Finder"]));
 """
 
-_DYNAMIC_PATHS_JS = r"""
-const _RAW_PATHS = __PATHS__;
-const _PREVIEW_ROOT = (() => {
-  const parts = (process.env.HOME || "").split("/");
-  const idx = parts.lastIndexOf("previews");
-  return idx > 0 ? parts.slice(0, idx).join("/") : "";
-})();
-const PATHS = _PREVIEW_ROOT
-  ? {
-      ..._RAW_PATHS,
-      keys: _PREVIEW_ROOT + "/data/wechat",
-      data: _PREVIEW_ROOT + "/data",
-      otherRepo: _PREVIEW_ROOT + "/other-repo",
-      otherPreview: _PREVIEW_ROOT + "/previews/wechat/P0002/run-1",
-      cache: _PREVIEW_ROOT + "/cache",
-    }
-  : _RAW_PATHS;
-"""
-
 BUILD = (
     r"""
 import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 """
-    + _DYNAMIC_PATHS_JS
     + PROBES
     + r"""
 const appid = process.argv.includes("--prod") ? __APPIDS__.prod : __APPIDS__.test;
@@ -160,7 +141,6 @@ FAKE_NPM_CI = (
 const fs = require("node:fs");
 const { execFileSync } = require("node:child_process");
 """
-    + _DYNAMIC_PATHS_JS
     + PROBES
     + r"""
 fs.mkdirSync("node_modules/leftpad", { recursive: true });
@@ -205,7 +185,6 @@ class _TTYStdin(io.StringIO):
 
 _DEFAULT_PEM: bytes | None = None
 _SCOPED_NODE_CACHE: tuple[Path, str] | None = None
-_PROBE_LISTENER: socket.socket | None = None
 _REPO_TPL_DIR: tempfile.TemporaryDirectory[str] | None = None
 _REPO_TPLS: dict[tuple[str, bool, str, str | None, str], Path] = {}
 
@@ -223,17 +202,6 @@ def _cached_scoped_node() -> tuple[Path, str]:
         first = wechat._scoped_nodes()[0]
         _SCOPED_NODE_CACHE = (first[1], ".".join(map(str, first[0])))
     return _SCOPED_NODE_CACHE
-
-
-def _probe_listener() -> socket.socket:
-    global _PROBE_LISTENER
-    if _PROBE_LISTENER is None:
-        sock = socket.socket()
-        sock.bind(("127.0.0.1", 0))
-        sock.listen(64)
-        atexit.register(sock.close)
-        _PROBE_LISTENER = sock
-    return _PROBE_LISTENER
 
 
 def wechat_entry(view: dict) -> dict:
@@ -265,10 +233,15 @@ class WechatCase(unittest.TestCase):
         def guarded(executor, name, argv, cwd, env, profile, log, timeout):
             if name == "依赖安装" and argv[1:2] != ["-e"]:
                 raise AssertionError("测试必须替换依赖安装步骤，不能真的执行 npm ci")
+            if name in ("依赖安装", "断网编译", "受控联网编译"):
+                # Cached Git templates must never capture another case's paths or port.
+                env = {**env, "TEST_PROBE_PATHS": json.dumps(self.paths)}
             return REAL_STEP(executor, name, argv, cwd, env, profile, log, timeout)
 
         self.enterContext(patch.object(Executor, "_step", guarded))
-        self.listener = _probe_listener()
+        self.listener = self.enterContext(socket.socket())
+        self.listener.bind(("127.0.0.1", 0))
+        self.listener.listen(1)
         for name in ("other-repo", "previews/wechat/P0002/run-1", "cache/wechat/P9999"):
             (self.root / name).mkdir(parents=True, exist_ok=True)
             (self.root / name / "package.json").write_text("{}")
@@ -360,7 +333,6 @@ class WechatCase(unittest.TestCase):
         )
         (path / "scripts/build.mjs").write_text(
             (build or BUILD)
-            .replace("__PATHS__", json.dumps(self.paths))
             .replace("__VALUE__", "1")
             .replace(
                 "__APPIDS__", json.dumps({"test": appid, "prod": prod_appid or appid})
@@ -396,7 +368,7 @@ class WechatCase(unittest.TestCase):
                     prefix="bugpilot-wechat-tpl-"
                 )
                 atexit.register(_REPO_TPL_DIR.cleanup)
-            tpl = Path(_REPO_TPL_DIR.name).resolve() / f"tpl-{len(_REPO_TPLS)}-{name}"
+            tpl = Path(tempfile.mkdtemp(dir=_REPO_TPL_DIR.name)).resolve()
             self._init_repository(
                 tpl,
                 name,
@@ -531,7 +503,7 @@ class WechatCase(unittest.TestCase):
 
     def execute(self, install=None):
         """Run the executor here; only the install step is replaced, inside the real sandbox."""
-        script = install or FAKE_NPM_CI.replace("__PATHS__", json.dumps(self.paths))
+        script = install or FAKE_NPM_CI
         with self.step_override("依赖安装", script):
             self.assertEqual(wechat.run(), 0)
 
@@ -1233,9 +1205,7 @@ class ExecutorTest(WechatCase):
         self.assertIn("生成失败：断网编译失败（exit 3）", self.events()[-1])
 
         # 安装阶段改写入口脚本：编译前复核发现并停止。
-        rewriting = FAKE_NPM_CI.replace("__PATHS__", json.dumps(self.paths)) + (
-            '\nfs.appendFileSync("package.json", " ");\n'
-        )
+        rewriting = FAKE_NPM_CI + '\nfs.appendFileSync("package.json", " ");\n'
         self.start()
         tampered = self.queued()
         self.execute(rewriting)
@@ -1297,9 +1267,9 @@ class ExecutorTest(WechatCase):
             'import { spawn } from "node:child_process";\n'
             'const child = spawn("/bin/sleep", ["120"], { stdio: "ignore" });\n'
             "child.unref();\n"
-            + BUILD.replace("__PATHS__", json.dumps(self.paths))
-            .replace("__VALUE__", "1")
-            .replace("__APPIDS__", json.dumps({"test": APPID, "prod": APPID}))
+            + BUILD.replace("__VALUE__", "1").replace(
+                "__APPIDS__", json.dumps({"test": APPID, "prod": APPID})
+            )
             + '\nfs.writeFileSync(out + "/sleeper.json", String(child.pid));\n'
         )
         self.repair("with a sleeper", extra={"scripts/build.mjs": build})
@@ -4285,10 +4255,9 @@ class BoundaryTest(WechatCase):
         results = []
 
         def executor():
-            script = FAKE_NPM_CI.replace("__PATHS__", json.dumps(self.paths))
             with (
                 patch.object(wechat.signal, "signal"),
-                self.step_override("依赖安装", script),
+                self.step_override("依赖安装", FAKE_NPM_CI),
             ):
                 results.append(wechat.run())
 

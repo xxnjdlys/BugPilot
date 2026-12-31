@@ -1,4 +1,5 @@
 import { execFileSync } from 'node:child_process'
+import { existsSync } from 'node:fs'
 import { readFile, writeFile } from 'node:fs/promises'
 import console from 'node:console'
 import process from 'node:process'
@@ -7,7 +8,11 @@ import openapiTS, { astToString } from 'openapi-typescript'
 import ts from 'typescript'
 
 const root = fileURLToPath(new URL('../../', import.meta.url))
-const schema = execFileSync(`${root}.venv/bin/python`, [`${root}scripts/openapi.py`], {
+const windows = process.platform === 'win32'
+const local = `${root}.venv/${windows ? 'Scripts/python.exe' : 'bin/python'}`
+const python =
+  process.env.BUGPILOT_SCHEMA_PYTHON || (existsSync(local) ? local : windows ? 'python' : 'python3')
+const schema = execFileSync(python, [`${root}scripts/openapi.py`], {
   cwd: root,
   encoding: 'utf8',
   maxBuffer: 8 * 1024 * 1024,

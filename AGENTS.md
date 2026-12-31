@@ -22,17 +22,17 @@
 
 - 上手、维护与浏览器验收见 `README.md`，接入与恢复见 `get-started.md`。产品行为和术语见 `PRODUCT.md`，界面另读 `DESIGN.md`。
 - 整体架构、权限和项目识别见 `docs/ARCHITECTURE.md`，修复、隔离、预览和合入见 `docs/REPAIR.md`。安装、CLI、凭据与外网见 `docs/INSTALL.md`，插件及 MCP 见 `docs/AGENT-PLUGIN.md`。
-- 后端在 `src/bugpilot/`，使用 `pyenv shell 3.13.13`、`.venv`、FastAPI、SQLite、PEP 8。前端使用 `N_PREFIX="$HOME/.n" n exec 24.20.0 node -v` 核对版本，按同一方式运行 npm。缺版本先询问，不擅自安装运行时、升级业务依赖或修改锁定。
+- 后端在 `src/bugpilot/`，使用 FastAPI、SQLite、PEP 8。按 `.python-version` 和 `.node-version` 选择 Python 3.13.13 和 Node 24.20.0，核对版本。可用任意版本管理器，Python 使用项目 `.venv` 或已备依赖的外部环境。缺版本先询问，不擅自安装运行时、升级业务依赖或修改锁定。
 - `web/` 使用 Vue 3、`<script setup lang="ts">`、Pinia、Vue Router、Vite、SCSS 和 Prettier。保留 strict、noUncheckedIndexedAccess，业务代码禁用显式 any。API 类型由 OpenAPI 生成，禁止手改。
-- 修复 worktree 默认没有依赖，只能在该 worktree 内准备。建不起环境就说明未运行。Pi 纯前端修复缺 `.venv` 时可跳过 schema 检查，仍做其余前端检查。
+- 修复 worktree 默认没有依赖，只能在该 worktree 内准备。建不起环境就说明未运行。Pi 纯前端修复缺 `.venv` 时可在 L1 单独验前端，契约变更和完整 L2 必须检查 schema。
 
 ## 验证与交付
 
 先复现再修，按实际影响选择检查等级。
 
 - **L0** 纯说明文字不影响行为时免测、不打包、不升级，用户明确要求除外。行为指令、可执行示例和随包资源按实际影响验证。
-- **L1** 日常局部迭代与单功能提交跑 `.venv/bin/python scripts/check.py`（提交前用 `--staged`），自动执行改动文件 Ruff、关联单测、前端增量检查及 `vue-tsc`。局部增改 `api.py` 或 `models.py` 业务接口与字段归入 L1 稳健增量包（核心权限事务集 + `schema:check`）；契约变化先跑 `npm --prefix web run generate`。日常局部改动禁止顺手跑全量回归。
-- **L2** 改核心底座（`db`、`security`、全局鉴权中间件、`host`、`isolation`、`repair`、`previews/shared`）、跨至少三个后端模块、发版前或用户明确要求，满足任一项执行 `.venv/bin/python scripts/check.py --full`（多核并行跑全量单测、Ruff、前端检查与构建及 `site.test.mjs`）。
+- **L1** 日常局部迭代跑 `python scripts/check.py`，单功能提交前加 `--staged` 验暂存快照。自动执行改动文件 Ruff、关联单测和前端增量检查。局部增改 `api.py` 或 `models.py` 业务接口与字段检查核心权限、事务、扫描计划和 `schema:check`。契约变化先跑 `npm --prefix web run generate`。日常局部改动禁止顺手跑全量回归。
+- **L2** 改核心底座（`db`、`security`、全局鉴权中间件、`host`、`isolation`、`repair`、`previews/shared`）或跨至少三个后端模块自动升级。发版前或用户明确要求时跑 `python scripts/check.py --full`。完整回归需要 macOS Seatbelt，多核并行跑全量单测、Ruff、前端检查与构建及 `site.test.mjs`。
 - 报告改动、已跑与未跑检查和原因。手工验收记录步骤、预期与结果。隔离替身不能代替真实模型、公网和真机。界面截图脱敏存入 `evidence/`，仅引用的截图可经授权加白。发行包和 SHA-256 放 `dist/`，排除个人运行数据。
 - 源码分支 `develop`，修复分支 `bugpilot/bug-<项目编号>-<轮次>`。获准提交后先跑 `git diff --cached --check`。主题用 `feat|fix|docs|refactor|test: 中文主题`，正文说明目的、关联问题与验证。
 - 长任务按需查看 `docs/PROGRESS.md`，仅在当前状态、已知风险或待办变化时整页更新，约 2 KB 内。个人安装状态另记，不追加过程记录，不单独提交进度。长期决定归入专题文档，结束时清理临时记录。

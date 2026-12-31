@@ -4,22 +4,20 @@ from __future__ import annotations
 
 import argparse
 import ast
-from concurrent.futures import Future, ThreadPoolExecutor, as_completed
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass
 import os
 from pathlib import Path
-import pwd
+import re
 import shutil
 import signal
 import subprocess
 import sys
 import tempfile
+from threading import Event
 import time
 
 ROOT = Path(__file__).resolve().parents[1]
-SRC_PKG = ROOT / "src" / "bugpilot"
-TESTS_DIR = ROOT / "tests"
-WEB_DIR = ROOT / "web"
 
 # Approximate serial weights (seconds) for Longest-Processing-Time-first (LPT) scheduling.
 # Newly added test_*.py modules default to _DEFAULT_WEIGHT so they never lag at the tail.
@@ -93,6 +91,7 @@ _API_CONTRACT_BUNDLE = frozenset(
         "test_lists",
         "test_transactions",
         "test_agents_api",
+        "test_scan_schedule_api",
     }
 )
 
@@ -123,34 +122,31 @@ _FULL_VITEST_TRIGGERS = frozenset(
         "web/vite.config.ts",
         "web/tsconfig.json",
         "web/eslint.config.js",
+        "web/.prettierignore",
+        "web/.prettierrc.json",
         "web/src/schema.d.ts",
         "web/src/main.ts",
+        "web/src/router.ts",
+        "web/src/App.vue",
         "web/src/styles.scss",
         "web/tests/fixtures.ts",
         ".node-version",
     }
 )
 
-_STRIP_ENV_KEYS = (
-    "GIT_DIR",
-    "GIT_WORK_TREE",
-    "GIT_INDEX_FILE",
-    "GIT_OBJECT_DIRECTORY",
-    "GIT_ALTERNATE_OBJECT_DIRECTORIES",
-    "BUGPILOT_HOME",
-    "BUGPILOT_PREVIEWS",
-    "BUGPILOT_WORKTREES",
-    "BUGPILOT_CACHE",
-    "BUGPILOT_PREVIEW_ID",
-    "BUGPILOT_PREVIEW_COMMIT",
-    "BUGPILOT_LIVE_TEST",
-    "HTTP_PROXY",
-    "HTTPS_PROXY",
-    "ALL_PROXY",
-    "http_proxy",
-    "https_proxy",
-    "all_proxy",
-)
+_CONTRACT_FILES = {
+    "src/bugpilot/api.py",
+    "src/bugpilot/models.py",
+    "scripts/openapi.py",
+}
+_SITE_FILES = {
+    "src/bugpilot/site.mjs",
+    "src/bugpilot/site.py",
+    "src/bugpilot/site.example.toml",
+    "tests/site.test.mjs",
+    "tests/test_site.py",
+}
+_BROWSER_FILES = {"tests/browser.py", "tests/browser.cjs"}
 
 
 @dataclass(frozen=True)
@@ -161,83 +157,146 @@ class TaskResult:
     output: str
 
 
-def _python_bin() -> tuple[Path, bool]:
-    venv_py = ROOT / ".venv" / "bin" / "python"
-    if venv_py.is_file() and os.access(venv_py, os.X_OK):
-        return venv_py, True
-    return Path(sys.executable), False
+def _python_bin() -> Path:
+    local = ROOT / ".venv" / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
+    if local.is_file() and os.access(local, os.X_OK):
+        return local
+    return Path(sys.executable)
 
 
-def _ruff_bin(python_bin: Path) -> Path | None:
-    candidates = [
-        ROOT / ".venv" / "bin" / "ruff",
-        python_bin.resolve().parent / "ruff",
-    ]
-    found_on_path = shutil.which("ruff")
-    if found_on_path:
-        candidates.append(Path(found_on_path))
-    for candidate in candidates:
-        if candidate.is_file() and os.access(candidate, os.X_OK):
-            return candidate
-    return None
+def _ruff_bin(python_bin: Path) -> Path:
+    # A venv's Python is often a symlink. Its tools live beside the link.
+    sibling = python_bin.with_name("ruff.exe" if os.name == "nt" else "ruff")
+    if sibling.is_file() and os.access(sibling, os.X_OK):
+        return sibling
+    found = shutil.which("ruff")
+    if not found:
+        raise RuntimeError("未找到 Ruff，请检查所选 Python 环境或 PATH。")
+    return Path(found).absolute()
 
 
-def _declared_node_version() -> str:
-    pin = ROOT / ".node-version"
-    return pin.read_text(encoding="utf-8").strip() if pin.is_file() else ""
+def _clean_base_env(node_dir: Path | None = None) -> dict[str, str]:
+    # Only the Git queries in _git should see the caller's index. Keep HOME for
+    # discovery of version-scoped toolchains, not for test data or Git config.
+    env = {
+        k: v
+        for k, v in os.environ.items()
+        if not k.upper().startswith(("BUGPILOT_", "GIT_", "PYTHON", "PI_CODING_AGENT_"))
+        and k.upper()
+        not in {
+            "HTTP_PROXY",
+            "HTTPS_PROXY",
+            "ALL_PROXY",
+            "NO_PROXY",
+            "NODE_OPTIONS",
+            "NODE_PATH",
+            "NODE_ENV",
+            "NO_COLOR",
+            "FORCE_COLOR",
+            "CLICOLOR_FORCE",
+            "COLUMNS",
+            "LINES",
+            "TERM",
+            "CI",
+            "VITEST",
+            "VITEST_MODE",
+        }
+    }
+    env.update(
+        NO_PROXY="127.0.0.1,localhost,::1",
+        no_proxy="127.0.0.1,localhost,::1",
+        GIT_CONFIG_GLOBAL=os.devnull,
+        GIT_CONFIG_NOSYSTEM="1",
+        GIT_TERMINAL_PROMPT="0",
+        PYTHONUTF8="1",
+    )
+    if node_dir is not None:
+        env["PATH"] = os.pathsep.join((str(node_dir), env.get("PATH", os.defpath)))
+    return env
 
 
-def _node_bin_dir() -> Path:
-    wanted = _declared_node_version()
-    current = shutil.which("node")
-    if current:
-        if not wanted:
-            return Path(current).resolve().parent
+def _node_bin_dir(root: Path) -> Path | None:
+    wanted = (
+        (root / ".node-version").read_text(encoding="utf-8").strip().removeprefix("v")
+    )
+    env = _clean_base_env()
+
+    def matching(exe: str | Path) -> bool:
         try:
             proc = subprocess.run(
-                [current, "-v"],
+                [exe, "-v"],
+                cwd=root,
+                env=env,
                 stdin=subprocess.DEVNULL,
                 capture_output=True,
                 text=True,
                 timeout=5,
-                check=False,
             )
-            if proc.returncode == 0 and proc.stdout.strip().lstrip("v") == wanted:
-                return Path(current).resolve().parent
-        except OSError:
-            pass
+            return (
+                proc.returncode == 0 and proc.stdout.strip().removeprefix("v") == wanted
+            )
+        except (OSError, subprocess.TimeoutExpired):
+            return False
 
-    if wanted:
-        prefixes: list[Path] = []
-        env_prefix = os.environ.get("N_PREFIX", "").strip()
-        if env_prefix:
-            prefixes.append(Path(env_prefix))
-        prefixes.append(Path.home() / ".n")
+    current = shutil.which("node")
+    if current and matching(current):
+        return Path(current).absolute().parent
+
+    # Reuse the service's standard-library-only discovery of n, nvm, fnm,
+    # Volta, mise, asdf and Homebrew. Verify the binary, not just its folder.
+    sys.path.insert(0, str(root / "src"))
+    try:
+        from bugpilot import host
+    finally:
+        sys.path.pop(0)
+    home = Path.home().resolve()
+    prefixes = [home / ".n", *host.homebrew_roots()]
+    if os.environ.get("N_PREFIX"):
+        prefixes.insert(0, Path(os.environ["N_PREFIX"]).resolve())
+    for version, exe, _ in host.node_installations(home, n_roots=tuple(prefixes)):
+        if version == wanted and matching(exe):
+            return exe.parent
+    return None
+
+
+def _kill_group(proc: subprocess.Popen) -> bool:
+    if os.name == "nt":
         try:
-            pw_home = Path(pwd.getpwuid(os.getuid()).pw_dir)
-            prefixes.append(pw_home / ".n")
-        except (KeyError, AttributeError):
-            pass
-        prefixes.extend((Path("/opt/homebrew"), Path("/usr/local")))
-        for prefix in dict.fromkeys(prefixes):
-            node_exe = prefix / "n" / "versions" / "node" / wanted / "bin" / "node"
-            if node_exe.is_file() and os.access(node_exe, os.X_OK):
-                return node_exe.parent
+            subprocess.run(
+                ["taskkill", "/T", "/F", "/PID", str(proc.pid)],
+                capture_output=True,
+                timeout=3,
+                check=True,
+            )
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+            proc.wait(timeout=3)
+        return True
 
-    raise RuntimeError(
-        f"未找到 .node-version 要求的 Node.js {wanted or '运行时'}，请先通过 n 确认本机已安装该版本。"
-    )
-
-
-def _clean_base_env(extra_path: Path | None = None) -> dict[str, str]:
-    env = dict(os.environ)
-    for key in _STRIP_ENV_KEYS:
-        env.pop(key, None)
-    env["NO_PROXY"] = "127.0.0.1,localhost,::1"
-    env["no_proxy"] = "127.0.0.1,localhost,::1"
-    if extra_path is not None:
-        env["PATH"] = f"{extra_path}{os.pathsep}{env.get('PATH', '')}"
-    return env
+    killed = False
+    try:
+        os.killpg(proc.pid, signal.SIGKILL)
+        killed = True
+    except ProcessLookupError:
+        pass
+    proc.wait(timeout=3)
+    # A job can start another process group without leaving our session. Use
+    # getsid rather than ps's session column, which is unreliable on macOS.
+    if sys.platform == "linux":
+        pids = [p for p in os.listdir("/proc") if p.isdecimal()]
+    else:
+        pids = subprocess.check_output(
+            ["/bin/ps", "-U", str(os.getuid()), "-o", "pid="], timeout=3
+        ).split()
+    for pid in map(int, pids):
+        try:
+            if os.getsid(pid) == proc.pid:
+                os.kill(pid, signal.SIGKILL)
+                killed = True
+        except ProcessLookupError:
+            continue
+    return killed
 
 
 def _run_process_group(
@@ -247,152 +306,181 @@ def _run_process_group(
     cwd: Path,
     env: dict[str, str],
     timeout: float = 120.0,
+    cancel: Event | None = None,
 ) -> TaskResult:
-    t0 = time.perf_counter()
-    proc = subprocess.Popen(
-        argv,
-        cwd=cwd,
-        env=env,
-        stdin=subprocess.DEVNULL,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.STDOUT,
-        text=True,
-        errors="replace",
-        start_new_session=True,
-    )
-    try:
-        out, _ = proc.communicate(timeout=timeout)
-        elapsed = time.perf_counter() - t0
-        return TaskResult(label, proc.returncode == 0, elapsed, out)
-    except subprocess.TimeoutExpired:
-        try:
-            os.killpg(proc.pid, signal.SIGKILL)
-        except ProcessLookupError:
-            pass
-        out, _ = proc.communicate()
-        elapsed = time.perf_counter() - t0
-        return TaskResult(
-            label,
-            False,
-            elapsed,
-            f"[TIMEOUT > {timeout:.0f}s] {' '.join(argv)}\n{out}",
+    start = time.monotonic()
+    if cancel is not None and cancel.is_set():
+        return TaskResult(label, False, 0.0, "已取消")
+    # A grandchild may inherit stdout and start its own session. A regular file
+    # has no pipe EOF to wait for, even after a timeout or Ctrl+C.
+    with tempfile.TemporaryFile() as output:
+        proc = subprocess.Popen(
+            argv,
+            cwd=cwd,
+            env=env,
+            stdin=subprocess.DEVNULL,
+            stdout=output,
+            stderr=subprocess.STDOUT,
+            start_new_session=os.name != "nt",
         )
-    except BaseException:
+        error = ""
         try:
-            os.killpg(proc.pid, signal.SIGKILL)
-        except ProcessLookupError:
-            pass
-        proc.wait()
-        raise
+            while True:
+                remaining = start + timeout - time.monotonic()
+                if cancel is not None and cancel.is_set():
+                    error = "已取消\n"
+                    break
+                if remaining <= 0:
+                    error = f"[TIMEOUT > {timeout:g}s] {label}\n"
+                    break
+                try:
+                    proc.wait(timeout=min(remaining, 0.2))
+                    break
+                except subprocess.TimeoutExpired:
+                    continue
+        finally:
+            if error or proc.returncode is None:
+                _kill_group(proc)
+            elif os.name == "posix" and _kill_group(proc):
+                error = f"{label} 退出后仍有同会话进程，已终止。\n"
+        size = output.tell()
+        output.seek(0)
+        out = output.read(size).decode("utf-8", errors="replace")
+    return TaskResult(
+        label, not error and proc.returncode == 0, time.monotonic() - start, error + out
+    )
 
 
 def _run_isolated_unittest(
-    python_bin: Path,
-    module_name: str,
-    *,
-    timeout: float = 240.0,
+    root: Path, python_bin: Path, module: str, env: dict[str, str], cancel: Event
 ) -> TaskResult:
-    with tempfile.TemporaryDirectory(prefix=f"bp-chk-{module_name}-") as tmp:
-        tmp_root = Path(tmp).resolve()
-        (tmp_root / "tmp").mkdir(mode=0o700, exist_ok=True)
-        env = _clean_base_env()
-        env.update(
-            {
-                "PYTHONPATH": f"{ROOT / 'src'}{os.pathsep}{TESTS_DIR}",
-                "TMPDIR": str(tmp_root / "tmp"),
-                "XDG_DATA_HOME": str(tmp_root / "xdg-data"),
-                "XDG_CONFIG_HOME": str(tmp_root / "xdg-config"),
-                "XDG_CACHE_HOME": str(tmp_root / "xdg-cache"),
-            }
+    with tempfile.TemporaryDirectory(prefix=f"bp-chk-{module}-") as tmp:
+        base = Path(tmp).resolve()
+        test_env = dict(
+            env,
+            PYTHONPATH=os.pathsep.join(map(str, (root / "src", root / "tests", root))),
+            TMPDIR=str(base),
+            TEMP=str(base),
+            TMP=str(base),
+            XDG_DATA_HOME=str(base / "xdg-data"),
+            XDG_CONFIG_HOME=str(base / "xdg-config"),
+            XDG_CACHE_HOME=str(base / "xdg-cache"),
         )
         return _run_process_group(
-            f"unittest:{module_name}",
-            [str(python_bin), "-m", "unittest", f"tests.{module_name}"],
-            cwd=ROOT,
-            env=env,
-            timeout=timeout,
+            f"unittest:{module}",
+            [str(python_bin), "-P", "-m", "unittest", "-v", module],
+            cwd=root,
+            env=test_env,
+            timeout=240,
+            cancel=cancel,
         )
 
 
-def _collect_git_changes(*, staged: bool) -> list[str]:
+def _git(*args: str) -> str:
     env = _clean_base_env()
-    if staged:
-        check = subprocess.run(
-            ["git", "--no-optional-locks", "diff", "--cached", "--check"],
-            cwd=ROOT,
-            env=env,
-            stdin=subprocess.DEVNULL,
-            capture_output=True,
-            text=True,
-            check=False,
-        )
-        if check.returncode != 0:
-            sys.stderr.write(check.stdout + check.stderr)
-            raise RuntimeError("git diff --cached --check 未通过（含空白或冲突标记）。")
-        proc = subprocess.run(
-            [
-                "git",
-                "--no-optional-locks",
-                "diff",
-                "--cached",
-                "--name-status",
-                "-z",
-            ],
-            cwd=ROOT,
-            env=env,
-            stdin=subprocess.DEVNULL,
-            capture_output=True,
-            text=True,
-            check=True,
-        )
-        tokens = [tok for tok in proc.stdout.split("\0") if tok]
-        paths: list[str] = []
-        idx = 0
-        while idx < len(tokens):
-            status = tokens[idx]
-            if status.startswith(("R", "C")) and idx + 2 < len(tokens):
-                paths.extend((tokens[idx + 1], tokens[idx + 2]))
-                idx += 3
-            elif idx + 1 < len(tokens):
-                paths.append(tokens[idx + 1])
-                idx += 2
-            else:
-                break
-        return sorted(set(paths))
-
+    # Git resolves a relative alternate index against the caller's cwd.
+    if index := os.environ.get("GIT_INDEX_FILE"):
+        env["GIT_INDEX_FILE"] = os.path.abspath(index)
     proc = subprocess.run(
-        [
-            "git",
-            "--no-optional-locks",
-            "status",
-            "--porcelain",
-            "-z",
-            "--untracked-files=all",
-        ],
+        ["git", "--no-optional-locks", *args],
         cwd=ROOT,
         env=env,
         stdin=subprocess.DEVNULL,
         capture_output=True,
-        text=True,
-        check=True,
+        timeout=30,
     )
-    entries = proc.stdout.split("\0")
-    paths = []
-    idx = 0
-    while idx < len(entries):
-        entry = entries[idx]
-        if len(entry) < 4:
-            idx += 1
-            continue
-        xy = entry[:2]
-        path = entry[3:]
-        paths.append(path)
-        if ("R" in xy or "C" in xy) and idx + 1 < len(entries) and entries[idx + 1]:
-            paths.append(entries[idx + 1])
-            idx += 2
-        else:
-            idx += 1
-    return sorted(set(paths))
+    if proc.returncode:
+        raise RuntimeError(
+            os.fsdecode(proc.stdout + proc.stderr).strip() or f"git {args[0]} 失败"
+        )
+    return os.fsdecode(proc.stdout)
+
+
+def _collect_git_changes(*, staged: bool) -> list[str]:
+    if staged:
+        names = _git(
+            "diff",
+            "--cached",
+            "--no-renames",
+            "--ita-invisible-in-index",
+            "--name-only",
+            "-z",
+        )
+        return sorted(set(names.split("\0")) - {""})
+    # Treat renames as delete + add, including moves between components.
+    status = _git(
+        "status", "--porcelain", "-z", "--no-renames", "--untracked-files=all"
+    )
+    return sorted({item[3:] for item in status.split("\0") if item})
+
+
+def _export_index(root: Path, changed: set[str]) -> None:
+    # Attribute lookup (including whitespace and checkout filters) must use
+    # the index, never an unstaged .gitattributes in the caller's working tree.
+    git_dir = _git("rev-parse", "--absolute-git-dir").rstrip("\n")
+    tree = ("-C", str(root), f"--git-dir={git_dir}", f"--work-tree={root}")
+    # checkout-index also writes zero-byte placeholders for git add -N. They
+    # are absent from the next commit, even when a test would import one.
+    visible = _git(
+        "diff",
+        "--cached",
+        "--no-renames",
+        "--ita-visible-in-index",
+        "--name-only",
+        "-z",
+    )
+    _git(*tree, "checkout-index", "--all", "--ignore-skip-worktree-bits")
+    for path in set(visible.split("\0")) - changed - {""}:
+        (root / path).unlink(missing_ok=True)
+    _git(*tree, "diff", "--cached", "--check")
+
+
+def _staged_diff() -> str:
+    # Compare paths, modes and full blob IDs without writing objects or refreshing
+    # the index. Re-staging the same names during a long run invalidates it.
+    return _git("diff", "--cached", "--raw", "--no-abbrev", "--no-renames", "-z")
+
+
+def _explicit_paths(files: list[str]) -> list[str]:
+    paths = set()
+    for name in files:
+        path = Path(os.path.abspath(name))
+        if not path.is_relative_to(ROOT) or path.is_dir() or not name.strip():
+            raise ValueError(f"--files 需要仓库内的文件路径：{name!r}")
+        paths.add(path.relative_to(ROOT).as_posix())
+    return sorted(paths)
+
+
+def _requires_full(root: Path, changed: set[str]) -> bool:
+    if (
+        changed & _L2_FOUNDATION_FILES
+        or len({p for p in changed if _src_module_key(p)}) >= 3
+    ):
+        return True
+    api = "src/bugpilot/api.py"
+    if api not in changed:
+        return False
+
+    def middleware(source: str) -> list[str]:
+        return [
+            ast.dump(node)
+            for node in ast.walk(ast.parse(source))
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+            and any(
+                isinstance(d, ast.Call)
+                and isinstance(d.func, ast.Attribute)
+                and d.func.attr == "middleware"
+                for d in node.decorator_list
+            )
+        ]
+
+    try:
+        before = middleware(_git("show", f"HEAD:{api}"))
+        after = middleware((root / api).read_text(encoding="utf-8"))
+    except (OSError, RuntimeError, SyntaxError):
+        # Without a base revision we cannot prove this is a local route change.
+        return True
+    return not before or before != after
 
 
 def _src_module_key(rel_posix: str) -> str | None:
@@ -410,10 +498,7 @@ def _src_module_key(rel_posix: str) -> str | None:
 def _extract_bugpilot_imports(
     file_path: Path, current_mod: str | None, known_mods: set[str]
 ) -> set[str]:
-    try:
-        tree = ast.parse(file_path.read_text(encoding="utf-8"), filename=str(file_path))
-    except (OSError, SyntaxError, UnicodeDecodeError):
-        return set()
+    tree = ast.parse(file_path.read_text(encoding="utf-8"), filename=str(file_path))
 
     pkg_parts = current_mod.split(".")[:-1] if current_mod else []
     if current_mod in {"cli", "previews"}:
@@ -463,68 +548,118 @@ def _extract_bugpilot_imports(
     return deps
 
 
-def _all_test_modules() -> list[str]:
-    return sorted(p.stem for p in TESTS_DIR.glob("test_*.py"))
+def _fixture_users(root: Path, fixtures: set[str], tests: set[str]) -> set[str]:
+    """Tests import helpers by bare name under unittest discovery, also inside setUp."""
+
+    def imports(test: str, source: str) -> set[str]:
+        deps = set()
+        for node in ast.walk(ast.parse(source, filename=f"tests/{test}.py")):
+            if isinstance(node, ast.Import) or (
+                isinstance(node, ast.ImportFrom) and node.module in {None, "tests"}
+            ):
+                names = [alias.name for alias in node.names]
+            elif isinstance(node, ast.ImportFrom):
+                names = [node.module or ""]
+            else:
+                continue
+            deps.update(name.removeprefix("tests.").split(".")[0] for name in names)
+        return deps
+
+    # Most test modules have no consumers. Parse only possible importers and
+    # confirm each edge via AST before following it.
+    sources = {
+        test: (root / "tests" / f"{test}.py").read_text(encoding="utf-8")
+        for test in tests - fixtures
+    }
+    dependencies = {}
+    affected = set(fixtures)
+    pending = list(fixtures)
+    while pending:
+        name = pending.pop()
+        for test in tests - affected:
+            if name not in sources[test]:
+                continue
+            if test not in dependencies:
+                dependencies[test] = imports(test, sources[test])
+            if name in dependencies[test]:
+                affected.add(test)
+                pending.append(test)
+    return affected & tests
 
 
-def _derive_backend_tests(changed: list[str], all_tests: list[str]) -> list[str]:
-    all_set = set(all_tests)
-    if any(p in _L2_FOUNDATION_FILES for p in changed):
-        return all_tests
-
-    changed_src_mods = {mod for p in changed if (mod := _src_module_key(p)) is not None}
-    if len(changed_src_mods) >= 3:
-        return all_tests
-
+def _derive_backend_tests(
+    root: Path, changed: set[str], all_tests: set[str]
+) -> set[str]:
     selected: set[str] = set()
-    backend_touched = False
-
+    fixtures: set[str] = set()
+    changed_src_mods = {mod for p in changed if (mod := _src_module_key(p)) is not None}
     for path in changed:
-        if path in {
-            "src/bugpilot/api.py",
-            "src/bugpilot/models.py",
-            "scripts/openapi.py",
-        }:
-            backend_touched = True
-            selected.update(_API_CONTRACT_BUNDLE & all_set)
-        if path.startswith("src/bugpilot/plugin_assets/"):
-            backend_touched = True
-            selected.update({"test_agent_connect", "test_mcp"} & all_set)
+        if path in _CONTRACT_FILES:
+            selected.update(_API_CONTRACT_BUNDLE)
+        elif path.startswith("src/bugpilot/plugin_assets/"):
+            selected.update({"test_agent_connect", "test_mcp"})
         elif path == "src/bugpilot/project_views.py":
-            backend_touched = True
-            selected.update({"test_api", "test_lists", "test_install"} & all_set)
-        elif path in {"src/bugpilot/site.mjs", "tests/site.test.mjs"}:
-            selected.update({"test_site"} & all_set)
+            selected.update(
+                {"test_api", "test_lists", "test_install", "test_scan_schedule_api"}
+            )
+        elif path in _SITE_FILES:
+            selected.add("test_site")
+        elif path in _BROWSER_FILES:
+            selected.update({"test_api", "test_worker"})
+        elif path == "src/bugpilot/pi/bugpilot_guard.ts":
+            selected.add("test_pi_agent")
+        elif path == "src/bugpilot/previews/ci_preview.cjs" or path.startswith(
+            "src/bugpilot/previews/miniprogram-ci/"
+        ):
+            selected.update({"test_wechat_preview", "test_install"})
         elif path == "tests/linux_host.sh":
-            selected.update({"test_linux_host"} & all_set)
+            selected.add("test_linux_host")
+        elif path == "get-started.md":
+            selected.add("test_install")
+        elif path == "LICENSE":
+            selected.add("test_agent_connect")
         elif path in {"scripts/install.py", "scripts/package.py", "tests/release.py"}:
-            backend_touched = True
-            selected.update({"test_install", "test_domain", "test_cli"} & all_set)
-        elif path in {"scripts/check.py", "AGENTS.md"}:
-            selected.update({"test_repair"} & all_set)
+            selected.update({"test_install", "test_domain", "test_cli"})
+        elif path in {"scripts/check.py", "AGENTS.md", ".gitignore"}:
+            selected.update({"test_check", "test_repair"})
         elif path.startswith("tests/") and path.endswith(".py"):
-            stem = Path(path).stem
-            if stem in all_set:
-                selected.add(stem)
-            elif stem == "pi_stub":
-                selected.update({"test_pi_agent", "test_worker", "test_cli"} & all_set)
-            elif stem == "browser":
-                selected.update({"test_api"} & all_set)
+            fixtures.add(Path(path).stem)
+        elif (
+            _src_module_key(path) or path.startswith("web/") or path == ".node-version"
+        ):
+            continue
+        elif path.startswith(("src/", "tests/", "scripts/")) or not path.endswith(
+            (".md", ".rst", ".txt")
+        ):
+            raise ValueError(f"没有为 {path} 配置增量检查，请核对路径或运行 --full。")
+    if fixtures:
+        # Removed modules have no import graph left to inspect.
+        if any(not (root / "tests" / f"{name}.py").is_file() for name in fixtures):
+            return all_tests
+        selected.update(_fixture_users(root, fixtures, all_tests))
+        if "pi_stub" in fixtures:
+            selected.update({"test_pi_agent", "test_worker", "test_cli"})
+        if fixtures - all_tests - {"pi_stub"}:
+            return all_tests
 
+    # The contract bundle covers the API and model hubs. Avoid parsing the
+    # entire project for a routine field change.
+    changed_src_mods -= {"api", "models"}
     if changed_src_mods:
-        backend_touched = True
         src_files: dict[str, Path] = {}
-        for py in SRC_PKG.rglob("*.py"):
-            rel = py.relative_to(ROOT).as_posix()
+        for py in (root / "src/bugpilot").rglob("*.py"):
+            rel = py.relative_to(root).as_posix()
             if mod_key := _src_module_key(rel):
                 src_files[mod_key] = py
+        if changed_src_mods - src_files.keys():
+            return all_tests
         known_mods = set(src_files)
         src_imports = {
             mod: _extract_bugpilot_imports(py, mod, known_mods)
             for mod, py in src_files.items()
         }
         test_imports = {
-            t: _extract_bugpilot_imports(TESTS_DIR / f"{t}.py", None, known_mods)
+            t: _extract_bugpilot_imports(root / "tests" / f"{t}.py", None, known_mods)
             for t in all_tests
         }
 
@@ -537,16 +672,13 @@ def _derive_backend_tests(changed: list[str], all_tests: list[str]) -> list[str]
             "cli.diagnostics",
         }
         for mod in changed_src_mods:
-            if mod in {"api", "models"}:
-                # Handled by _API_CONTRACT_BUNDLE above; do not pull in every
-                # preview suite that merely imports create_app() or Pydantic models.
-                continue
             if mod == "mcp_server":
                 selected.add("test_mcp")
                 continue
             if mod == "operations":
-                selected.update({"test_api", "test_mcp"} & all_set)
+                selected.update({"test_api", "test_mcp"})
                 continue
+            associated: set[str] = set()
             affected = {mod} | {
                 s
                 for s, deps in src_imports.items()
@@ -554,431 +686,386 @@ def _derive_backend_tests(changed: list[str], all_tests: list[str]) -> list[str]
             }
             for test_mod, t_deps in test_imports.items():
                 if t_deps & affected:
-                    selected.add(test_mod)
+                    associated.add(test_mod)
             if mod in src_imports.get("api", set()):
-                selected.add("test_api")
+                associated.add("test_api")
             if mod in src_imports.get("mcp_server", set()):
-                selected.add("test_mcp")
+                associated.add("test_mcp")
             if mod in src_imports.get("operations", set()):
-                selected.update({"test_api", "test_mcp"} & all_set)
+                associated.update({"test_api", "test_mcp"})
             if mod in cli_hubs or any(
                 mod in src_imports.get(h, set()) for h in cli_hubs
             ):
-                selected.add("test_cli")
+                associated.add("test_cli")
             if mod == "worker" or mod in src_imports.get("worker", set()):
-                selected.update({"test_worker", "test_release_merge"} & all_set)
+                associated.update({"test_worker", "test_release_merge"})
             if mod == "preview" or mod in src_imports.get("preview", set()):
-                selected.update({"test_preview", "test_build_preview"} & all_set)
+                associated.update({"test_preview", "test_build_preview"})
 
             stem = mod.rsplit(".", 1)[-1]
             if stem and stem != "__init__":
                 for test_mod in all_tests:
                     tokens = test_mod.removeprefix("test_").split("_")
                     if test_mod == f"test_{stem}" or stem in tokens:
-                        selected.add(test_mod)
+                        associated.add(test_mod)
 
-    if backend_touched and not selected:
-        return all_tests
+            if not associated and not mod.startswith("plugin_assets."):
+                return all_tests
+            selected.update(associated)
+    if missing := selected - all_tests:
+        raise ValueError(f"缺少关联测试模块：{', '.join(sorted(missing))}")
+    return selected
 
-    return sorted(
-        selected & all_set,
-        key=lambda m: (-_MODULE_WEIGHTS.get(m, _DEFAULT_WEIGHT), m),
+
+# Invoke the installed JS entry points through the selected Node, including
+# on Windows where node_modules/.bin contains shell and .cmd wrappers.
+_VITEST = ["node", "node_modules/vitest/vitest.mjs"]
+_VITEST_ALL = [*_VITEST, "run", "--passWithNoTests=false"]
+
+
+def _web_commands(root: Path, changed: set[str], full: bool) -> dict[str, list[str]]:
+    web = root / "web"
+    files = sorted(p.removeprefix("web/") for p in changed if p.startswith("web/"))
+    existing = [p for p in files if (web / p).is_file()]
+    contract = bool(changed & _CONTRACT_FILES)
+    commands = {}
+    if full or contract or changed & {"web/src/schema.d.ts", "web/scripts/schema.mjs"}:
+        commands["web:schema:check"] = ["node", "scripts/schema.mjs", "--check"]
+    if full or contract or files or ".node-version" in changed:
+        commands["web:typecheck"] = [
+            "node",
+            "node_modules/vue-tsc/bin/vue-tsc.js",
+            "--noEmit",
+        ]
+    if not (full or files or ".node-version" in changed):
+        return commands
+
+    lint = ["node", "node_modules/eslint/bin/eslint.js"]
+    fmt = ["node", "node_modules/prettier/bin/prettier.cjs", "--check"]
+    code = [
+        p
+        for p in existing
+        if p.endswith((".ts", ".vue", ".js", ".mjs", ".cjs")) and p != "src/schema.d.ts"
+    ]
+    formatted = [
+        p
+        for p in existing
+        if p.endswith(
+            (".ts", ".vue", ".js", ".mjs", ".cjs", ".scss", ".css", ".json", ".html")
+        )
+        and p not in ("src/schema.d.ts", "package-lock.json")
+    ]
+    if full or changed & {
+        "web/eslint.config.js",
+        "web/package.json",
+        "web/package-lock.json",
+    }:
+        commands["web:lint"] = [*lint, "."]
+    elif code:
+        commands["web:eslint"] = [*lint, "--", *code]
+    if full or changed & {
+        "web/.prettierignore",
+        "web/.prettierrc.json",
+        "web/package.json",
+        "web/package-lock.json",
+    }:
+        commands["web:format:check"] = [*fmt, "."]
+    elif formatted:
+        commands["web:prettier"] = [*fmt, "--", *formatted]
+
+    # related cannot reconstruct removed edges, dynamic views or style/asset
+    # imports. For one ordinary source, fall back if Vitest finds no tests.
+    if (
+        full
+        or changed & _FULL_VITEST_TRIGGERS
+        or len(code) != len(files)
+        or len(code) != 1
+        or code[0].startswith(("src/views/", "scripts/"))
+        or re.search(
+            r"\bimport\s*(?:\(|\.meta\.glob)",
+            (web / code[0]).read_text(encoding="utf-8"),
+        )
+    ):
+        commands["web:vitest"] = _VITEST_ALL
+    else:
+        commands["web:vitest:related"] = [
+            *_VITEST,
+            "related",
+            "--run",
+            "--passWithNoTests=false",
+            *code,
+        ]
+    if full or "web:vitest" in commands or any(p.endswith(".vue") for p in files):
+        commands["web:build"] = ["node", "node_modules/vite/bin/vite.js", "build"]
+    return commands
+
+
+def _run_command(
+    root: Path, label: str, argv: list[str], env: dict[str, str], cancel: Event
+) -> TaskResult:
+    cwd = root / "web" if label.startswith("web:") else root
+    result = _run_process_group(label, argv, cwd=cwd, env=env, cancel=cancel)
+    if (
+        label == "web:vitest:related"
+        and not result.ok
+        and "No test files found" in result.output
+        and not cancel.is_set()
+    ):
+        print("Vitest related 未命中，补跑全量前端单测。", flush=True)
+        fallback = _run_process_group(
+            "web:vitest", _VITEST_ALL, cwd=cwd, env=env, cancel=cancel
+        )
+        return TaskResult(
+            fallback.label,
+            fallback.ok,
+            result.elapsed + fallback.elapsed,
+            fallback.output,
+        )
+    return result
+
+
+def _report(results: list[TaskResult], start: float) -> int:
+    units = [r for r in results if r.label.startswith("unittest:")]
+    failed = [r for r in results if not r.ok]
+    if units:
+        total = skipped = live = 0
+        for r in units:
+            ran = re.search(r"^Ran (\d+) tests? in ", r.output, re.M)
+            if ran:
+                total += int(ran[1])
+            if r.ok and (not ran or int(ran[1]) == 0):
+                failed.append(
+                    TaskResult(r.label, False, r.elapsed, "未检测到 unittest 执行结果")
+                )
+            reasons = re.findall(r"\.\.\. skipped (.+)$", r.output, re.M)
+            for reason in sorted(set(reasons)):
+                count = reasons.count(reason)
+                skipped += count
+                if "显式启用后调用本机真实 Pi 模型" in reason:
+                    live += count
+                else:
+                    print(f"  SKIP  {r.label} ×{count}  {reason}")
+        print(
+            f"unittest 共 {total}，跳过 {skipped}（真实模型关闭 {live}，其他缺口 {skipped - live}），失败模块 {sum(not r.ok for r in units)}"
+        )
+        slowest = sorted(units, key=lambda r: -r.elapsed)[:5]
+        print(
+            "最慢模块: "
+            + ", ".join(
+                f"{r.label.removeprefix('unittest:')}={r.elapsed:.1f}s" for r in slowest
+            )
+        )
+    checks = [r for r in results if not r.label.startswith("unittest:")]
+    if checks:
+        print("检查耗时: " + ", ".join(f"{r.label}={r.elapsed:.1f}s" for r in checks))
+    elapsed = time.monotonic() - start
+    if failed:
+        print(
+            f"验证未通过（失败 {len(failed)} 项，总耗时 {elapsed:.2f}s）。",
+            file=sys.stderr,
+        )
+        for item in failed:
+            print(f"\n--- {item.label} ({item.elapsed:.2f}s) ---", file=sys.stderr)
+            print("\n".join(item.output.strip().splitlines()[-45:]), file=sys.stderr)
+        return 1
+    print(f"所选检查通过（共 {len(results)} 项任务，总墙钟耗时 {elapsed:.2f}s）。")
+    return 0
+
+
+def _check(
+    root: Path, changed: set[str], args: argparse.Namespace, start: float
+) -> int:
+    full = args.full or _requires_full(root, changed)
+    if (
+        full
+        and not args.frontend_only
+        and (
+            sys.platform != "darwin" or not os.access("/usr/bin/sandbox-exec", os.X_OK)
+        )
+    ):
+        raise RuntimeError(
+            "完整后端回归必须在支持 Seatbelt 的 macOS 上运行。可用 --frontend-only 单独检查前端。"
+        )
+    all_tests = {p.stem for p in (root / "tests").glob("test_*.py")}
+    python_bin = _python_bin()
+    commands = {}
+    tests = set()
+    if not args.frontend_only:
+        tests = all_tests if full else _derive_backend_tests(root, changed, all_tests)
+        if not all_tests and (
+            full or any(p.startswith(("tests/", "src/", "scripts/")) for p in changed)
+        ):
+            raise RuntimeError("未发现后端单测模块。")
+        targets = (
+            ["src", "tests", "scripts"]
+            if full
+            else sorted(
+                p for p in changed if p.endswith(".py") and (root / p).is_file()
+            )
+        )
+        if targets:
+            ruff = str(_ruff_bin(python_bin))
+            commands["ruff:check"] = [ruff, "check", "--", *targets]
+            commands["ruff:format"] = [ruff, "format", "--check", "--", *targets]
+        if full or changed & _SITE_FILES:
+            commands["node:site.test.mjs"] = ["node", "--test", "tests/site.test.mjs"]
+        if full or changed & _BROWSER_FILES:
+            commands["node:browser"] = ["node", "--check", "tests/browser.cjs"]
+        if full or "src/bugpilot/pi/bugpilot_guard.ts" in changed:
+            commands["node:guard"] = [
+                "node",
+                "--check",
+                "src/bugpilot/pi/bugpilot_guard.ts",
+            ]
+    if not args.backend_only:
+        commands.update(_web_commands(root, changed, full))
+    if args.skip_web_build and commands.pop("web:build", None):
+        print("已显式跳过 web:build，本次仅作局部验证。")
+    if args.frontend_only or args.backend_only:
+        print("本次仅验证" + ("前端" if args.frontend_only else "后端") + "。")
+    if not tests and not commands:
+        if args.frontend_only or args.backend_only:
+            raise ValueError("所选范围没有可执行的检查。")
+        print("[L0] 纯说明文字改动，无需运行单测。")
+        return 0
+
+    needs_node = any(argv[0] == "node" for argv in commands.values()) or bool(
+        tests
+        & {
+            "test_pi_agent",
+            "test_wechat_preview",
+            "test_build_preview",
+            "test_android_preview",
+            "test_ios_preview",
+            "test_static_preview",
+        }
     )
+    node_dir = _node_bin_dir(root) if needs_node or tests else None
+    if needs_node and node_dir is None:
+        raise RuntimeError("未找到 .node-version 指定的 Node.js，请核对版本和 PATH。")
+    env = _clean_base_env(node_dir)
+    if args.staged and any(cmd.startswith("web:") for cmd in commands):
+        # Vite and Vitest write caches below node_modules. Don't share the
+        # caller's writable dependency directory with the staged checkout.
+        shutil.copytree(
+            ROOT / "web/node_modules",
+            root / "web/node_modules",
+            symlinks=True,
+            ignore=shutil.ignore_patterns(".vite", ".vite-temp"),
+        )
+    for key, argv in commands.items():
+        if key.startswith("web:") and not (root / "web" / argv[1]).is_file():
+            raise RuntimeError(f"{key} 缺少 {argv[1]}，请检查前端依赖。")
+
+    mode = "L2" if full else "L1"
+    source = "--full" if args.full else "--staged" if args.staged else "incremental"
+    print(
+        f"[{mode} {source}] 并行度={args.jobs} | 后端单测模块={len(tests)}/{len(all_tests)}",
+        flush=True,
+    )
+    results = []
+    cancel = Event()
+    build = commands.pop("web:build", None)
+    with ThreadPoolExecutor(max_workers=args.jobs) as pool:
+        futures = []
+        try:
+            for mod in sorted(
+                tests, key=lambda m: (-_MODULE_WEIGHTS.get(m, _DEFAULT_WEIGHT), m)
+            ):
+                futures.append(
+                    pool.submit(
+                        _run_isolated_unittest, root, python_bin, mod, env, cancel
+                    )
+                )
+            for label, argv in commands.items():
+                task_env = (
+                    dict(env, BUGPILOT_SCHEMA_PYTHON=str(python_bin))
+                    if label == "web:schema:check"
+                    else env
+                )
+                futures.append(
+                    pool.submit(_run_command, root, label, argv, task_env, cancel)
+                )
+            for future in as_completed(futures):
+                result = future.result()
+                results.append(result)
+                if not result.ok:
+                    print(f"  FAIL  {result.elapsed:5.2f}s  {result.label}", flush=True)
+        except BaseException:
+            cancel.set()
+            for future in futures:
+                future.cancel()
+            raise
+
+    if build and all(r.ok for r in results):
+        results.append(_run_command(root, "web:build", build, env, cancel))
+    return _report(results, start)
 
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
-        description="BugPilot 智能增量（L0/L1）与多核并行全量（L2）验证工具"
+        description="BugPilot 增量（L0/L1）与多核并行全量（L2）验证"
     )
-    mode_group = parser.add_mutually_exclusive_group()
-    mode_group.add_argument(
-        "--staged", action="store_true", help="按 Git 暂存区改动运行提交前门禁验证"
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--staged", action="store_true", help="检查 Git 暂存区快照")
+    mode.add_argument(
+        "--files", nargs="+", metavar="PATH", help="指定相对当前目录或绝对文件路径"
     )
-    mode_group.add_argument(
-        "--files",
-        nargs="+",
-        metavar="PATH",
-        help="显式指定变更相对路径列表（不调用 git）",
-    )
-    mode_group.add_argument(
-        "--full", action="store_true", help="运行 L2 多核并行全量回归验证"
-    )
+    mode.add_argument("--full", action="store_true", help="运行 L2 全量回归")
     parser.add_argument(
         "-j",
         "--jobs",
         type=int,
         default=min(4, max(2, os.cpu_count() or 4)),
-        help="并行工作线程上限（默认 4，规避 macOS sandbox-exec / git 内核锁争用）",
+        help="并行工作线程上限",
     )
-    parser.add_argument(
+    scope = parser.add_mutually_exclusive_group()
+    scope.add_argument(
         "--backend-only", action="store_true", help="仅执行后端检查与单测"
     )
-    parser.add_argument("--frontend-only", action="store_true", help="仅执行前端检查")
+    scope.add_argument("--frontend-only", action="store_true", help="仅执行前端检查")
     parser.add_argument(
-        "--skip-web-build", action="store_true", help="--full 模式下跳过最终 vite build"
+        "--skip-web-build", action="store_true", help="显式省略 Vite 构建，仅作局部验证"
     )
     args = parser.parse_args(argv)
-
-    t_start = time.perf_counter()
-    python_bin, has_venv = _python_bin()
-    ruff_bin = _ruff_bin(python_bin)
-    all_tests = _all_test_modules()
-
-    if args.full:
-        changed: list[str] = []
-    elif args.files is not None:
-        changed = sorted(
-            {Path(p).as_posix().lstrip("./") for p in args.files if p.strip()}
+    if args.jobs < 1:
+        parser.error("--jobs 必须为正数")
+    start = time.monotonic()
+    try:
+        if args.full:
+            return _check(ROOT, set(), args, start)
+        initial = _staged_diff() if args.staged else None
+        changed = set(
+            _explicit_paths(args.files)
+            if args.files
+            else _collect_git_changes(staged=args.staged)
         )
-    else:
-        changed = _collect_git_changes(staged=args.staged)
         if not changed:
             print("未检测到待验证的改动（如需全量回归请加 --full）。")
             return 0
-
-    # Determine required tasks.
-    run_backend = not args.frontend_only
-    run_frontend = not args.backend_only
-
-    selected_tests: list[str] = []
-    ruff_targets: list[str] = []
-    run_site_mjs = False
-    run_schema_check = False
-    run_vue_tsc = False
-    run_web_build = False
-    eslint_rel_files: list[str] = []
-    prettier_rel_files: list[str] = []
-    vitest_mode: str = "none"  # "none" | "related" | "full"
-    vitest_rel_files: list[str] = []
-
-    if args.full:
-        if run_backend:
-            selected_tests = sorted(
-                all_tests,
-                key=lambda m: (-_MODULE_WEIGHTS.get(m, _DEFAULT_WEIGHT), m),
-            )
-            ruff_targets = ["src", "tests", "scripts"]
-            run_site_mjs = (TESTS_DIR / "site.test.mjs").is_file()
-        if run_frontend:
-            run_schema_check = has_venv
-            run_vue_tsc = True
-            vitest_mode = "full"
-            run_web_build = not args.skip_web_build
-    else:
-        existing = [p for p in changed if (ROOT / p).is_file()]
-        if run_backend:
-            selected_tests = _derive_backend_tests(changed, all_tests)
-            ruff_targets = [p for p in existing if p.endswith(".py")]
-            if any(
-                p in {"src/bugpilot/site.mjs", "tests/site.test.mjs"} for p in changed
-            ):
-                run_site_mjs = (TESTS_DIR / "site.test.mjs").is_file()
-
-        if run_frontend:
-            api_contract_changed = any(
-                p
-                in {
-                    "src/bugpilot/api.py",
-                    "src/bugpilot/models.py",
-                    "scripts/openapi.py",
-                }
-                for p in changed
-            )
-            web_changed = [p for p in changed if p.startswith("web/")]
-            web_existing_rel = [
-                p.removeprefix("web/") for p in existing if p.startswith("web/")
-            ]
-            if (
-                api_contract_changed
-                or "web/src/schema.d.ts" in changed
-                or "web/scripts/schema.mjs" in changed
-            ):
-                run_schema_check = has_venv
-            if api_contract_changed or any(
-                p.endswith((".vue", ".ts"))
-                or p in {"web/tsconfig.json", "web/package.json"}
-                for p in changed
-            ):
-                run_vue_tsc = True
-
-            eslint_rel_files = [
-                rel
-                for rel in web_existing_rel
-                if rel.endswith((".ts", ".vue", ".js", ".mjs"))
-                and rel != "src/schema.d.ts"
-            ]
-            prettier_rel_files = [
-                rel
-                for rel in web_existing_rel
-                if rel.endswith(
-                    (".ts", ".vue", ".js", ".mjs", ".scss", ".css", ".json", ".html")
-                )
-            ]
-
-            if any(p in _FULL_VITEST_TRIGGERS for p in changed):
-                vitest_mode = "full"
-            elif web_changed:
-                rel_candidates = [
-                    rel
-                    for rel in web_existing_rel
-                    if rel.endswith((".ts", ".vue", ".js", ".mjs"))
-                ]
-                if rel_candidates:
-                    vitest_mode = "related"
-                    vitest_rel_files = rel_candidates
-
-            if any(
-                p
-                in {
-                    "web/package.json",
-                    "web/package-lock.json",
-                    "web/vite.config.ts",
-                    "web/index.html",
-                }
-                for p in changed
-            ):
-                run_web_build = not args.skip_web_build
-
-    needs_node = (
-        run_site_mjs
-        or run_schema_check
-        or run_vue_tsc
-        or run_web_build
-        or vitest_mode != "none"
-        or bool(eslint_rel_files)
-        or bool(prettier_rel_files)
-        or (args.full and run_frontend)
-    )
-    node_dir = _node_bin_dir() if needs_node else None
-    base_env = _clean_base_env(node_dir)
-
-    has_any_task = bool(
-        selected_tests
-        or ruff_targets
-        or run_site_mjs
-        or run_schema_check
-        or run_vue_tsc
-        or run_web_build
-        or vitest_mode != "none"
-        or eslint_rel_files
-        or prettier_rel_files
-        or (args.full and run_frontend)
-    )
-    if not has_any_task:
-        elapsed = time.perf_counter() - t_start
-        print(f"[L0] 纯文档或非执行资产变更，无需运行单测（{elapsed:.2f}s）。")
-        return 0
-
-    mode_tag = (
-        "L2 --full"
-        if args.full
-        else ("L1 --staged" if args.staged else "L1 incremental")
-    )
-    print(
-        f"[{mode_tag}] 并行度={args.jobs} | 后端单测模块={len(selected_tests)}/{len(all_tests)}",
-        flush=True,
-    )
-
-    results: list[TaskResult] = []
-    unit_results: list[TaskResult] = []
-
-    with ThreadPoolExecutor(max_workers=max(1, args.jobs)) as pool:
-        futures: dict[Future[TaskResult], str] = {}
-
-        # 1. Backend unittest modules (LPT order).
-        for mod in selected_tests:
-            fut = pool.submit(_run_isolated_unittest, python_bin, mod)
-            futures[fut] = f"unittest:{mod}"
-
-        # 2. Ruff lint & format check.
-        if ruff_targets:
-            if ruff_bin is None:
-                print(
-                    "未找到 ruff 可执行文件，请检查 pyenv / 开发环境。", file=sys.stderr
-                )
-                return 1
-            futures[
-                pool.submit(
-                    _run_process_group,
-                    "ruff:check",
-                    [str(ruff_bin), "check", "--", *ruff_targets],
-                    cwd=ROOT,
-                    env=base_env,
-                )
-            ] = "ruff:check"
-            futures[
-                pool.submit(
-                    _run_process_group,
-                    "ruff:format",
-                    [str(ruff_bin), "format", "--check", "--", *ruff_targets],
-                    cwd=ROOT,
-                    env=base_env,
-                )
-            ] = "ruff:format"
-
-        # 3. Edge Worker site.test.mjs.
-        if run_site_mjs:
-            futures[
-                pool.submit(
-                    _run_process_group,
-                    "node:site.test.mjs",
-                    ["node", "--test", "tests/site.test.mjs"],
-                    cwd=ROOT,
-                    env=base_env,
-                )
-            ] = "node:site.test.mjs"
-
-        # 4. Frontend read-only checks (parallelized!).
-        if run_schema_check:
-            futures[
-                pool.submit(
-                    _run_process_group,
-                    "web:schema:check",
-                    ["node", "scripts/schema.mjs", "--check"],
-                    cwd=WEB_DIR,
-                    env=base_env,
-                )
-            ] = "web:schema:check"
-
-        if args.full and run_frontend:
-            futures[
-                pool.submit(
-                    _run_process_group,
-                    "web:lint",
-                    ["npm", "run", "lint"],
-                    cwd=WEB_DIR,
-                    env=base_env,
-                )
-            ] = "web:lint"
-            futures[
-                pool.submit(
-                    _run_process_group,
-                    "web:format:check",
-                    ["npm", "run", "format:check"],
-                    cwd=WEB_DIR,
-                    env=base_env,
-                )
-            ] = "web:format:check"
-        else:
-            if eslint_rel_files:
-                futures[
-                    pool.submit(
-                        _run_process_group,
-                        "web:eslint",
-                        ["./node_modules/.bin/eslint", "--", *eslint_rel_files],
-                        cwd=WEB_DIR,
-                        env=base_env,
-                    )
-                ] = "web:eslint"
-            if prettier_rel_files:
-                futures[
-                    pool.submit(
-                        _run_process_group,
-                        "web:prettier",
-                        [
-                            "./node_modules/.bin/prettier",
-                            "--check",
-                            "--",
-                            *prettier_rel_files,
-                        ],
-                        cwd=WEB_DIR,
-                        env=base_env,
-                    )
-                ] = "web:prettier"
-
-        if run_vue_tsc:
-            futures[
-                pool.submit(
-                    _run_process_group,
-                    "web:typecheck",
-                    ["./node_modules/.bin/vue-tsc", "--noEmit"],
-                    cwd=WEB_DIR,
-                    env=base_env,
-                )
-            ] = "web:typecheck"
-
-        if vitest_mode == "full":
-            futures[
-                pool.submit(
-                    _run_process_group,
-                    "web:vitest",
-                    ["./node_modules/.bin/vitest", "run"],
-                    cwd=WEB_DIR,
-                    env=base_env,
-                )
-            ] = "web:vitest"
-        elif vitest_mode == "related" and vitest_rel_files:
-            futures[
-                pool.submit(
-                    _run_process_group,
-                    "web:vitest:related",
-                    [
-                        "./node_modules/.bin/vitest",
-                        "related",
-                        "--run",
-                        *vitest_rel_files,
-                    ],
-                    cwd=WEB_DIR,
-                    env=base_env,
-                )
-            ] = "web:vitest:related"
-
-        for fut in as_completed(futures):
-            res = fut.result()
-            results.append(res)
-            if res.label.startswith("unittest:"):
-                unit_results.append(res)
-            if not res.ok:
-                print(f"  FAIL  {res.elapsed:5.2f}s  {res.label}", flush=True)
-
-    failed = [r for r in results if not r.ok]
-
-    # Run vite build sequentially after parallel read-only checks to avoid web/dist races.
-    if not failed and run_web_build:
-        build_res = _run_process_group(
-            "web:build",
-            ["./node_modules/.bin/vite", "build"],
-            cwd=WEB_DIR,
-            env=base_env,
-            timeout=120.0,
-        )
-        results.append(build_res)
-        if not build_res.ok:
-            failed.append(build_res)
-            print(f"  FAIL  {build_res.elapsed:5.2f}s  {build_res.label}", flush=True)
-
-    total_elapsed = time.perf_counter() - t_start
-
-    if unit_results:
-        slowest = sorted(unit_results, key=lambda r: -r.elapsed)[:5]
-        top_summary = ", ".join(
-            f"{r.label.removeprefix('unittest:')}={r.elapsed:.1f}s" for r in slowest
-        )
-        print(f"最慢模块: {top_summary}")
-
-    non_unit = [r for r in results if not r.label.startswith("unittest:")]
-    if non_unit:
-        other_summary = ", ".join(
-            f"{r.label}={r.elapsed:.1f}s"
-            for r in sorted(non_unit, key=lambda r: -r.elapsed)
-        )
-        print(f"检查耗时: {other_summary}")
-
-    if failed:
-        print(
-            f"\n验证未通过（失败 {len(failed)} 项，总耗时 {total_elapsed:.2f}s）：",
-            file=sys.stderr,
-        )
-        for item in failed:
-            print(f"\n--- {item.label} ({item.elapsed:.2f}s) ---", file=sys.stderr)
-            tail = "\n".join(item.output.strip().splitlines()[-45:])
-            print(tail, file=sys.stderr)
+        if not args.staged:
+            return _check(ROOT, changed, args, start)
+        with tempfile.TemporaryDirectory(prefix="bp-index-") as tmp:
+            root = Path(tmp).resolve()
+            _export_index(root, changed)
+            if initial != _staged_diff():
+                raise RuntimeError("导出时暂存区发生变化，请重新验证。")
+            result = _check(root, changed, args, start)
+            if not result and initial != _staged_diff():
+                raise RuntimeError("验证期间暂存区发生变化，请重新验证。")
+            return result
+    except KeyboardInterrupt:
+        print("验证已取消。", file=sys.stderr)
+        return 130
+    except (
+        OSError,
+        ValueError,
+        RuntimeError,
+        SyntaxError,
+        subprocess.SubprocessError,
+    ) as exc:
+        print(f"验证失败：{exc}", file=sys.stderr)
         return 1
-
-    print(
-        f"全部检查通过（共 {len(results)} 项任务，总墙钟耗时 {total_elapsed:.2f}s）。"
-    )
-    return 0
 
 
 if __name__ == "__main__":

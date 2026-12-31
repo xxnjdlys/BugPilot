@@ -28,11 +28,9 @@ _FIXTURE_TEMPLATE_DIR: tempfile.TemporaryDirectory[str] | None = None
 def _worker_fixture_template() -> Path:
     global _FIXTURE_TEMPLATE_DIR
     if _FIXTURE_TEMPLATE_DIR is None:
-        _FIXTURE_TEMPLATE_DIR = tempfile.TemporaryDirectory(
-            prefix="bugpilot-worker-tpl-"
-        )
-        atexit.register(_FIXTURE_TEMPLATE_DIR.cleanup)
-        tpl = Path(_FIXTURE_TEMPLATE_DIR.name).resolve() / "repo"
+        template = tempfile.TemporaryDirectory(prefix="bugpilot-worker-tpl-")
+        atexit.register(template.cleanup)
+        tpl = Path(template.name).resolve() / "repo"
         tpl.mkdir()
         git_env = {
             "PATH": os.environ["PATH"],
@@ -74,6 +72,7 @@ def _worker_fixture_template() -> Path:
             [*base_git, "commit", "-qm", "Seed isolated pagination regression"],
             env=git_env,
         )
+        _FIXTURE_TEMPLATE_DIR = template
     return Path(_FIXTURE_TEMPLATE_DIR.name).resolve() / "repo"
 
 

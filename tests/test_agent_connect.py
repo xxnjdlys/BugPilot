@@ -75,6 +75,29 @@ class AgentConnectTests(unittest.TestCase):
                             self.assertIn(flag, out)
                         self.assertEqual(list((self.home / ".cursor").iterdir()), [])
 
+    def test_portable_installer_does_not_prompt_into_captured_output(self):
+        portable = self.portable()
+        master, slave = os.openpty()
+        self.addCleanup(os.close, master)
+        with (
+            os.fdopen(slave, "r") as inp,
+            patch("sys.stdin", inp),
+            patch("sys.stdout", _FakeTTY()),
+            patch("builtins.input", side_effect=AssertionError("invisible prompt")),
+            patch(
+                "getpass.getpass", side_effect=AssertionError("invisible secret prompt")
+            ),
+        ):
+            self.assertIsNone(
+                portable["interactive_multiselect"]("选择", {"codex": True})
+            )
+            rc, out = self.invoke(portable, stdin=inp)
+            self.assertEqual(rc, 1, out)
+            self.assertIn("非交互模式", out)
+            rc, out = self.invoke(portable, "--agent", "codex", stdin=inp)
+            self.assertEqual(rc, 2, out)
+            self.assertIn("缺少个人邀请码", out)
+
     def test_host_uninstall_preserves_targets_before_subcommand(self):
         custom = self.tmp / "custom"
         self.assertEqual(self.invoke(None, "--path", str(custom))[0], 0)

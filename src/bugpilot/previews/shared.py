@@ -16,6 +16,7 @@ import os
 from pathlib import Path, PurePosixPath
 import re
 import secrets
+import selectors
 import shutil
 import signal
 import stat
@@ -536,11 +537,12 @@ def kill_group(process: subprocess.Popen, grace=5) -> None:
             continue
 
 
-def _ps() -> list[tuple[int, int, bytes]]:
-    """(pid, uid, command line) of every process; a listing that cannot be read is empty."""
+def _ps(*, commands=True) -> list[tuple[int, int, bytes]] | None:
+    """Return process identities or None if the listing cannot be read."""
+    fields = "pid=,uid=,command=" if commands else "pid=,uid="
     try:
         listing = subprocess.run(
-            ["/bin/ps", "-axo", "pid=,uid=,command="],
+            ["/bin/ps", "-axo", fields],
             capture_output=True,
             text=True,
             errors="replace",
@@ -549,12 +551,13 @@ def _ps() -> list[tuple[int, int, bytes]]:
             check=True,
         ).stdout
     except (OSError, subprocess.SubprocessError):
-        return []
+        return None
     found = []
     for line in listing.splitlines():
         parts = line.strip().split(None, 2)
-        if len(parts) == 3 and parts[1].isdigit():
-            found.append((int(parts[0]), int(parts[1]), parts[2].encode()))
+        if len(parts) >= 2 and parts[1].isdigit():
+            command = parts[2].encode() if len(parts) == 3 else b""
+            found.append((int(parts[0]), int(parts[1]), command))
     return found
 
 
@@ -563,12 +566,17 @@ def leftovers(run: Path) -> list[int]:
     return _related(str(run).encode())
 
 
-def session_members(leader: int) -> list[int]:
+def session_members(leader: int, *, required=False) -> list[int]:
     """Processes still in the session, or the process group, that a sandboxed step started
     (its PID leads both). Checked through getpgid/getsid: `ps -o sess` prints 0 on current
     macOS. A process that called setsid is out of reach, by design."""
+    listing = _ps(commands=False)
+    if listing is None:
+        if required:
+            raise PreviewError("无法检查构建残留进程")
+        return []
     found = []
-    for pid, uid, _ in _ps():
+    for pid, uid, _ in listing:
         if uid == os.getuid() and pid != os.getpid():
             try:
                 if os.getpgid(pid) == leader or os.getsid(pid) == leader:
@@ -581,7 +589,7 @@ def session_members(leader: int) -> list[int]:
 def _related(needle: bytes) -> list[int]:
     return [
         pid
-        for pid, uid, command in _ps()
+        for pid, uid, command in _ps() or ()
         if uid == os.getuid() and pid != os.getpid() and needle in command
     ]
 
@@ -1239,59 +1247,89 @@ def run_logged(
         stdin=subprocess.PIPE if stdin is not None else subprocess.DEVNULL,
         stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT,
+        bufsize=0,
         start_new_session=True,
     )
     stream = process.stdout
     assert stream is not None
-
-    def pump():
-        while chunk := stream.read1(65536):
-            log.write(chunk)
-
-    reader: threading.Thread | None = None
     try:
         if on_start is not None:
             on_start(process.pid)
-        reader = threading.Thread(target=pump, daemon=True)
-        reader.start()
-        if stdin is not None:
-            try:
-                process.stdin.write(stdin)
-                process.stdin.close()
-            except (BrokenPipeError, OSError):
-                pass
-        deadline = time.monotonic() + timeout
+        # A descendant can inherit either pipe. Keep both nonblocking and owned by
+        # this thread so cancellation never waits on a buffered reader or writer.
+        pending = memoryview(stdin or b"")
         beat = time.monotonic()
-        try:
-            while process.poll() is None:
+        deadline = beat + timeout
+        draining = False
+        with selectors.DefaultSelector() as pipes:
+            os.set_blocking(stream.fileno(), False)
+            pipes.register(stream, selectors.EVENT_READ)
+            if process.stdin is not None:
+                os.set_blocking(process.stdin.fileno(), False)
+                pipes.register(process.stdin, selectors.EVENT_WRITE)
+            while process.poll() is None or pipes.get_map():
                 if cancel():
                     raise Cancelled("已取消")
                 now = time.monotonic()
-                if now > deadline:
-                    raise Cancelled("超时")
+                if process.returncode is not None and not draining:
+                    # Allow only a bounded drain after the leader exits. In
+                    # particular a detached writer may never send EOF.
+                    draining = True
+                    deadline = min(deadline, now + 0.5)
+                    if process.stdin is not None and not process.stdin.closed:
+                        pipes.unregister(process.stdin)
+                        process.stdin.close()
                 if pulse and now - beat >= 10:
                     beat = now
                     pulse()
-                remaining = deadline - time.monotonic()
-                if remaining <= 0:
+                wait = min(0.5, deadline - time.monotonic())
+                if wait <= 0:
+                    if draining:
+                        raise PreviewError("构建结束后输出管道未关闭")
                     raise Cancelled("超时")
-                try:
-                    process.wait(timeout=min(0.5, remaining))
-                    break
-                except subprocess.TimeoutExpired:
-                    pass
-        except BaseException:
-            kill_group(process)
-            reader.join(timeout=10)
-            raise
-        reader.join(timeout=10)
+                if not pipes.get_map():
+                    try:
+                        process.wait(timeout=wait)
+                    except subprocess.TimeoutExpired:
+                        pass
+                    continue
+                for key, _ in pipes.select(wait):
+                    if key.fileobj is stream:
+                        chunk = stream.read(65536)
+                        if chunk:
+                            log.write(chunk)
+                        elif chunk == b"":
+                            pipes.unregister(stream)
+                    else:
+                        try:
+                            written = process.stdin.write(pending)
+                        except BrokenPipeError:
+                            written = 0
+                        if written:
+                            pending = pending[written:]
+                        if not pending or written == 0:
+                            pipes.unregister(process.stdin)
+                            process.stdin.close()
+        if pending and not process.returncode:
+            raise PreviewError("构建子进程未接收完整输入")
         return process.returncode, process.pid
     finally:
-        # Nothing may outlive the step, whichever way it ended.
+        stream.close()
+        if process.stdin is not None:
+            process.stdin.close()
         if process.poll() is None:
             kill_group(process)
-        if reader is None or not reader.is_alive():
-            stream.close()
+        # kill_group stops waiting when the leader exits. Sweep its private group
+        # even on success, including children that ignored the leader's SIGTERM.
+        try:
+            os.killpg(process.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        process.wait(timeout=5)
+        # A child can close its pipes and create another process group without
+        # leaving this session. A missing leader group does not rule that out.
+        if end_processes(session_members(process.pid, required=True), grace=1):
+            raise PreviewError("构建残留进程未退出")
 
 
 def read_regular(path: Path | str, limit: int, *, dir_fd: int | None = None) -> bytes:

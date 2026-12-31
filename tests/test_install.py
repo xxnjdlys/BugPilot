@@ -1502,9 +1502,12 @@ class InstallerTests(unittest.TestCase):
         with conn:
             conn.execute("DELETE FROM settings WHERE key LIKE 'db_%'")
             conn.execute("PRAGMA user_version=0")
-        for action in ("install", "upgrade"):
-            with self.assertRaisesRegex(install.InstallError, "版本不匹配"):
-                install.main([action, "--no-services", "--lan-ip", "192.168.9.6"])
+        # Validate the same release fixture used by legacy_upgrade, even in a
+        # fresh checkout that has never built web/dist.
+        with patch.object(install, "SOURCE", self.base / "source"):
+            for action in ("install", "upgrade"):
+                with self.assertRaisesRegex(install.InstallError, "版本不匹配"):
+                    install.main([action, "--no-services", "--lan-ip", "192.168.9.6"])
         with (
             patch.object(install, "LaunchAgents") as launcher,
             patch.object(install, "stop_wechat") as stop,

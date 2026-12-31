@@ -158,6 +158,13 @@ def _stream_isatty(stream) -> bool:
         return False
 
 
+def _has_tty_fd(stream) -> bool:
+    try:
+        return os.isatty(stream.fileno())
+    except (OSError, ValueError, TypeError, AttributeError):
+        return False
+
+
 def _has_raw_tty(stream) -> bool:
     if termios is None or tty is None or not _stream_isatty(stream):
         return False
@@ -276,14 +283,22 @@ class UI:
             not plain and not no_color and not dumb_term and (out_tty or force_color)
         )
         self.styled = not self.plain
-        self.can_confirm = not no_input and not no_prompt_env and in_tty and out_tty
-        self.interactive = not plain and self.can_confirm
-        out_ok = (
-            _has_raw_tty(self.stdout)
-            if _is_host_stdin(self.stdin, stdin)
-            else _stream_isatty(self.stdout)
+        # A captured stream can report isatty() without showing prompts to the
+        # person at the terminal. Never read their input, even in line mode.
+        host_tty = _is_host_stdin(self.stdin, stdin) and _has_tty_fd(self.stdin)
+        self.can_confirm = (
+            not no_input
+            and not no_prompt_env
+            and in_tty
+            and out_tty
+            and (not host_tty or _has_tty_fd(self.stdout))
         )
-        self.raw_tty = self.interactive and _has_raw_tty(self.stdin) and out_ok
+        self.interactive = not plain and self.can_confirm
+        self.raw_tty = (
+            self.interactive
+            and _has_raw_tty(self.stdin)
+            and (not host_tty or _has_raw_tty(self.stdout))
+        )
 
     @property
     def width(self) -> int:

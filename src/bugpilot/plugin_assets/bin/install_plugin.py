@@ -915,11 +915,29 @@ def _read_raw_key_win() -> str:
     return ch
 
 
+def _has_tty_fd(stream) -> bool:
+    try:
+        return os.isatty(stream.fileno())
+    except (OSError, ValueError, TypeError, AttributeError):
+        return False
+
+
+def _can_prompt() -> bool:
+    # Line prompts and getpass need visible output just as raw input does.
+    return (
+        sys.stdin.isatty()
+        and sys.stdout.isatty()
+        and (not _has_tty_fd(sys.stdin) or _has_tty_fd(sys.stdout))
+    )
+
+
 def interactive_multiselect(
     title: str,
     detected: dict[str, bool],
 ) -> list[str] | None:
     """npx-style Space-to-toggle + Enter-to-confirm selector across macOS, Linux, and Windows."""
+    if not _can_prompt():
+        return None
     any_det = any(detected.values())
     ordered = sorted(ALL_AGENTS, key=lambda a: not detected.get(a, False))
     enabled_set = {a for a in ordered if (detected.get(a, False) or not any_det)}
@@ -944,42 +962,17 @@ def interactive_multiselect(
     def c(text: str, code: str) -> str:
         return f"\033[{code}m{text}\033[0m" if use_color else text
 
+    real_tty = _has_tty_fd(sys.stdin) and _has_tty_fd(sys.stdout)
     can_posix_raw = (
-        os.name != "nt"
-        and termios is not None
-        and tty is not None
-        and sys.stdin.isatty()
-        and sys.stdout.isatty()
+        os.name != "nt" and real_tty and tty is not None and termios is not None
     )
-    can_win_raw = (
-        os.name == "nt"
-        and msvcrt is not None
-        and sys.stdin.isatty()
-        and sys.stdout.isatty()
-    )
-
-    if can_posix_raw:
-        tty_errors = (
-            (OSError, ValueError, AttributeError, termios.error)
-            if termios is not None
-            else (OSError, ValueError, AttributeError)
-        )
+    can_win_raw = os.name == "nt" and real_tty and msvcrt is not None
+    if can_posix_raw and termios is not None:
         try:
-            in_fd = sys.stdin.fileno()
-            out_fd = sys.stdout.fileno()
-            can_posix_raw = os.isatty(in_fd) and os.isatty(out_fd)
-            if can_posix_raw and termios is not None:
-                termios.tcgetattr(in_fd)
-                termios.tcgetattr(out_fd)
-        except tty_errors:
+            termios.tcgetattr(sys.stdin.fileno())
+            termios.tcgetattr(sys.stdout.fileno())
+        except (OSError, ValueError, AttributeError, termios.error):
             can_posix_raw = False
-    if can_win_raw:
-        try:
-            can_win_raw = os.isatty(sys.stdin.fileno()) and os.isatty(
-                sys.stdout.fileno()
-            )
-        except (OSError, ValueError, AttributeError):
-            can_win_raw = False
     if not (can_posix_raw or can_win_raw):
         print(title)
         avail = [a for a in ordered if a in enabled_set]
@@ -1167,7 +1160,7 @@ def _run(ns: argparse.Namespace) -> int:
             print(f"  {AGENT_LABELS[name]:16s} ({name:14s}) {mark}")
         return 0
 
-    interactive = not ns.no_input and sys.stdin.isatty() and sys.stdout.isatty()
+    interactive = not ns.no_input and _can_prompt()
     if ns.remove_credentials and (not ns.uninstall or ns.path is not None):
         raise ValueError("--remove-credentials 只能用于卸载 AI 助手插件。")
     if ns.update_credentials and (ns.uninstall or ns.path is not None):

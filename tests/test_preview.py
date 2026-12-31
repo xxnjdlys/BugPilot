@@ -1,16 +1,21 @@
+import io
 import json
 import os
+import selectors
 import shutil
 from pathlib import Path
+import signal
 import sqlite3
 import socket
 import subprocess
 import sys
 import tempfile
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
 from bugpilot import db, preview, repair
+from bugpilot.previews import shared
 
 
 FIX = "1234567890abcdef1234567890abcdef12345678"
@@ -44,8 +49,121 @@ def self_tree(path: Path, requirements=True):
     (path / "web/package-lock.json").write_text("{}\n")
     (path / ".node-version").write_text("24.20.0\n")
     if requirements:
-        installed = Path(sys.prefix).parent / "requirements.txt"
-        (path / "requirements.txt").write_bytes(installed.read_bytes())
+        requirements_file = Path(__file__).resolve().parents[1] / "requirements.txt"
+        (path / "requirements.txt").write_bytes(requirements_file.read_bytes())
+
+
+class RunLoggedTest(unittest.TestCase):
+    def setUp(self):
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.log = io.BytesIO()
+
+    def check_closed(self, child):
+        self.assertIsNotNone(child.returncode)
+        self.assertTrue(child.stdout.closed)
+        if child.stdin is not None:
+            self.assertTrue(child.stdin.closed)
+
+    def step(
+        self, code, *, timeout=5, cancel=lambda: False, hold_writer=False, **kwargs
+    ):
+        # Exercise the real POSIX pipes/session with just this test's Python
+        # snippets. The Seatbelt profile itself is exercised separately below.
+        popen = subprocess.Popen
+
+        def launch(argv, **options):
+            if argv[0] != shared.isolation.SANDBOX:
+                return popen(argv, **options)
+            if hold_writer:
+                # Simulate a writer outside the process group without creating
+                # an actual detached daemon that could outlive the test.
+                read, write = os.pipe()
+                self.addCleanup(os.close, write)
+                pipe = self.enterContext(os.fdopen(read, "rb", buffering=0))
+                options["stdout"] = write
+            self.child = popen(argv[3:], **options)
+            if hold_writer:
+                self.child.stdout = pipe
+            self.addCleanup(self.check_closed, self.child)
+            return self.child
+
+        with patch.object(subprocess, "Popen", launch):
+            return shared.run_logged(
+                [sys.executable, "-IS", "-c", code],
+                cwd=self.root,
+                env={"HOME": str(self.root), "PATH": "/usr/bin:/bin"},
+                profile="",
+                log=self.log,
+                timeout=timeout,
+                cancel=cancel,
+                **kwargs,
+            )
+
+    def test_duplex_pipes_larger_than_capacity_and_nonzero_exit(self):
+        code, leader = self.step(
+            "import sys; sys.stdout.buffer.write(b'x' * 1048576); sys.stdout.flush(); "
+            "print(len(sys.stdin.buffer.read()), file=sys.stderr); sys.exit(7)",
+            stdin=b"y" * 1048576,
+        )
+        self.assertEqual((code, leader), (7, self.child.pid))
+        self.assertEqual(self.log.getvalue(), b"x" * 1048576 + b"1048576\n")
+
+    def test_timeout_cancel_and_start_failure_release_both_pipes(self):
+        sleeper = "import time; time.sleep(10)"
+        with self.assertRaisesRegex(shared.Cancelled, "超时"):
+            self.step(sleeper, timeout=0.1, stdin=b"x" * 1048576)
+        with self.assertRaisesRegex(shared.Cancelled, "已取消"):
+            self.step(sleeper, cancel=lambda: True, stdin=b"x")
+
+        def refuse(pid):
+            raise RuntimeError("revoked")
+
+        with self.assertRaisesRegex(RuntimeError, "revoked"):
+            self.step(sleeper, on_start=refuse, stdin=b"x")
+
+    def test_leader_exit_does_not_hide_a_writer_or_leave_its_group_alive(self):
+        with self.assertRaisesRegex(shared.PreviewError, "管道"):
+            self.step(
+                "import subprocess; "
+                "print(subprocess.Popen(['/bin/sleep', '10']).pid, flush=True)"
+            )
+        self.assertFalse(shared.pid_exists(int(self.log.getvalue())))
+
+    def test_writer_outside_group_cannot_keep_reader_alive(self):
+        with self.assertRaisesRegex(shared.PreviewError, "管道"):
+            self.step("print('done')", hold_writer=True)
+        self.assertEqual(self.log.getvalue(), b"done\n")
+
+    def test_silent_child_in_a_different_group_of_the_session_is_ended(self):
+        code, leader = self.step(
+            "import os, subprocess; "
+            "pid = subprocess.Popen(['/bin/sleep', '10'], process_group=0, "
+            "stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).pid; "
+            "print(pid, os.getpgid(pid), os.getsid(pid))"
+        )
+        pid, group, session = map(int, self.log.getvalue().split())
+        try:
+            self.assertEqual((code, group, session), (0, pid, leader))
+            self.assertFalse(shared.pid_exists(pid))
+        finally:
+            if shared.pid_exists(pid) and pid in shared.session_members(leader):
+                shared.end_processes([pid], grace=1)
+
+    def test_success_requires_a_readable_session_listing(self):
+        with (
+            patch.object(shared, "_ps", return_value=None),
+            self.assertRaisesRegex(shared.PreviewError, "无法检查构建残留进程"),
+        ):
+            self.step("pass")
+
+    def test_zombie_detection_preserves_the_owners_wait_status(self):
+        child = subprocess.Popen(["/bin/sleep", "10"])
+        try:
+            self.assertEqual(shared.end_processes([child.pid], grace=0.5), [])
+            self.assertEqual(child.wait(timeout=1), -signal.SIGTERM)
+        finally:
+            child.kill()
+            child.wait(timeout=1)
 
 
 class PreviewTest(unittest.TestCase):
@@ -126,6 +244,14 @@ class PreviewTest(unittest.TestCase):
             conn.execute("INSERT INTO run_requests VALUES('P0001',?)", (db.now(),))
 
     def make_repo(self):
+        # Model a separate BugPilot installation regardless of the test runner's
+        # virtual environment. Only preview.snapshot sees this temporary prefix.
+        runtime = SimpleNamespace(**vars(sys))
+        runtime.prefix = str(self.root / ".venv")
+        shutil.copyfile(
+            self.source / "requirements.txt", self.root / "requirements.txt"
+        )
+        self.enterContext(patch.object(preview, "sys", runtime))
         repo = self.root / "repo"
         repo.mkdir()
         self_tree(repo)
@@ -174,6 +300,20 @@ class PreviewTest(unittest.TestCase):
         other.mkdir()
         with self.assertRaisesRegex(preview.PreviewError, "分支已变化"):
             preview.snapshot(req, other, self.root / "git-home")
+
+    def test_snapshot_rejects_changed_or_missing_installed_requirements(self):
+        req, _ = self.make_repo()
+        installed = self.root / "requirements.txt"
+        for state in ("changed", "missing"):
+            with self.subTest(state=state):
+                if state == "changed":
+                    installed.write_text("other==1.0\n")
+                else:
+                    installed.unlink()
+                destination = self.root / state
+                destination.mkdir()
+                with self.assertRaisesRegex(preview.PreviewError, "Python 依赖变化"):
+                    preview.snapshot(req, destination, self.root / "git-home")
 
     def test_clone_is_sanitized_and_never_copies_production_secrets(self):
         home = self.root / "preview-home"
@@ -503,10 +643,15 @@ listener.close()
         )
         try:
             assert process.stdout is not None
-            ready_line = process.stdout.readline().strip()
-            if not ready_line.startswith("ready "):
+            with selectors.DefaultSelector() as ready:
+                ready.register(process.stdout, selectors.EVENT_READ)
+                self.assertTrue(ready.select(timeout=5), "sandbox did not signal ready")
+                # The child writes a single short line. Never wait for a newline
+                # if it emitted only part of the message and then stalled.
+                ready_line = os.read(process.stdout.fileno(), 64)
+            if not ready_line.startswith(b"ready ") or not ready_line.endswith(b"\n"):
                 self.fail(
-                    f"sandbox exited before listening: {ready_line!r} {process.communicate()}"
+                    f"sandbox exited before listening: {ready_line!r} {process.communicate(timeout=2)}"
                 )
             port = int(ready_line.split()[1])
             client = socket.create_connection(("127.0.0.1", port), timeout=2.0)
@@ -524,7 +669,9 @@ listener.close()
         finally:
             if process.poll() is None:
                 process.kill()
-                process.wait()
+            process.wait(timeout=2)
+            process.stdout.close()
+            process.stderr.close()
 
     def test_stop_during_first_build_command_is_stopped_not_failed(self):
         req, _ = self.make_repo()

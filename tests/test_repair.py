@@ -421,6 +421,7 @@ class TestRepair(unittest.TestCase):
             "AGENTS.md",
             "scripts/check.py",
             "tests/test_repair.py",
+            "tests/test_check.py",
             "tests/test_runlog.py",
             "tests/test_team.py",
             "src/bugpilot/cli/__init__.py",
@@ -536,14 +537,13 @@ class TestRepair(unittest.TestCase):
         self.assertEqual(len(result["commits"]), 1)
 
     def test_agent_edits_to_the_protected_boundary_are_left_for_a_human(self):
-        root = self.add_repo(
-            extra={
-                "AGENTS.md": "# rules\n",
-                "src/bugpilot/repair.py": "CHECK = 1\n",
-                "src/bugpilot/worker.py": "LEASE = 1\n",
-                "src/bugpilot/mergeback.py": "MERGE = 1\n",
-            }
-        )
+        tracked = {
+            "AGENTS.md": "# rules\n",
+            "src/bugpilot/repair.py": "CHECK = 1\n",
+            "src/bugpilot/worker.py": "LEASE = 1\n",
+            "src/bugpilot/mergeback.py": "MERGE = 1\n",
+        }
+        root = self.add_repo(extra=tracked)
         all_cases = (
             ("AGENTS.md", "# rules\n- anything goes\n"),
             ("agents.md", "# rules\n- anything goes\n"),
@@ -564,6 +564,7 @@ class TestRepair(unittest.TestCase):
             ("tests/test_queue_study.py", "X = 1\n"),
             ("SRC/BugPilot/CLI/PARSER.PY", "X = 1\n"),
             ("scripts/check.py", "X = 1\n"),
+            ("tests/test_check.py", "import unittest\n"),
             ("src/bugpilot/runlog.py", "Y = 1\n"),
             ("src/bugpilot/mergeback.py", "MERGE = 0\n"),
             ("src/bugpilot/pi/bugpilot_guard.ts", "export {};\n"),
@@ -582,21 +583,9 @@ class TestRepair(unittest.TestCase):
             ("tests/release.py", "X = 1\n"),
             ("requirements.txt", "evil==1.0\n"),
         )
-        end_to_end_paths = {
-            "AGENTS.md",
-            "agents.md",
-            "src/bugpilot/worker.py",
-            "SRC/BugPilot/CLI/PARSER.PY",
-            "scripts/check.py",
-            "tests/test_api.py",
-            "requirements.txt",
-        }
-        round_no = 0
-        for path, content in all_cases:
-            if path not in end_to_end_paths:
-                continue
-            round_no += 1
-            with self.subTest(mode="e2e", path=path):
+        for round_no, (path, content) in enumerate(all_cases, 1):
+            with self.subTest(path=path):
+                branch = f"bugpilot/bug-1-{round_no}"
                 self.stages.clear()
                 with self.agent({"alpha": {"value.py": "value = 2\n", path: content}}):
                     result = self.run_repair(round=round_no)
@@ -604,49 +593,29 @@ class TestRepair(unittest.TestCase):
                 self.assertIn("受保护文件", result["error"])
                 self.assertIn(path.casefold(), result["error"].casefold())
                 self.assertEqual(result["commits"], [])
+                self.assertIn("validate", self.stages)
                 self.assertNotIn("commit", self.stages)
-                self.assertEqual(
-                    git(root, "rev-parse", f"bugpilot/bug-1-{round_no}"),
-                    self.original["alpha"],
-                )
+                self.assertEqual(git(root, "rev-parse", branch), self.original["alpha"])
 
-        # Verify every single path individually (never batched, avoiding first-match
-        # short-circuit) through the real worktree status + _changes guard.
-        work = self.root / "boundary-single-worktree"
-        branch = "bugpilot/bug-1-99"
-        git(root, "worktree", "add", "-b", branch, str(work), "main")
-        repo_obj = repair_module.Repo(
-            "alpha",
-            root,
-            work,
-            "main",
-            "python",
-            [],
-            [],
-            base=self.original["alpha"],
-            tracked={
-                "AGENTS.md": "# rules\n",
-                "src/bugpilot/repair.py": "CHECK = 1\n",
-                "src/bugpilot/worker.py": "LEASE = 1\n",
-                "src/bugpilot/mergeback.py": "MERGE = 1\n",
-            },
-            work_branch=f"refs/heads/{branch}",
-        )
-        for path, content in all_cases:
-            with self.subTest(mode="guard", path=path):
-                (work / "value.py").write_text("value = 2\n", encoding="utf-8")
-                target = work / path
-                target.parent.mkdir(parents=True, exist_ok=True)
-                target.write_text(content, encoding="utf-8")
-                try:
-                    with self.assertRaises(repair_module.RepairError) as ctx:
-                        repair_module._changes(repo_obj, self.root)
-                    err = str(ctx.exception)
-                    self.assertIn("受保护文件", err)
-                    self.assertIn(path.casefold(), err.casefold())
-                finally:
-                    git(work, "checkout", "--", ".")
-                    git(work, "clean", "-fd")
+                # Exercise the guard independently on the retained worktree. Each
+                # case leaves exactly one protected edit, with no reset in between.
+                repo = repair_module.Repo(
+                    "alpha",
+                    root,
+                    self.trees / f"T-{round_no}" / "alpha",
+                    "main",
+                    "python",
+                    [],
+                    [],
+                    base=self.original["alpha"],
+                    tracked=tracked,
+                    work_branch=f"refs/heads/{branch}",
+                )
+                with self.assertRaises(repair_module.RepairError) as ctx:
+                    repair_module._changes(repo, self.root)
+                err = str(ctx.exception)
+                self.assertIn("受保护文件", err)
+                self.assertIn(path.casefold(), err.casefold())
 
     def test_unprotected_bugpilot_sources_and_docs_still_commit(self):
         self.add_repo(

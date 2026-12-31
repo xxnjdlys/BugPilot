@@ -136,6 +136,7 @@ _PROTECTED = frozenset(
             f"tests/{name}"
             for name in (
                 "test_repair.py",
+                "test_check.py",
                 "test_runlog.py",
                 "test_team.py",
                 "test_lists.py",

@@ -1,7 +1,6 @@
 import json
 import os
 from pathlib import Path
-import sys
 import unittest
 from unittest.mock import patch
 
@@ -35,8 +34,8 @@ class PreviewFlowTest(unittest.TestCase):
         (self.repo / "web/package.json").write_text('{"name":"bugpilot-web"}\n')
         (self.repo / "web/package-lock.json").write_text("{}\n")
         (self.repo / ".node-version").write_text("24.20.0\n")
-        installed = Path(sys.prefix).parent / "requirements.txt"
-        (self.repo / "requirements.txt").write_bytes(installed.read_bytes())
+        requirements = Path(__file__).resolve().parents[1] / "requirements.txt"
+        (self.repo / "requirements.txt").write_bytes(requirements.read_bytes())
         self.git(
             self.repo,
             "add",
