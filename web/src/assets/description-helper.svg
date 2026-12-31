@@ -1,0 +1,24 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="256" height="224" viewBox="0 0 64 56" role="img" aria-labelledby="title">
+  <title id="title">BugPilot 举着 SOS 牌的整理小助手</title>
+  <g stroke="#111" stroke-width="2.8" stroke-linecap="round" stroke-linejoin="round">
+    <path fill="none" d="M24 13 20 6m19 7 5-7"/>
+    <circle fill="#111" cx="19" cy="5" r="2.2"/>
+    <circle fill="#111" cx="45" cy="5" r="2.2"/>
+    <rect x="5" y="19" width="54" height="16" rx="6" fill="#111"/>
+    <path d="M10 30v-6C10 14 18 10 28 10h8c10 0 18 4 18 14v6q0 9-11 9H21q-11 0-11-9Z" fill="#fffdf4"/>
+    <g stroke="none" fill="#111">
+      <rect x="20" y="18" width="4.5" height="8" rx="2.25"/>
+      <rect x="39.5" y="18" width="4.5" height="8" rx="2.25"/>
+      <path stroke="#111" stroke-width="2.4" fill="none" d="M29 24q3 4 6 0"/>
+      <path stroke="#ff976a" stroke-width="3.6" d="M15.5 27h3m27 0h3"/>
+    </g>
+    <g transform="rotate(-5 32 42)">
+      <rect x="9" y="31" width="46" height="22" rx="3" fill="#ffd60a"/>
+      <path fill="none" stroke-width="3.3" d="M25 37.5q-7-2-7 2c0 3.5 7 1.5 7 5.4q0 3.8-7 1.6M46 37.5q-7-2-7 2c0 3.5 7 1.5 7 5.4q0 3.8-7 1.6"/>
+      <rect x="28.5" y="36.8" width="7" height="10.4" rx="3.5" stroke-width="3.2" fill="none"/>
+      <rect x="4" y="35" width="9" height="10" rx="4" fill="#fffdf4"/>
+      <rect x="51" y="35" width="9" height="10" rx="4" fill="#fffdf4"/>
+    </g>
+    <path d="M3 13l3 2M58 13l3-3" fill="none"/>
+  </g>
+</svg>

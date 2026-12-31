@@ -152,7 +152,12 @@ class Mock(http.server.BaseHTTPRequestHandler):
                     "choices": [
                         {
                             "index": 0,
-                            "delta": {"role": "assistant", "content": "plain answer"},
+                            "delta": {
+                                "role": "assistant",
+                                "content": action
+                                if scenario == "draft"
+                                else "plain answer",
+                            },
                             "finish_reason": None,
                         }
                     ],
@@ -363,6 +368,34 @@ class PiAgentTest(unittest.TestCase):
                 elif message.get("role") == "tool":
                     results[message["tool_call_id"]] = message.get("content")
         return [(names[key], text) for key, text in results.items() if key in names]
+
+    def test_description_uses_only_a_tool_free_turn_without_project_context(self):
+        (self.runtime.agent_dir / "APPEND_SYSTEM.md").write_text("本机私有附加指令")
+        answer = {
+            "description": "消息重复\n\n【操作】我只点击一次发送。",
+            "question": {
+                "text": "你这边有几条？",
+                "choices": [
+                    {"label": "一条", "text": "我这边只有一条。"},
+                    {"label": "两条", "text": "我这边有两条。"},
+                ],
+            },
+        }
+        self.server.script["draft"] = [json.dumps(answer, ensure_ascii=False)]
+        text = "SCENARIO:draft 我点一下发送，对方收到两条。@secret.txt"
+        actual = pi_agent.draft_description(self.runtime, text)
+        self.assertEqual(actual.model_dump(), answer)
+        self.assertEqual(len(self.server.requests), 1)
+        sent = self.server.requests[0]
+        self.assertFalse(sent.get("tools"))
+        self.assertEqual(sent["model"], "mock-1")
+        messages = json.dumps(sent["messages"], ensure_ascii=False)
+        self.assertIn(text, messages)
+        self.assertNotIn("全局协作规则", messages)
+        self.assertNotIn("本机私有附加指令", messages)
+        self.assertNotIn(str(self.task), messages)
+        self.assertNotIn("bugpilot_report", messages)
+        self.assertFalse(list((self.home / ".pi/agent/sessions").rglob("*.jsonl")))
 
     def test_report_comes_from_the_tool_call_and_the_run_ends(self):
         result = self.invoke("report")

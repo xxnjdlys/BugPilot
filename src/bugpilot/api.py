@@ -39,9 +39,11 @@ from . import (
     lists,
     notify,
     operations,
+    pi_agent,
     preview,
     project_views,
     projects,
+    runlog,
     security,
 )
 from .attachments import clean_image_bytes as clean_image_bytes
@@ -54,6 +56,8 @@ from .models import (
     BugPage,
     Cloudflare,
     Comment,
+    DescriptionDraft,
+    DescriptionRequest,
     Detail,
     InstallLink,
     InstallLinkRequest,
@@ -945,6 +949,47 @@ def list_bugs(pid: str, ctx: Ctx) -> list[Bug]:
         (pid,),
     )
     return [Bug.model_validate(dict(r)) for r in rows]
+
+
+def _description_profile(
+    pid: str, request: Request, ctx: Context
+) -> agents.Profile | None:
+    project = ctx.require(pid)
+    if request.app.state.preview_id or not project["enabled"]:
+        return None
+    try:
+        return agents.description_profile(ctx.conn)
+    except agents.Unavailable:
+        return None
+
+
+@router.get("/projects/{pid}/description-assist")
+def description_provider(pid: str, request: Request, ctx: ReadCtx) -> str | None:
+    """Only disclose the draft recipient to project members, never the Agents catalogue."""
+    profile = _description_profile(pid, request, ctx)
+    return profile.provider if profile else None
+
+
+@router.post("/projects/{pid}/description-assist")
+def assist_description(
+    pid: str, data: DescriptionRequest, request: Request, ctx: ReadCtx
+) -> DescriptionDraft:
+    profile = _description_profile(pid, request, ctx)
+    if not profile:
+        raise HTTPException(409, "AI 整理暂不可用，请联系管理员检查项目和模型设置。")
+    if profile.provider != data.provider:
+        raise HTTPException(409, "整理服务商已变更，请核对新的服务商后重试。")
+    if runlog.contains_credential(data.description):
+        raise HTTPException(422, "描述中可能包含凭据，请先脱敏。未发送给模型。")
+    try:
+        runtime = agents.resolve(profile.id, thinking_level="off")
+        return pi_agent.draft_description(runtime, data.description)
+    except agents.Unavailable as exc:
+        raise HTTPException(409, "整理模型暂不可用，请稍后重试。") from exc
+    except TimeoutError:
+        raise HTTPException(504, "整理超时，可以重试或直接使用原文。") from None
+    except (OSError, ValueError):
+        raise HTTPException(502, "未能整理描述，可以重试或直接使用原文。") from None
 
 
 @router.post("/projects/{pid}/bugs")

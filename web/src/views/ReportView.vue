@@ -5,6 +5,7 @@ import { api, checked } from '../api'
 import type { Project, Submission } from '../api'
 import ReportForm from '../components/ReportForm.vue'
 import { useMutation } from '../composables/useMutation'
+import { useQuery } from '../composables/useQuery'
 import { useWorkspace } from '../stores/workspace'
 import { uploadAttachment } from '../uploads'
 
@@ -17,6 +18,15 @@ const uploadedCount = shallowRef(0)
 const awaitingImages = shallowRef(false)
 const progress = shallowRef('')
 const { run, pending, error } = useMutation()
+const { data: provider, reload: refreshProvider } = useQuery(
+  () => (props.project.enabled ? props.project.id : null),
+  (pid, signal) =>
+    pid
+      ? checked(
+          api.GET('/api/projects/{pid}/description-assist', { params: { path: { pid } }, signal }),
+        )
+      : Promise.resolve(null),
+)
 
 const message = computed(() => {
   if (!error.value || number.value === undefined) return progress.value
@@ -76,11 +86,12 @@ function retry() {
     <div class="panel-head">
       <div>
         <h2 id="report-title">提交问题</h2>
-        <p class="quiet small">只需填写描述，其余信息可稍后补充。</p>
+        <p class="quiet small">说个大概就行，其余信息可以稍后补充。</p>
       </div>
     </div>
     <ReportForm
       v-model="files"
+      :assistant="provider ? { pid: project.id, provider } : undefined"
       :pending="pending"
       :created="number !== undefined"
       :error="error"
@@ -88,6 +99,7 @@ function retry() {
       :awaiting-images="awaitingImages"
       @submit="submit"
       @retry="retry"
+      @refresh-provider="refreshProvider"
     >
       <template #cancel>
         <RouterLink

@@ -372,6 +372,31 @@ def _default_active(
     return next(iter(models))
 
 
+def _default_description_model(
+    models: dict[str, Profile], states: dict[str, tuple[bool, str]]
+) -> str:
+    """Use Pi's order among ready models, preferring DeepSeek Flash variants."""
+    first = ""
+    for profile in models.values():
+        if not states[profile.provider][0]:
+            continue
+        first = first or profile.id
+        if "deepseek" in profile.id.casefold() and "flash" in profile.model.casefold():
+            return profile.id
+    return first
+
+
+def description_profile(conn: sqlite3.Connection) -> Profile | None:
+    """Never silently switch the recipient of drafts after an explicit selection."""
+    models = catalog()
+    selected = db.setting(conn, "description_model")
+    if selected:
+        profile = models.get(selected)
+        return profile if profile and ready(profile.provider)[0] else None
+    states = readiness(p.provider for p in models.values())
+    return models.get(_default_description_model(models, states))
+
+
 def config(conn: sqlite3.Connection | None, *, refresh: bool = False) -> AgentConfig:
     value = db.setting(conn, "agents") if conn is not None else ""
     if not value:
@@ -809,15 +834,23 @@ def resolve(
 def settings(
     conn: sqlite3.Connection, update: AgentUpdate | None = None, *, refresh=False
 ) -> AgentSettings:
-    saved = bool(db.setting(conn, "agents"))
-    current = config(conn) if saved or update is not None else None
-    if update is not None:
-        assert current is not None
-        changes = update.model_dump(exclude_unset=True)
-        if not changes or None in changes.values():
+    changes = update.model_dump(exclude_unset=True) if update is not None else {}
+    if update is not None and (not changes or None in changes.values()):
+        raise ValueError
+    # A description-only update must not pin repair defaults or reset the scan schedule.
+    description_model = changes.pop("description_model", None)
+    models = catalog(refresh=refresh)
+    states = readiness(
+        (profile.provider for profile in models.values()), refresh=refresh
+    )
+    if description_model is not None:
+        profile = models.get(description_model)
+        if profile is None or not states[profile.provider][0]:
             raise ValueError
+    current = config(conn) if db.setting(conn, "agents") or changes else None
+    if changes:
+        assert current is not None
         new = AgentConfig.model_validate(current.model_dump() | changes)
-        models = catalog()
         if (
             new.active not in models
             or not set(new.favorites) <= models.keys()
@@ -843,10 +876,8 @@ def settings(
             schedule.reset(conn, new.interval_minutes)
         db.save_setting(conn, "agents", new.model_dump_json())
         current = new
-    models = catalog(refresh=refresh)
-    states = readiness(
-        (profile.provider for profile in models.values()), refresh=refresh
-    )
+    if description_model is not None:
+        db.save_setting(conn, "description_model", description_model)
     if current is None:
         default_id = _default_active(models, states)
         default_thinking: ThinkingLevel = DEFAULT_THINKING
@@ -876,6 +907,8 @@ def settings(
     ]
     return AgentSettings(
         **current.model_dump(),
+        description_model=db.setting(conn, "description_model")
+        or _default_description_model(models, states),
         options=options,
         next_scan_at=schedule.next_scan_at(conn, current.interval_minutes),
     )

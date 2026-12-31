@@ -51,6 +51,8 @@ const props = defineProps<{ settings: AgentSettings }>()
 const emit = defineEmits<{ updated: [settings: AgentSettings] }>()
 const current = shallowRef(props.settings)
 const selection = shallowRef(current.value.active)
+const descriptionModel = shallowRef(current.value.description_model)
+const descriptionOptions = computed(() => current.value.options.filter((item) => item.ready))
 const favorites = shallowRef(current.value.favorites)
 const interval = shallowRef<number | string>(current.value.interval_minutes)
 const thinkingLevel = shallowRef<ThinkingLevel>(current.value.thinking_level ?? 'medium')
@@ -106,6 +108,8 @@ watch(
     const previous = current.value
     current.value = next
     if (selection.value === previous.active) selection.value = next.active
+    if (descriptionModel.value === previous.description_model)
+      descriptionModel.value = next.description_model
     if (sameList(favorites.value, previous.favorites)) favorites.value = next.favorites
     if (interval.value === previous.interval_minutes) interval.value = next.interval_minutes
     if (thinkingLevel.value === (previous.thinking_level ?? 'medium'))
@@ -139,6 +143,11 @@ const changes = computed(() => {
     if (selected?.ready) body.active = selected.id
   }
   if (
+    descriptionModel.value !== current.value.description_model &&
+    optionOf(descriptionModel.value)?.ready
+  )
+    body.description_model = descriptionModel.value
+  if (
     favorites.value.length !== previous.length ||
     favorites.value.some((id) => !previous.includes(id))
   )
@@ -152,7 +161,7 @@ const changes = computed(() => {
 })
 const dirty = computed(() => Object.keys(changes.value).length > 0)
 watch(
-  [selection, favorites, interval, thinkingLevel, timeoutMinutes],
+  [selection, descriptionModel, favorites, interval, thinkingLevel, timeoutMinutes],
   () => {
     saved.value = false
   },
@@ -172,6 +181,7 @@ function submit() {
       api.PATCH('/api/agents', { body, signal: AbortSignal.timeout(25_000) }),
     )
     current.value = settings
+    descriptionModel.value = settings.description_model
     favorites.value = settings.favorites
     interval.value = settings.interval_minutes
     thinkingLevel.value = settings.thinking_level ?? 'medium'
@@ -256,6 +266,35 @@ function submit() {
           </button>
         </div>
       </section>
+      <section class="description-settings form-stack" aria-labelledby="description-settings-title">
+        <h3 id="description-settings-title">提交问题时的 AI 整理</h3>
+        <label class="field">
+          <span>描述整理模型</span>
+          <select
+            v-model="descriptionModel"
+            name="description_model"
+            class="input"
+            :disabled="!descriptionOptions.length"
+            aria-describedby="description-model-hint"
+          >
+            <option v-if="!descriptionModel" value="" disabled>暂无已就绪的模型</option>
+            <option
+              v-else-if="!optionOf(descriptionModel)?.ready"
+              :value="descriptionModel"
+              disabled
+            >
+              {{ descriptionModel }}（已不可用）
+            </option>
+            <option v-for="item in descriptionOptions" :key="item.id" :value="item.id">
+              {{ item.provider }} · {{ item.model }}
+            </option>
+          </select>
+        </label>
+        <p id="description-model-hint" class="quiet small">
+          默认优先使用 DeepSeek Flash，否则使用 Pi 列出的第一个已就绪模型。用户点击「AI
+          帮我整理」时，仅将问题描述发给该服务商，不影响自动修复模型。
+        </p>
+      </section>
       <section class="scan-settings form-stack" aria-labelledby="scan-settings-title">
         <h3 id="scan-settings-title">队列扫描</h3>
         <label class="field">
@@ -321,6 +360,7 @@ function submit() {
   color: var(--accent-deep);
 }
 .execution-settings,
+.description-settings,
 .scan-settings {
   border-top: 1px solid var(--border);
   padding-top: 16px;

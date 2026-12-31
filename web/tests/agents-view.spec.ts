@@ -15,6 +15,7 @@ const flash = 'pi/deepseek/deepseek-flash'
 const legacy = 'pi/openai/gpt-6-sol'
 const settings: AgentSettings = {
   active: glm,
+  description_model: flash,
   favorites: [flash],
   interval_minutes: 30,
   next_scan_at: '2026-12-17T08:30:00Z',
@@ -90,6 +91,31 @@ async function openDuringRestore() {
 }
 
 describe('Agents 管理权限', () => {
+  it('整理模型仅列出 Pi 已就绪的组合，独立保存并在刷新时保留未保存的选择', async () => {
+    const patch = vi
+      .spyOn(api, 'PATCH')
+      .mockResolvedValue(response({ ...settings, description_model: glmNoImages }))
+    const view = mount(AgentSettingsForm, { props: { settings } })
+    const picker = view.get<HTMLSelectElement>('select[name=description_model]')
+    expect(picker.element.value).toBe(flash)
+    expect(Array.from(picker.element.options, (option) => option.value)).toEqual([
+      glm,
+      glmNoImages,
+      flash,
+    ])
+    await picker.setValue(glmNoImages)
+    await view.setProps({ settings: { ...settings, description_model: glm } })
+    expect(picker.element.value).toBe(glmNoImages)
+    expect(view.get<HTMLSelectElement>('select[name=combination]').element.value).toBe(glm)
+    await view.get('form').trigger('submit')
+    await flushPromises()
+    expect(patch).toHaveBeenCalledWith(
+      '/api/agents',
+      expect.objectContaining({ body: { description_model: glmNoImages } }),
+    )
+    expect(view.get<HTMLButtonElement>('button[type=submit]').element.disabled).toBe(true)
+  })
+
   it('等待管理员会话恢复，保留深链接，「设置」紧跟运行记录并列出管理员分类', async () => {
     const { view, requests, restore } = await openDuringRestore()
     expect(view.text()).toContain('正在检查登录状态')

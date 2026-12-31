@@ -1,6 +1,6 @@
 import { flushPromises, mount, RouterLinkStub } from '@vue/test-utils'
 import { createPinia } from 'pinia'
-import { describe, expect, it, vi } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { routerKey, type Router } from 'vue-router'
 import { api } from '../src/api'
 import ReportForm from '../src/components/ReportForm.vue'
@@ -47,6 +47,7 @@ describe('邀请码登录', () => {
 
 describe('提报表单', () => {
   it('只重传失败截图，截图齐全后只重试重新排队', async () => {
+    vi.spyOn(api, 'GET').mockResolvedValue({ response: new Response(), data: null })
     const pinia = createPinia()
     const push = vi.fn()
     const post = vi
@@ -109,6 +110,115 @@ describe('提报表单', () => {
     }
   })
   const props = { modelValue: [], pending: false, created: false, error: '', progress: '' }
+  describe('AI 整理', () => {
+    const assistant = { pid: project.id, provider: 'deepseek' }
+    const data = {
+      description: '消息重复\n\n【操作】点击一次发送。',
+      question: {
+        text: '你这边有几条？',
+        choices: [
+          { label: '一条', text: '只显示一条。' },
+          { label: '两条', text: '显示两条。' },
+        ],
+      },
+    }
+    beforeEach(() => {
+      HTMLDialogElement.prototype.showModal = function () {
+        this.open = true
+      }
+      HTMLDialogElement.prototype.close = function () {
+        this.open = false
+      }
+    })
+    afterEach(() => {
+      delete (HTMLDialogElement.prototype as Partial<HTMLDialogElement>).showModal
+      delete (HTMLDialogElement.prototype as Partial<HTMLDialogElement>).close
+      vi.restoreAllMocks()
+    })
+
+    it('先展示接收方，按需发描述，允许追问和编辑，填回不提交且可撤销', async () => {
+      const get = vi
+        .spyOn(api, 'GET')
+        .mockResolvedValue({ response: new Response(), data: assistant.provider })
+      const post = vi.spyOn(api, 'POST').mockResolvedValue({ response: new Response(), data })
+      const view = mount(ReportView, {
+        props: { project },
+        global: {
+          plugins: [createPinia()],
+          provide: { [routerKey]: { push: vi.fn() } },
+          stubs: { RouterLink: RouterLinkStub },
+        },
+      })
+      await flushPromises()
+      expect(get).toHaveBeenCalledWith(
+        '/api/projects/{pid}/description-assist',
+        expect.objectContaining({ params: { path: { pid: project.id } } }),
+      )
+      expect(view.text()).toContain('deepseek')
+      const button = view.get('.assist-button')
+      const desc = view.get<HTMLTextAreaElement>('textarea[name=description]')
+      await button.trigger('click')
+      expect(view.text()).toContain('先随便说一句')
+      expect(post).not.toHaveBeenCalled()
+      await desc.setValue('只发一次却有两条')
+      await view.get('select').setValue('1')
+      await view.get('input[placeholder*="settings"]').setValue('/chat')
+      await button.trigger('click')
+      await flushPromises()
+      expect(post).toHaveBeenCalledWith(
+        '/api/projects/{pid}/description-assist',
+        expect.objectContaining({
+          params: { path: { pid: project.id } },
+          body: { provider: assistant.provider, description: '只发一次却有两条' },
+        }),
+      )
+      const draft = view.get<HTMLTextAreaElement>('dialog textarea')
+      expect(draft.element.value).toBe(data.description)
+      const choices = view.findAll('.question button')
+      await choices[0]!.trigger('click')
+      expect(draft.element.value).toContain('只显示一条。')
+      await choices[2]!.trigger('click')
+      expect(draft.element.value).toBe(data.description)
+      await choices[1]!.trigger('click')
+      await draft.setValue('聊天' + draft.element.value)
+      expect(desc.element.value).toBe('只发一次却有两条')
+      await view.get('dialog .button-primary').trigger('click')
+      expect(desc.element.value).toBe('聊天' + data.description + '\n【补充】显示两条。')
+      expect(view.get<HTMLSelectElement>('select').element.value).toBe('1')
+      expect(view.get<HTMLInputElement>('input[placeholder*="settings"]').element.value).toBe(
+        '/chat',
+      )
+      expect(post).toHaveBeenCalledOnce()
+      await view.get('.draft-notice button').trigger('click')
+      expect(desc.element.value).toBe('只发一次却有两条')
+      view.unmount()
+    })
+
+    it('失败可重试，关闭弹窗取消未完成请求且仍可直接提交', async () => {
+      const post = vi
+        .spyOn(api, 'POST')
+        .mockRejectedValueOnce(new Error('offline'))
+        .mockReturnValueOnce(new Promise(() => {}))
+      const view = mount(ReportForm, { props: { ...props, assistant } })
+      await view.get('textarea').setValue('原话')
+      await view.get('.assist-button').trigger('click')
+      await flushPromises()
+      expect(view.get('dialog [role=alert]').text()).toContain('无法连接')
+      await view.get('dialog .button-primary').trigger('click')
+      expect(post).toHaveBeenCalledTimes(2)
+      await view.get('dialog').trigger('cancel')
+      expect(post).toHaveBeenNthCalledWith(
+        2,
+        '/api/projects/{pid}/description-assist',
+        expect.objectContaining({ signal: expect.objectContaining({ aborted: true }) }),
+      )
+      expect(view.find('dialog').exists()).toBe(false)
+      await view.get('form').trigger('submit')
+      expect(view.emitted('submit')?.[0]?.[0]).toMatchObject({ description: '原话' })
+      view.unmount()
+    })
+  })
+
   it('只要求描述，空白不提交，提交默认优先级', async () => {
     const view = mount(ReportForm, { props })
     await view.get('textarea[name=description]').setValue('   ')

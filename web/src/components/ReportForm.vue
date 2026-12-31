@@ -1,9 +1,10 @@
 <script setup lang="ts">
-import { ArrowRight, ChevronDown } from 'lucide-vue-next'
+import { ArrowRight, Check, ChevronDown, Undo2 } from 'lucide-vue-next'
 import { computed, reactive, shallowRef, useTemplateRef } from 'vue'
 import type { Submission } from '../api'
 import { priorities, priorityLabels } from '../presentation'
 import { IMAGE_LIMIT } from '../uploads'
+import DescriptionDialog from './DescriptionDialog.vue'
 import ImagePicker from './ImagePicker.vue'
 
 const props = defineProps<{
@@ -12,8 +13,9 @@ const props = defineProps<{
   awaitingImages?: boolean
   error: string
   progress: string
+  assistant?: { pid: string; provider: string } | undefined
 }>()
-const emit = defineEmits<{ submit: [body: Submission]; retry: [] }>()
+const emit = defineEmits<{ submit: [body: Submission]; retry: []; refreshProvider: [] }>()
 const files = defineModel<File[]>({ required: true })
 const form = reactive({
   description: '',
@@ -27,6 +29,9 @@ const form = reactive({
 const field = useTemplateRef<HTMLTextAreaElement>('description')
 const invalid = shallowRef(false)
 const checking = shallowRef(false)
+const assisting = shallowRef<typeof props.assistant>()
+const showExample = shallowRef(false)
+const original = shallowRef<string>()
 const submitLabel = computed(() => {
   if (props.pending) return '正在提交…'
   if (!props.created) return '提交问题'
@@ -36,7 +41,45 @@ const submitLabel = computed(() => {
 const longText = 12_000
 const shortText = 160
 
+function openAssistant() {
+  if (!form.description.trim()) {
+    showExample.value = true
+    invalid.value = false
+    field.value?.focus()
+    return
+  }
+  assisting.value = props.assistant
+}
+
+function descriptionChanged() {
+  original.value = undefined
+  invalid.value = false
+  showExample.value = false
+}
+
+function applyDraft(text: string) {
+  assisting.value = undefined
+  if (text !== form.description) {
+    original.value = form.description
+    form.description = text
+    invalid.value = false
+  }
+}
+
+function undoDraft() {
+  if (original.value === undefined) return
+  form.description = original.value
+  descriptionChanged()
+  field.value?.focus()
+}
+
+function dismissAssistant(refresh: boolean) {
+  assisting.value = undefined
+  if (refresh) emit('refreshProvider')
+}
+
 function insertHint(snippet: string) {
+  descriptionChanged()
   const el = field.value
   const current = form.description
   if (!el) {
@@ -48,7 +91,6 @@ function insertHint(snippet: string) {
   const prefix = start > 0 && current[start - 1] !== '\n' ? '\n' : ''
   const inserted = `${prefix}${snippet}`
   form.description = current.slice(0, start) + inserted + current.slice(end)
-  invalid.value = false
   requestAnimationFrame(() => {
     const pos = start + inserted.length
     el.focus()
@@ -57,7 +99,7 @@ function insertHint(snippet: string) {
 }
 
 function submit() {
-  if (props.pending || checking.value) return
+  if (props.pending || checking.value || assisting.value) return
   if (props.created) {
     emit('retry')
     return
@@ -83,24 +125,51 @@ function submit() {
 <template>
   <form class="form-stack inset" @submit.prevent="submit">
     <fieldset class="form-stack" :disabled="pending || created">
-      <label class="field"
-        ><span>问题描述 <span class="quiet small">必填</span></span>
+      <div class="field">
+        <div class="description-heading">
+          <label for="report-description">问题描述 <span class="quiet small">必填</span></label>
+          <template v-if="assistant && !created">
+            <span id="recipient" class="quiet small recipient"
+              >整理时只把描述发给 {{ assistant.provider }}</span
+            >
+            <button
+              class="button assist-button"
+              type="button"
+              aria-haspopup="dialog"
+              aria-describedby="recipient"
+              @click="openAssistant"
+            >
+              <img src="../assets/description-helper.svg" alt="" width="40" height="35" />
+              AI 帮我整理
+            </button>
+          </template>
+        </div>
         <textarea
+          id="report-description"
           ref="description"
           v-model="form.description"
           class="input report-description"
           name="description"
           maxlength="12000"
-          placeholder="发生了什么？若已知所在页面/路由（如 /settings）、按钮原文或图标/组件文件名，顺手写一句可大幅加快修复。"
+          placeholder="刚才做了什么？哪里和你想的不一样？记得页面、按钮原文或报错的话，也可以一起写下。"
           :aria-invalid="invalid"
           :aria-describedby="invalid ? 'description-error' : 'description-hint'"
           aria-required="true"
-          @input="invalid = false"
+          @input="descriptionChanged"
         />
         <small v-if="invalid" id="description-error" class="inline-error" role="alert"
           >请填写问题描述（最多 12,000 字符）。</small
         >
-        <div v-else id="description-hint" class="location-hints">
+        <p v-else-if="showExample" class="draft-notice small" role="status">
+          先随便说一句吧，比如「我只点了一下发送，朋友却收到了两条消息」。
+        </p>
+        <div v-else-if="original !== undefined && !created" class="draft-notice small">
+          <span role="status"><Check :size="16" /> 已填入描述，尚未提交</span>
+          <button type="button" class="button button-minimal" @click="undoDraft">
+            <Undo2 :size="15" /> 撤销
+          </button>
+        </div>
+        <div id="description-hint" class="location-hints">
           <span class="quiet small">快捷补充定位线索（选填）：</span>
           <button
             type="button"
@@ -117,7 +186,7 @@ function submit() {
             + 文案/图标资源
           </button>
         </div>
-      </label>
+      </div>
       <div class="form-grid">
         <label class="field"
           ><span>优先级</span
@@ -186,11 +255,65 @@ function submit() {
       </button>
     </div>
   </form>
+  <DescriptionDialog
+    v-if="assisting"
+    :pid="assisting.pid"
+    :provider="assisting.provider"
+    :description="form.description"
+    @dismiss="dismissAssistant"
+    @apply="applyDraft"
+  />
 </template>
 
 <style scoped>
+.description-heading,
+.draft-notice,
+.draft-notice span {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px 12px;
+}
+.description-heading label {
+  font-weight: 700;
+}
+.recipient {
+  margin-left: auto;
+  overflow-wrap: anywhere;
+}
+.assist-button {
+  padding: 2px 11px 2px 6px;
+  background: var(--yellow);
+}
+.draft-notice {
+  justify-content: space-between;
+  padding: 6px 10px;
+  border-radius: var(--r);
+  background: var(--yellow-soft);
+}
+.draft-notice span {
+  gap: 6px;
+}
+@media (max-width: 600px) {
+  .description-heading {
+    justify-content: space-between;
+    column-gap: 4px;
+  }
+  .assist-button {
+    font-size: 13px;
+    padding-inline: 5px 9px;
+    gap: 4px;
+  }
+  .recipient {
+    order: 1;
+    width: 100%;
+    text-align: right;
+  }
+}
 .report-description {
   min-height: 125px;
+  field-sizing: content;
+  max-height: 22rem;
 }
 .location-hints {
   display: flex;

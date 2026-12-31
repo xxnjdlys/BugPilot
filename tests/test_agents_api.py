@@ -1,6 +1,7 @@
 import json
 import fcntl
 import os
+import subprocess
 import tempfile
 import threading
 import time
@@ -11,7 +12,7 @@ from unittest.mock import patch
 
 from fastapi.testclient import TestClient
 
-from bugpilot import agents, db, schedule, worker
+from bugpilot import agents, db, pi_agent, schedule, worker
 import pi_stub
 from bugpilot.__main__ import main
 from bugpilot.api import create_app
@@ -32,6 +33,7 @@ class Clock:
 class AgentsApiWorkerTest(unittest.TestCase):
     default = "pi/zai-coding-cn/glm-5.4"
     mock = "pi/mock/mock-1"
+    assist = "/api/projects/A/description-assist"
 
     def setUp(self):
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
@@ -105,6 +107,154 @@ class AgentsApiWorkerTest(unittest.TestCase):
                 ("2020-01-01T00:00:00.000+00:00", number),
             )
         return number
+
+    def test_description_only_save_does_not_pin_a_default_repair_model(self):
+        saved = self.admin.patch(self.url, json={"description_model": self.mock})
+        self.assertEqual(saved.status_code, 200, saved.text)
+        pi_stub.not_ready(self.agent_dir, "zai-coding-cn")
+        changed = self.admin.get(self.url + "?refresh=1").json()
+        self.assertEqual(changed["active"], self.mock)
+        self.assertEqual(changed["description_model"], self.mock)
+
+    def test_description_model_defaults_and_independent_selection(self):
+        flash = "pi/deepseek/deepseek-v4-flash"
+        (self.agent_dir / "catalogue").write_text(
+            pi_stub.CATALOGUE
+            + "deepseek deepseek-v4-pro 1M 64K yes no\n"
+            + "deepseek deepseek-v4-flash 1M 64K yes no\n"
+        )
+        current = self.admin.get(self.url).json()
+        self.assertEqual(current["description_model"], flash)
+        self.assertEqual(current["active"], self.default)
+        self.assertEqual(self.member.get(self.assist).json(), "deepseek")
+        # Saving unrelated settings does not pin an automatically selected model.
+        self.admin.patch(self.url, json={"thinking_level": "high"})
+        pi_stub.not_ready(self.agent_dir, "deepseek")
+        pi_stub.not_ready(self.agent_dir, "zai-coding-cn")
+        self.assertEqual(
+            self.admin.get(self.url + "?refresh=1").json()["description_model"],
+            self.mock,
+        )
+        for invalid in (None, "pi/mock/gone", flash):
+            self.assertEqual(
+                self.admin.patch(
+                    self.url, json={"description_model": invalid}
+                ).status_code,
+                422,
+            )
+        saved = self.admin.patch(
+            self.url, json={"description_model": "pi/other/other-1"}
+        )
+        self.assertEqual(saved.status_code, 200, saved.text)
+        self.assertEqual(saved.json()["active"], current["active"])
+        self.assertEqual(saved.json()["thinking_level"], "high")
+        self.assertEqual(saved.json()["next_scan_at"], current["next_scan_at"])
+        (self.agent_dir / "not-ready").write_text("")
+        self.assertEqual(
+            self.admin.get(self.url + "?refresh=1").json()["description_model"],
+            "pi/other/other-1",
+        )
+        self.assertEqual(self.member.get(self.assist).json(), "other")
+        pi_stub.not_ready(self.agent_dir, "other")
+        pi_stub.forget()
+        self.assertIsNone(self.member.get(self.assist).json())
+
+    def test_description_assist_is_project_scoped_and_does_not_submit(self):
+        self.admin.patch(self.url, json={"description_model": self.mock})
+        body = {"description": "只发了一次却收到两条", "provider": "mock"}
+        with patch.object(
+            pi_agent, "draft_description", return_value={"description": "消息重复"}
+        ) as draft:
+            self.assertEqual(self.member.get(self.assist).json(), "mock")
+            self.assertEqual(
+                self.client().post(self.assist, json=body).status_code, 401
+            )
+            other = self.assist.replace("/A/", "/B/")
+            self.assertEqual(self.member.get(other).status_code, 404)
+            self.assertEqual(self.member.post(other, json=body).status_code, 404)
+            for extra in (
+                {"description": " "},
+                {"description": "x" * 12001},
+                {"model": "other"},
+                {"images": []},
+            ):
+                self.assertEqual(
+                    self.member.post(self.assist, json=body | extra).status_code, 422
+                )
+            self.assertEqual(
+                self.member.post(
+                    self.assist, json=body | {"provider": "old"}
+                ).status_code,
+                409,
+            )
+            draft.assert_not_called()
+            result = self.member.post(self.assist, json=body)
+            self.assertEqual(result.status_code, 200, result.text)
+            self.assertEqual(result.json()["description"], "消息重复")
+            runtime, description = draft.call_args.args
+            self.assertEqual(runtime.profile.id, self.mock)
+            self.assertEqual(runtime.effective_thinking, "off")
+            self.assertEqual(description, body["description"])
+            self.assertEqual(self.member.get("/api/projects/A/bugs").json(), [])
+            with patch.object(self.app.state, "preview_id", "isolated"):
+                self.assertIsNone(self.member.get(self.assist).json())
+                self.assertEqual(
+                    self.member.post(self.assist, json=body).status_code, 409
+                )
+            with db.connect(write=True) as conn:
+                conn.execute("UPDATE projects SET enabled=0 WHERE id='A'")
+            self.assertIsNone(self.member.get(self.assist).json())
+            self.assertEqual(self.member.post(self.assist, json=body).status_code, 409)
+            draft.assert_called_once()
+
+    def test_description_assist_rejects_secrets_and_unusable_model_output(self):
+        body = {
+            "provider": self.member.get(self.assist).json(),
+            "description": "加载失败",
+        }
+        secret = "token=example_private_value"
+        with patch.object(pi_agent, "draft_description") as draft:
+            blocked = self.member.post(self.assist, json=body | {"description": secret})
+            self.assertEqual(blocked.status_code, 422)
+            self.assertNotIn(secret, blocked.text)
+            draft.assert_not_called()
+
+        for output in (
+            "not json",
+            '{"description": " "}',
+            '{"description": "ok", "question": {"text": "?"}}',
+            json.dumps({"description": secret}),
+            json.dumps({"description": "标题\n\n" + secret}),
+        ):
+            event = {
+                "type": "message_end",
+                "message": {
+                    "role": "assistant",
+                    "stopReason": "stop",
+                    "content": [{"type": "text", "text": output}],
+                },
+            }
+            with (
+                self.subTest(output=output),
+                patch.object(
+                    subprocess,
+                    "run",
+                    return_value=subprocess.CompletedProcess(
+                        [], 0, json.dumps(event).encode()
+                    ),
+                ) as run,
+            ):
+                result = self.member.post(self.assist, json=body)
+                self.assertEqual(result.status_code, 502)
+                self.assertNotIn(secret, result.text)
+                self.assertNotIn(body["description"], str(run.call_args.args))
+                self.assertIn("--no-tools", run.call_args.args[0])
+                self.assertEqual(run.call_args.kwargs["timeout"], 8)
+        with patch.object(
+            subprocess, "run", side_effect=subprocess.TimeoutExpired("pi", 8)
+        ):
+            self.assertEqual(self.member.post(self.assist, json=body).status_code, 504)
+        self.assertEqual(self.member.get("/api/projects/A/bugs").json(), [])
 
     def test_permissions_defaults_and_pi_options(self):
         anonymous = self.client()
@@ -641,6 +791,8 @@ class AgentsApiWorkerTest(unittest.TestCase):
         pi_stub.forget()
         body = self.admin.get(self.url + "?refresh=1").json()
         self.assertEqual(body["active"], "pi/anthropic/claude-4")
+        self.assertEqual(body["description_model"], "")
+        self.assertIsNone(self.member.get(self.assist).json())
         # When Pi is missing, config returns "" and resolve() reports a clear Pi error.
         with patch.object(agents, "_program", return_value=None):
             pi_stub.forget()

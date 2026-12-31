@@ -347,6 +347,7 @@ class AgentConfig(Input):
 
 class AgentUpdate(Input):
     active: str | None = None
+    description_model: str | None = None
     favorites: list[str] | None = None
     interval_minutes: ScanMinutes | None = None
     thinking_level: ThinkingLevel | None = None
@@ -366,6 +367,7 @@ class AgentOption(BaseModel):
 
 
 class AgentSettings(AgentConfig):
+    description_model: str
     options: list[AgentOption]
     next_scan_at: str
 
@@ -374,6 +376,27 @@ class ScanSchedule(BaseModel):
     next_scan_at: str
     server_time: str
     running: bool = False
+
+
+class DescriptionRequest(Input):
+    description: Text
+    # Check the recipient shown before the click, never select a provider from the request.
+    provider: str = Field(min_length=1)
+
+
+class DescriptionChoice(Input):
+    label: str = Field(min_length=1, max_length=24)
+    text: str = Field(min_length=1, max_length=160)
+
+
+class DescriptionQuestion(Input):
+    text: str = Field(min_length=1, max_length=160)
+    choices: list[DescriptionChoice] = Field(min_length=2, max_length=3)
+
+
+class DescriptionDraft(Input):
+    description: Text
+    question: DescriptionQuestion | None = None
 
 
 class Submission(Input):

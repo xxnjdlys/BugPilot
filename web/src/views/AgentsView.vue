@@ -20,9 +20,9 @@ if (agents.data) {
     <div class="panel-head">
       <div>
         <h2 id="agent-settings-title">Agent 设置</h2>
-        <p class="quiet small">为所有项目选择自动修复使用的 Agent，并设置队列扫描间隔。</p>
+        <p class="quiet small">分别设置自动修复和问题描述整理使用的模型，以及队列扫描间隔。</p>
         <p class="quiet small">
-          修复由 Pi 执行；同一时间仅启用一个服务商与模型组合。模型列表来自本机
+          模型列表来自本机
           <code>pi --list-models</code>。
         </p>
       </div>

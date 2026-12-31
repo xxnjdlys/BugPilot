@@ -603,6 +603,27 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/projects/{pid}/description-assist": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Description Provider
+         * @description Only disclose the draft recipient to project members, never the Agents catalogue.
+         */
+        get: operations["description_provider_api_projects__pid__description_assist_get"];
+        put?: never;
+        /** Assist Description */
+        post: operations["assist_description_api_projects__pid__description_assist_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/projects/{pid}/ipa": {
         parameters: {
             query?: never;
@@ -1148,6 +1169,8 @@ export interface components {
         AgentSettings: {
             /** Active */
             active: string;
+            /** Description Model */
+            description_model: string;
             /** Favorites */
             favorites: string[];
             /** Interval Minutes */
@@ -1172,6 +1195,8 @@ export interface components {
         AgentUpdate: {
             /** Active */
             active?: string | null;
+            /** Description Model */
+            description_model?: string | null;
             /** Favorites */
             favorites?: string[] | null;
             /** Interval Minutes */
@@ -1488,6 +1513,33 @@ export interface components {
             merge_id: number | null;
             /** Written */
             written: boolean;
+        };
+        /** DescriptionChoice */
+        DescriptionChoice: {
+            /** Label */
+            label: string;
+            /** Text */
+            text: string;
+        };
+        /** DescriptionDraft */
+        DescriptionDraft: {
+            /** Description */
+            description: string;
+            question?: components["schemas"]["DescriptionQuestion"] | null;
+        };
+        /** DescriptionQuestion */
+        DescriptionQuestion: {
+            /** Choices */
+            choices: components["schemas"]["DescriptionChoice"][];
+            /** Text */
+            text: string;
+        };
+        /** DescriptionRequest */
+        DescriptionRequest: {
+            /** Description */
+            description: string;
+            /** Provider */
+            provider: string;
         };
         /** Detail */
         Detail: {
@@ -4234,6 +4286,72 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["Bug"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    description_provider_api_projects__pid__description_assist_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                pid: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": string | null;
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    assist_description_api_projects__pid__description_assist_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                pid: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["DescriptionRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DescriptionDraft"];
                 };
             };
             /** @description Validation Error */
