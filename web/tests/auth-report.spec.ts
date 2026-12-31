@@ -136,13 +136,13 @@ describe('提报表单', () => {
       vi.restoreAllMocks()
     })
 
-    it('先展示接收方，按需发描述，允许追问和编辑，填回不提交且可撤销', async () => {
+    it.each([true, false])('自动修复启用=%s 时均可按需整理、编辑、填回和撤销', async (enabled) => {
       const get = vi
         .spyOn(api, 'GET')
         .mockResolvedValue({ response: new Response(), data: assistant.provider })
       const post = vi.spyOn(api, 'POST').mockResolvedValue({ response: new Response(), data })
       const view = mount(ReportView, {
-        props: { project },
+        props: { project: { ...project, enabled } },
         global: {
           plugins: [createPinia()],
           provide: { [routerKey]: { push: vi.fn() } },

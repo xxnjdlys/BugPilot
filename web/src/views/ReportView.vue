@@ -19,13 +19,11 @@ const awaitingImages = shallowRef(false)
 const progress = shallowRef('')
 const { run, pending, error } = useMutation()
 const { data: provider, reload: refreshProvider } = useQuery(
-  () => (props.project.enabled ? props.project.id : null),
+  () => props.project.id,
   (pid, signal) =>
-    pid
-      ? checked(
-          api.GET('/api/projects/{pid}/description-assist', { params: { path: { pid } }, signal }),
-        )
-      : Promise.resolve(null),
+    checked(
+      api.GET('/api/projects/{pid}/description-assist', { params: { path: { pid } }, signal }),
+    ),
 )
 
 const message = computed(() => {

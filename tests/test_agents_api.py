@@ -201,11 +201,47 @@ class AgentsApiWorkerTest(unittest.TestCase):
                 self.assertEqual(
                     self.member.post(self.assist, json=body).status_code, 409
                 )
-            with db.connect(write=True) as conn:
-                conn.execute("UPDATE projects SET enabled=0 WHERE id='A'")
-            self.assertIsNone(self.member.get(self.assist).json())
-            self.assertEqual(self.member.post(self.assist, json=body).status_code, 409)
             draft.assert_called_once()
+
+    def test_paused_project_allows_explicit_drafts_without_starting_repairs(self):
+        self.admin.patch(self.url, json={"description_model": self.mock})
+        with db.connect(write=True) as conn:
+            conn.execute("UPDATE projects SET enabled=0 WHERE id='A'")
+        body = {"provider": "mock", "description": "只发了一次却收到两条"}
+        with (
+            patch.object(
+                pi_agent, "draft_description", return_value={"description": "消息重复"}
+            ) as draft,
+            patch.object(worker, "wake_requests") as wake,
+        ):
+            self.assertEqual(self.member.get(self.assist).json(), "mock")
+            self.assertEqual(
+                self.client().post(self.assist, json=body).status_code, 401
+            )
+            with patch.object(self.app.state, "preview_id", "isolated"):
+                self.assertIsNone(self.member.get(self.assist).json())
+                self.assertEqual(
+                    self.member.post(self.assist, json=body).status_code, 409
+                )
+            blocked = self.member.post(
+                self.assist, json=body | {"description": "token=example_private_value"}
+            )
+            self.assertEqual(blocked.status_code, 422)
+            draft.assert_not_called()
+            result = self.member.post(self.assist, json=body)
+            self.assertEqual(result.status_code, 200, result.text)
+            self.assertEqual(result.json()["description"], "消息重复")
+            draft.assert_called_once()
+            self.assertEqual(draft.call_args.args[1], body["description"])
+            wake.assert_not_called()
+        self.assertEqual(self.member.get("/api/projects/A/bugs").json(), [])
+        with db.connect() as conn:
+            self.assertEqual(
+                conn.execute("SELECT enabled FROM projects WHERE id='A'").fetchone()[0],
+                0,
+            )
+            self.assertIsNone(conn.execute("SELECT 1 FROM run_requests").fetchone())
+            self.assertIsNone(conn.execute("SELECT 1 FROM runs").fetchone())
 
     def test_description_assist_rejects_secrets_and_unusable_model_output(self):
         body = {

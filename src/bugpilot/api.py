@@ -954,8 +954,8 @@ def list_bugs(pid: str, ctx: Ctx) -> list[Bug]:
 def _description_profile(
     pid: str, request: Request, ctx: Context
 ) -> agents.Profile | None:
-    project = ctx.require(pid)
-    if request.app.state.preview_id or not project["enabled"]:
+    ctx.require(pid)
+    if request.app.state.preview_id:
         return None
     try:
         return agents.description_profile(ctx.conn)
