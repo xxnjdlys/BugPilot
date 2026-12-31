@@ -7,7 +7,6 @@ import socket
 import subprocess
 import sys
 import tempfile
-import time
 import unittest
 from unittest.mock import patch
 
@@ -454,15 +453,12 @@ class PreviewTest(unittest.TestCase):
     def test_real_sandbox_denies_data_and_outbound_but_serves_loopback(self):
         allowed = self.root / "sandbox-allowed"
         allowed.mkdir()
-        with socket.socket() as sock:
-            sock.bind(("127.0.0.1", 0))
-            port = sock.getsockname()[1]
         profile = preview.sandbox_profile(
             self.data, Path(sys.prefix), [allowed], outbound=False
         )
         code = r"""
 import json, pathlib, socket, sys
-allowed, secret, port = pathlib.Path(sys.argv[1]), pathlib.Path(sys.argv[2]), int(sys.argv[3])
+allowed, secret = pathlib.Path(sys.argv[1]), pathlib.Path(sys.argv[2])
 report = {}
 try:
     secret.read_bytes()
@@ -470,11 +466,11 @@ try:
 except OSError as exc:
     report['read'] = exc.errno
 listener = socket.socket()
-listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-listener.bind(('127.0.0.1', port))
+listener.bind(('127.0.0.1', 0))
+port = listener.getsockname()[1]
 listener.listen(1)
 listener.settimeout(10)
-print('ready', flush=True)
+print(f'ready {port}', flush=True)
 conn, _ = listener.accept()
 conn.recv(1024)
 conn.sendall(b'HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok')
@@ -499,7 +495,6 @@ listener.close()
                 code,
                 str(allowed),
                 str(self.data / "bugpilot.sqlite3"),
-                str(port),
             ],
             env={"HOME": str(allowed), "PATH": "/usr/bin:/bin"},
             stdout=subprocess.PIPE,
@@ -507,16 +502,14 @@ listener.close()
             text=True,
         )
         try:
-            for _ in range(100):
-                try:
-                    client = socket.create_connection(("127.0.0.1", port), timeout=0.2)
-                    break
-                except OSError:
-                    if process.poll() is not None:
-                        self.fail(f"sandbox exited: {process.communicate()}")
-                    time.sleep(0.05)
-            else:
-                self.fail("sandbox server did not listen")
+            assert process.stdout is not None
+            ready_line = process.stdout.readline().strip()
+            if not ready_line.startswith("ready "):
+                self.fail(
+                    f"sandbox exited before listening: {ready_line!r} {process.communicate()}"
+                )
+            port = int(ready_line.split()[1])
+            client = socket.create_connection(("127.0.0.1", port), timeout=2.0)
             with client:
                 client.sendall(b"GET /healthz HTTP/1.1\r\nHost: localhost\r\n\r\n")
                 chunks = []

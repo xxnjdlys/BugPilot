@@ -1,8 +1,11 @@
+import atexit
 import json
 import os
+import shutil
 import sqlite3
 import stat
 import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -14,8 +17,9 @@ from bugpilot import db, notify
 from bugpilot.api import create_app
 
 
-_STUB_SCRIPT = """#!/usr/bin/env python3
-import json
+_STUB_SCRIPT = (
+    f"#!{sys.executable} -S\n"
+    + """import json
 import os
 import sys
 from pathlib import Path
@@ -113,6 +117,56 @@ if args[:3] == ["message", "aibot", "send"]:
     sys.exit(0)
 print(json.dumps({"ok": True}))
 """
+)
+
+_NOTIFY_REPO_TEMPLATE: tempfile.TemporaryDirectory[str] | None = None
+
+
+def _notify_repo_template() -> Path:
+    global _NOTIFY_REPO_TEMPLATE
+    if _NOTIFY_REPO_TEMPLATE is None:
+        _NOTIFY_REPO_TEMPLATE = tempfile.TemporaryDirectory(
+            prefix="bugpilot-notify-tpl-"
+        )
+        atexit.register(_NOTIFY_REPO_TEMPLATE.cleanup)
+        tpl = Path(_NOTIFY_REPO_TEMPLATE.name).resolve() / "repo"
+        tpl.mkdir()
+        git_env = {
+            "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+            "HOME": str(tpl),
+            "GIT_CONFIG_NOSYSTEM": "1",
+            "GIT_CONFIG_GLOBAL": os.devnull,
+        }
+        base_git = [
+            "git",
+            "-C",
+            str(tpl),
+            "-c",
+            "core.hooksPath=/dev/null",
+            "-c",
+            "core.fsmonitor=false",
+            "-c",
+            "commit.gpgsign=false",
+            "-c",
+            "user.email=t@example.com",
+            "-c",
+            "user.name=Tester",
+        ]
+        subprocess.run(
+            [*base_git, "init", "-q", "-b", "develop"],
+            env=git_env,
+            check=True,
+            stdout=subprocess.DEVNULL,
+        )
+        (tpl / "README.md").write_text("hi\n", encoding="utf-8")
+        subprocess.run([*base_git, "add", "."], env=git_env, check=True)
+        subprocess.run(
+            [*base_git, "commit", "-qm", "init"],
+            env=git_env,
+            check=True,
+            stdout=subprocess.DEVNULL,
+        )
+    return Path(_NOTIFY_REPO_TEMPLATE.name).resolve() / "repo"
 
 
 class NotifyTests(unittest.TestCase):
@@ -122,27 +176,7 @@ class NotifyTests(unittest.TestCase):
         self.home = self.root / "home"
         self.home.mkdir(mode=0o700)
         self.repo = self.root / "repo"
-        self.repo.mkdir()
-        subprocess.run(
-            ["git", "init", "-b", "develop"],
-            cwd=self.repo,
-            check=True,
-            stdout=subprocess.DEVNULL,
-        )
-        subprocess.run(
-            ["git", "config", "user.email", "t@example.com"], cwd=self.repo, check=True
-        )
-        subprocess.run(
-            ["git", "config", "user.name", "Tester"], cwd=self.repo, check=True
-        )
-        (self.repo / "README.md").write_text("hi\n", encoding="utf-8")
-        subprocess.run(["git", "add", "."], cwd=self.repo, check=True)
-        subprocess.run(
-            ["git", "commit", "-m", "init"],
-            cwd=self.repo,
-            check=True,
-            stdout=subprocess.DEVNULL,
-        )
+        shutil.copytree(_notify_repo_template(), self.repo)
 
         self.stub_log = self.root / "stub.jsonl"
         self.stub_bin = self.root / "wecom-cli-stub"
@@ -153,6 +187,9 @@ class NotifyTests(unittest.TestCase):
             k: os.environ.get(k)
             for k in (
                 "BUGPILOT_HOME",
+                "BUGPILOT_PREVIEWS",
+                "BUGPILOT_WORKTREES",
+                "BUGPILOT_CACHE",
                 "BUGPILOT_WECOM_CLI",
                 "BUGPILOT_NOTIFY_NO_WAKE",
                 "BUGPILOT_PREVIEW_ID",
@@ -162,6 +199,9 @@ class NotifyTests(unittest.TestCase):
             )
         }
         os.environ["BUGPILOT_HOME"] = str(self.home)
+        os.environ["BUGPILOT_PREVIEWS"] = str(self.root / "previews")
+        os.environ["BUGPILOT_WORKTREES"] = str(self.root / "worktrees")
+        os.environ["BUGPILOT_CACHE"] = str(self.root / "cache")
         os.environ["BUGPILOT_WECOM_CLI"] = str(self.stub_bin)
         os.environ["BUGPILOT_NOTIFY_NO_WAKE"] = "1"
         os.environ["STUB_LOG"] = str(self.stub_log)

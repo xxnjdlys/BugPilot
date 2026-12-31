@@ -582,8 +582,16 @@ class DomainTests(unittest.TestCase):
         if caddy_bin:
             cf = self.home / "test.Caddyfile"
             cf.write_text(cfg)
+            caddy_env = {
+                **os.environ,
+                "HOME": str(self.home),
+                "XDG_DATA_HOME": str(self.home / "xdg-data"),
+                "XDG_CONFIG_HOME": str(self.home / "xdg-config"),
+                "XDG_CACHE_HOME": str(self.home / "xdg-cache"),
+            }
             done = subprocess.run(
                 [caddy_bin, "validate", "--config", str(cf), "--adapter", "caddyfile"],
+                env=caddy_env,
                 capture_output=True,
                 text=True,
                 check=False,
@@ -753,8 +761,16 @@ class DomainTests(unittest.TestCase):
         if caddy_bin:
             cf = self.home / "wildcard.Caddyfile"
             cf.write_text(cfg_text)
+            caddy_env = {
+                **os.environ,
+                "HOME": str(self.home),
+                "XDG_DATA_HOME": str(self.home / "xdg-data"),
+                "XDG_CONFIG_HOME": str(self.home / "xdg-config"),
+                "XDG_CACHE_HOME": str(self.home / "xdg-cache"),
+            }
             done = subprocess.run(
                 [caddy_bin, "validate", "--config", str(cf), "--adapter", "caddyfile"],
+                env=caddy_env,
                 capture_output=True,
                 text=True,
                 check=False,

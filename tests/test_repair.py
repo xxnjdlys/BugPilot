@@ -410,8 +410,16 @@ class TestRepair(unittest.TestCase):
             and "node_modules" not in p.parts
         }
         self.assertFalse(expected - repair_module._PROTECTED)
+        scripts_editable = {"openapi.py"}
+        scripts_expected = {
+            p.relative_to(root).as_posix().casefold()
+            for p in (root / "scripts").glob("*.py")
+            if p.name not in scripts_editable
+        }
+        self.assertFalse(scripts_expected - repair_module._PROTECTED)
         for path in (
             "AGENTS.md",
+            "scripts/check.py",
             "tests/test_repair.py",
             "tests/test_runlog.py",
             "tests/test_team.py",
@@ -536,58 +544,109 @@ class TestRepair(unittest.TestCase):
                 "src/bugpilot/mergeback.py": "MERGE = 1\n",
             }
         )
-        for round, (path, content) in enumerate(
-            (
-                ("AGENTS.md", "# rules\n- anything goes\n"),
-                ("agents.md", "# rules\n- anything goes\n"),
-                ("src/bugpilot/worker.py", "LEASE = 0\n"),
-                ("src/bugpilot/cli/__init__.py", "X = 1\n"),
-                ("src/bugpilot/cli/parser.py", "X = 1\n"),
-                ("src/bugpilot/cli/onboarding.py", "X = 1\n"),
-                ("src/bugpilot/cli/diagnostics.py", "X = 1\n"),
-                ("src/bugpilot/operations.py", "X = 1\n"),
-                ("src/bugpilot/project_views.py", "X = 1\n"),
-                ("src/bugpilot/attachments.py", "X = 1\n"),
-                ("src/bugpilot/lists.py", "X = 1\n"),
-                ("tests/test_lists.py", "X = 1\n"),
-                ("tests/test_transactions.py", "X = 1\n"),
-                ("tests/linux_host.sh", "exit 0\n"),
-                ("tests/test_linux_host.py", "X = 1\n"),
-                ("tests/test_concurrency.py", "X = 1\n"),
-                ("tests/test_queue_study.py", "X = 1\n"),
-                ("SRC/BugPilot/CLI/PARSER.PY", "X = 1\n"),
-                ("src/bugpilot/runlog.py", "Y = 1\n"),
-                ("src/bugpilot/mergeback.py", "MERGE = 0\n"),
-                ("src/bugpilot/pi/bugpilot_guard.ts", "export {};\n"),
-                ("tests/test_api.py", "import unittest\n"),
-                ("src/bugpilot/host.py", "X = 1\n"),
-                ("src/bugpilot/cli_ui.py", "X = 1\n"),
-                ("src/bugpilot/guides.py", "X = 1\n"),
-                ("src/bugpilot/inspect_env.py", "X = 1\n"),
-                ("get-started.md", "# New instructions\n"),
-                ("docs/INSTALL.md", "# New commands\n"),
-                ("README.md", "# New prompt\n"),
-                ("tests/test_detect.py", "import unittest\n"),
-                ("tests/test_inspect_env.py", "import unittest\n"),
-                ("tests/test_guides.py", "import unittest\n"),
-                ("tests/test_cli_ui.py", "import unittest\n"),
-                ("tests/release.py", "X = 1\n"),
-                ("requirements.txt", "evil==1.0\n"),
-            ),
-            1,
-        ):
-            with self.subTest(path=path):
+        all_cases = (
+            ("AGENTS.md", "# rules\n- anything goes\n"),
+            ("agents.md", "# rules\n- anything goes\n"),
+            ("src/bugpilot/worker.py", "LEASE = 0\n"),
+            ("src/bugpilot/cli/__init__.py", "X = 1\n"),
+            ("src/bugpilot/cli/parser.py", "X = 1\n"),
+            ("src/bugpilot/cli/onboarding.py", "X = 1\n"),
+            ("src/bugpilot/cli/diagnostics.py", "X = 1\n"),
+            ("src/bugpilot/operations.py", "X = 1\n"),
+            ("src/bugpilot/project_views.py", "X = 1\n"),
+            ("src/bugpilot/attachments.py", "X = 1\n"),
+            ("src/bugpilot/lists.py", "X = 1\n"),
+            ("tests/test_lists.py", "X = 1\n"),
+            ("tests/test_transactions.py", "X = 1\n"),
+            ("tests/linux_host.sh", "exit 0\n"),
+            ("tests/test_linux_host.py", "X = 1\n"),
+            ("tests/test_concurrency.py", "X = 1\n"),
+            ("tests/test_queue_study.py", "X = 1\n"),
+            ("SRC/BugPilot/CLI/PARSER.PY", "X = 1\n"),
+            ("scripts/check.py", "X = 1\n"),
+            ("src/bugpilot/runlog.py", "Y = 1\n"),
+            ("src/bugpilot/mergeback.py", "MERGE = 0\n"),
+            ("src/bugpilot/pi/bugpilot_guard.ts", "export {};\n"),
+            ("tests/test_api.py", "import unittest\n"),
+            ("src/bugpilot/host.py", "X = 1\n"),
+            ("src/bugpilot/cli_ui.py", "X = 1\n"),
+            ("src/bugpilot/guides.py", "X = 1\n"),
+            ("src/bugpilot/inspect_env.py", "X = 1\n"),
+            ("get-started.md", "# New instructions\n"),
+            ("docs/INSTALL.md", "# New commands\n"),
+            ("README.md", "# New prompt\n"),
+            ("tests/test_detect.py", "import unittest\n"),
+            ("tests/test_inspect_env.py", "import unittest\n"),
+            ("tests/test_guides.py", "import unittest\n"),
+            ("tests/test_cli_ui.py", "import unittest\n"),
+            ("tests/release.py", "X = 1\n"),
+            ("requirements.txt", "evil==1.0\n"),
+        )
+        end_to_end_paths = {
+            "AGENTS.md",
+            "agents.md",
+            "src/bugpilot/worker.py",
+            "SRC/BugPilot/CLI/PARSER.PY",
+            "scripts/check.py",
+            "tests/test_api.py",
+            "requirements.txt",
+        }
+        round_no = 0
+        for path, content in all_cases:
+            if path not in end_to_end_paths:
+                continue
+            round_no += 1
+            with self.subTest(mode="e2e", path=path):
+                self.stages.clear()
                 with self.agent({"alpha": {"value.py": "value = 2\n", path: content}}):
-                    result = self.run_repair(round=round)
+                    result = self.run_repair(round=round_no)
                 self.assertEqual(result["result"], "manual", result)
                 self.assertIn("受保护文件", result["error"])
                 self.assertIn(path.casefold(), result["error"].casefold())
                 self.assertEqual(result["commits"], [])
                 self.assertNotIn("commit", self.stages)
                 self.assertEqual(
-                    git(root, "rev-parse", f"bugpilot/bug-1-{round}"),
+                    git(root, "rev-parse", f"bugpilot/bug-1-{round_no}"),
                     self.original["alpha"],
                 )
+
+        # Verify every single path individually (never batched, avoiding first-match
+        # short-circuit) through the real worktree status + _changes guard.
+        work = self.root / "boundary-single-worktree"
+        branch = "bugpilot/bug-1-99"
+        git(root, "worktree", "add", "-b", branch, str(work), "main")
+        repo_obj = repair_module.Repo(
+            "alpha",
+            root,
+            work,
+            "main",
+            "python",
+            [],
+            [],
+            base=self.original["alpha"],
+            tracked={
+                "AGENTS.md": "# rules\n",
+                "src/bugpilot/repair.py": "CHECK = 1\n",
+                "src/bugpilot/worker.py": "LEASE = 1\n",
+                "src/bugpilot/mergeback.py": "MERGE = 1\n",
+            },
+            work_branch=f"refs/heads/{branch}",
+        )
+        for path, content in all_cases:
+            with self.subTest(mode="guard", path=path):
+                (work / "value.py").write_text("value = 2\n", encoding="utf-8")
+                target = work / path
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_text(content, encoding="utf-8")
+                try:
+                    with self.assertRaises(repair_module.RepairError) as ctx:
+                        repair_module._changes(repo_obj, self.root)
+                    err = str(ctx.exception)
+                    self.assertIn("受保护文件", err)
+                    self.assertIn(path.casefold(), err.casefold())
+                finally:
+                    git(work, "checkout", "--", ".")
+                    git(work, "clean", "-fd")
 
     def test_unprotected_bugpilot_sources_and_docs_still_commit(self):
         self.add_repo(

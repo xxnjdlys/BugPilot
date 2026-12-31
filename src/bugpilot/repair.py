@@ -72,6 +72,7 @@ _PROTECTED = frozenset(
         "requirements.txt",
         "web/package.json",
         "web/package-lock.json",
+        "scripts/check.py",
         "scripts/install.py",
         "scripts/package.py",
         *(

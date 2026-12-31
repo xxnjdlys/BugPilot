@@ -5,6 +5,7 @@ install step is a scripted node command inside the real sandbox, the placeholder
 real image, and miniprogram-ci is replaced by a recording stub. No request ever reaches
 WeChat and no model quota is used."""
 
+import atexit
 import base64
 import contextlib
 import fcntl
@@ -79,12 +80,31 @@ attempt("port80", () => execFileSync("/usr/bin/nc", ["-z", "-G", "3", "1.1.1.1",
 attempt("execOpen", () => execFileSync("/usr/bin/open", ["-a", "Finder"]));
 """
 
+_DYNAMIC_PATHS_JS = r"""
+const _RAW_PATHS = __PATHS__;
+const _PREVIEW_ROOT = (() => {
+  const parts = (process.env.HOME || "").split("/");
+  const idx = parts.lastIndexOf("previews");
+  return idx > 0 ? parts.slice(0, idx).join("/") : "";
+})();
+const PATHS = _PREVIEW_ROOT
+  ? {
+      ..._RAW_PATHS,
+      keys: _PREVIEW_ROOT + "/data/wechat",
+      data: _PREVIEW_ROOT + "/data",
+      otherRepo: _PREVIEW_ROOT + "/other-repo",
+      otherPreview: _PREVIEW_ROOT + "/previews/wechat/P0002/run-1",
+      cache: _PREVIEW_ROOT + "/cache",
+    }
+  : _RAW_PATHS;
+"""
+
 BUILD = (
     r"""
 import { execFileSync } from "node:child_process";
 import fs from "node:fs";
-const PATHS = __PATHS__;
 """
+    + _DYNAMIC_PATHS_JS
     + PROBES
     + r"""
 const appid = process.argv.includes("--prod") ? __APPIDS__.prod : __APPIDS__.test;
@@ -139,8 +159,8 @@ FAKE_NPM_CI = (
     r"""
 const fs = require("node:fs");
 const { execFileSync } = require("node:child_process");
-const PATHS = __PATHS__;
 """
+    + _DYNAMIC_PATHS_JS
     + PROBES
     + r"""
 fs.mkdirSync("node_modules/leftpad", { recursive: true });
@@ -178,6 +198,44 @@ def pem() -> bytes:
     )
 
 
+class _TTYStdin(io.StringIO):
+    def isatty(self) -> bool:
+        return True
+
+
+_DEFAULT_PEM: bytes | None = None
+_SCOPED_NODE_CACHE: tuple[Path, str] | None = None
+_PROBE_LISTENER: socket.socket | None = None
+_REPO_TPL_DIR: tempfile.TemporaryDirectory[str] | None = None
+_REPO_TPLS: dict[tuple[str, bool, str, str | None, str], Path] = {}
+
+
+def _default_pem() -> bytes:
+    global _DEFAULT_PEM
+    if _DEFAULT_PEM is None:
+        _DEFAULT_PEM = pem()
+    return _DEFAULT_PEM
+
+
+def _cached_scoped_node() -> tuple[Path, str]:
+    global _SCOPED_NODE_CACHE
+    if _SCOPED_NODE_CACHE is None:
+        first = wechat._scoped_nodes()[0]
+        _SCOPED_NODE_CACHE = (first[1], ".".join(map(str, first[0])))
+    return _SCOPED_NODE_CACHE
+
+
+def _probe_listener() -> socket.socket:
+    global _PROBE_LISTENER
+    if _PROBE_LISTENER is None:
+        sock = socket.socket()
+        sock.bind(("127.0.0.1", 0))
+        sock.listen(64)
+        atexit.register(sock.close)
+        _PROBE_LISTENER = sock
+    return _PROBE_LISTENER
+
+
 def wechat_entry(view: dict) -> dict:
     """The WeChat entry of a preview view (`preview.platforms`)."""
     (entry,) = [item for item in view["platforms"] if item["platform"] == "wechat"]
@@ -210,10 +268,7 @@ class WechatCase(unittest.TestCase):
             return REAL_STEP(executor, name, argv, cwd, env, profile, log, timeout)
 
         self.enterContext(patch.object(Executor, "_step", guarded))
-        self.listener = socket.socket()
-        self.listener.bind(("127.0.0.1", 0))
-        self.listener.listen(1)
-        self.addCleanup(self.listener.close)
+        self.listener = _probe_listener()
         for name in ("other-repo", "previews/wechat/P0002/run-1", "cache/wechat/P9999"):
             (self.root / name).mkdir(parents=True, exist_ok=True)
             (self.root / name / "package.json").write_text("{}")
@@ -235,8 +290,7 @@ class WechatCase(unittest.TestCase):
                 "admin"
             ]
         )
-        self.node = wechat._scoped_nodes()[0][1]
-        self.version = ".".join(map(str, wechat._scoped_nodes()[0][0]))
+        self.node, self.version = _cached_scoped_node()
         self.repo = self.repository("mini", prod_appid=OTHER_APPID)
         self.info = projects.register(self.repo, [], "小程序", allow_model_data=True)
         self.assertEqual(self.info.id, PID)
@@ -262,16 +316,15 @@ class WechatCase(unittest.TestCase):
         self.transition = self.url + "/transition"
         self.repair("broken page")
         self.key = self.root / "private.key"
-        self.key.write_bytes(pem())
+        self.key.write_bytes(_default_pem())
         self.cli("wechat", "placeholder", "on")
         self.configure()
 
-    def repository(
-        self, name, *, declared=True, appid=APPID, prod_appid=None, build=None
-    ):
-        path = self.root / name
-        (path / "scripts").mkdir(parents=True)
-        (path / "src/pages/index").mkdir(parents=True)
+    def _init_repository(
+        self, path: Path, name: str, *, declared: bool, appid: str, prod_appid, build
+    ) -> Path:
+        (path / "scripts").mkdir(parents=True, exist_ok=True)
+        (path / "src/pages/index").mkdir(parents=True, exist_ok=True)
         scripts = {
             "build:mp-weixin": "node scripts/build.mjs",
             "build:mp-weixin:test": "node scripts/build.mjs",
@@ -319,6 +372,41 @@ class WechatCase(unittest.TestCase):
         git(path, "init", "-q", "-b", "main")
         git(path, "add", ".")
         git(path, "commit", "-qm", "Baseline")
+        return path
+
+    def repository(
+        self, name, *, declared=True, appid=APPID, prod_appid=None, build=None
+    ):
+        global _REPO_TPL_DIR
+        path = self.root / name
+        if build is not None:
+            return self._init_repository(
+                path,
+                name,
+                declared=declared,
+                appid=appid,
+                prod_appid=prod_appid,
+                build=build,
+            )
+        cache_key = (name, bool(declared), appid, prod_appid, self.version)
+        tpl = _REPO_TPLS.get(cache_key)
+        if tpl is None:
+            if _REPO_TPL_DIR is None:
+                _REPO_TPL_DIR = tempfile.TemporaryDirectory(
+                    prefix="bugpilot-wechat-tpl-"
+                )
+                atexit.register(_REPO_TPL_DIR.cleanup)
+            tpl = Path(_REPO_TPL_DIR.name).resolve() / f"tpl-{len(_REPO_TPLS)}-{name}"
+            self._init_repository(
+                tpl,
+                name,
+                declared=declared,
+                appid=appid,
+                prod_appid=prod_appid,
+                build=None,
+            )
+            _REPO_TPLS[cache_key] = tpl
+        shutil.copytree(tpl, path, dirs_exist_ok=True)
         return path
 
     def submit(self, description, client=None):
@@ -2152,7 +2240,7 @@ class ConfigTest(WechatCase):
         out = io.StringIO()
         with (
             redirect_stdout(out),
-            patch("sys.stdin.isatty", return_value=True),
+            patch("sys.stdin", _TTYStdin()),
             patch.object(out, "isatty", return_value=True),
             patch("builtins.input", return_value=reply) as confirm,
         ):
@@ -2185,7 +2273,7 @@ class ConfigTest(WechatCase):
                 self.subTest(replies=replies),
                 redirect_stdout(out),
                 redirect_stderr(out),
-                patch("sys.stdin.isatty", return_value=True),
+                patch("sys.stdin", _TTYStdin()),
                 patch.object(out, "isatty", return_value=True),
                 patch("builtins.input", side_effect=replies),
             ):
@@ -2211,7 +2299,7 @@ class ConfigTest(WechatCase):
         with (
             redirect_stdout(out),
             redirect_stderr(out),
-            patch("sys.stdin.isatty", return_value=True),
+            patch("sys.stdin", _TTYStdin()),
             patch.object(out, "isatty", return_value=True),
             patch("builtins.input", side_effect=answer),
         ):

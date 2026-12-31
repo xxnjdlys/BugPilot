@@ -175,6 +175,18 @@ def _has_raw_tty(stream) -> bool:
         return False
 
 
+def _is_host_stdin(stream, explicit_stdin) -> bool:
+    if explicit_stdin is None:
+        return True
+    orig = getattr(sys, "__stdin__", None)
+    if orig is None or stream is orig:
+        return stream is orig
+    try:
+        return stream.fileno() == orig.fileno()
+    except (OSError, ValueError, AttributeError, io.UnsupportedOperation):
+        return False
+
+
 def _read_key(fd: int) -> str:
     """Read one logical key press from a cbreak-mode TTY file descriptor."""
     ch = os.read(fd, 1)
@@ -266,11 +278,12 @@ class UI:
         self.styled = not self.plain
         self.can_confirm = not no_input and not no_prompt_env and in_tty and out_tty
         self.interactive = not plain and self.can_confirm
-        self.raw_tty = (
-            self.interactive
-            and _has_raw_tty(self.stdin)
-            and _stream_isatty(self.stdout)
+        out_ok = (
+            _has_raw_tty(self.stdout)
+            if _is_host_stdin(self.stdin, stdin)
+            else _stream_isatty(self.stdout)
         )
+        self.raw_tty = self.interactive and _has_raw_tty(self.stdin) and out_ok
 
     @property
     def width(self) -> int:

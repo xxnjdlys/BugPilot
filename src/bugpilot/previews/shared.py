@@ -586,8 +586,21 @@ def _related(needle: bytes) -> list[int]:
     ]
 
 
+def _direct_child_zombie(pid: int) -> bool:
+    if not (hasattr(os, "waitid") and hasattr(os, "WNOWAIT")):
+        return False
+    try:
+        return (
+            os.waitid(os.P_PID, pid, os.WEXITED | os.WNOHANG | os.WNOWAIT) is not None
+        )
+    except OSError:
+        return False
+
+
 def end_processes(pids: list[int], grace=5) -> list[int]:
     """Terminate then kill; returns the PIDs that are still alive afterwards."""
+    if not pids:
+        return []
     for signum in (signal.SIGTERM, signal.SIGKILL):
         for pid in pids:
             try:
@@ -596,10 +609,15 @@ def end_processes(pids: list[int], grace=5) -> list[int]:
                 pass
         deadline = time.monotonic() + grace
         while time.monotonic() < deadline:
-            pids = [pid for pid in pids if pid_exists(pid)]
+            pids = [
+                pid for pid in pids if pid_exists(pid) and not _direct_child_zombie(pid)
+            ]
             if not pids:
                 return []
-    return pids
+            remain = deadline - time.monotonic()
+            if remain > 0:
+                time.sleep(min(0.02, remain))
+    return [pid for pid in pids if pid_exists(pid) and not _direct_child_zombie(pid)]
 
 
 def fold(path: str) -> str:
@@ -1230,6 +1248,7 @@ def run_logged(
         while chunk := stream.read1(65536):
             log.write(chunk)
 
+    reader: threading.Thread | None = None
     try:
         if on_start is not None:
             on_start(process.pid)
@@ -1247,12 +1266,20 @@ def run_logged(
             while process.poll() is None:
                 if cancel():
                     raise Cancelled("已取消")
-                if time.monotonic() > deadline:
+                now = time.monotonic()
+                if now > deadline:
                     raise Cancelled("超时")
-                if pulse and time.monotonic() - beat >= 10:
-                    beat = time.monotonic()
+                if pulse and now - beat >= 10:
+                    beat = now
                     pulse()
-                time.sleep(0.5)
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise Cancelled("超时")
+                try:
+                    process.wait(timeout=min(0.5, remaining))
+                    break
+                except subprocess.TimeoutExpired:
+                    pass
         except BaseException:
             kill_group(process)
             reader.join(timeout=10)
@@ -1261,9 +1288,10 @@ def run_logged(
         return process.returncode, process.pid
     finally:
         # Nothing may outlive the step, whichever way it ended.
-        stream.close()
         if process.poll() is None:
             kill_group(process)
+        if reader is None or not reader.is_alive():
+            stream.close()
 
 
 def read_regular(path: Path | str, limit: int, *, dir_fd: int | None = None) -> bytes:

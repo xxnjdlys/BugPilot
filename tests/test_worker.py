@@ -1,7 +1,9 @@
+import atexit
 import io
 import json
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -20,6 +22,59 @@ from bugpilot.api import create_app
 
 
 AGENT_FIX = "def pages(size, capacity):\n    return -(-size // capacity)\n"
+_FIXTURE_TEMPLATE_DIR: tempfile.TemporaryDirectory[str] | None = None
+
+
+def _worker_fixture_template() -> Path:
+    global _FIXTURE_TEMPLATE_DIR
+    if _FIXTURE_TEMPLATE_DIR is None:
+        _FIXTURE_TEMPLATE_DIR = tempfile.TemporaryDirectory(
+            prefix="bugpilot-worker-tpl-"
+        )
+        atexit.register(_FIXTURE_TEMPLATE_DIR.cleanup)
+        tpl = Path(_FIXTURE_TEMPLATE_DIR.name).resolve() / "repo"
+        tpl.mkdir()
+        git_env = {
+            "PATH": os.environ["PATH"],
+            "GIT_CONFIG_NOSYSTEM": "1",
+            "GIT_CONFIG_GLOBAL": os.devnull,
+        }
+        base_git = [
+            "git",
+            "-C",
+            str(tpl),
+            "-c",
+            "core.hooksPath=/dev/null",
+            "-c",
+            "core.fsmonitor=false",
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=fixture@example.invalid",
+            "-c",
+            "commit.gpgsign=false",
+        ]
+        subprocess.check_call([*base_git, "init", "-q", "-b", "main"], env=git_env)
+        (tpl / ".python-version").write_text("3.13.13\n")
+        (tpl / "pyproject.toml").write_text(
+            '[project]\nname = "sample"\nversion = "0.1.0"\nrequires-python = ">=3.13"\n'
+        )
+        (tpl / "AGENTS.md").write_text(
+            "Use unittest. Keep all current tests intact. Do not install dependencies.\n"
+        )
+        (tpl / "pagination.py").write_text(
+            'def pages(size, capacity):\n    """Return the total page count for nonnegative size and positive capacity."""\n    return size // capacity\n'
+        )
+        (tpl / "tests").mkdir()
+        (tpl / "tests/test_pagination.py").write_text(
+            "import unittest\nfrom pagination import pages\n\n\nclass TestPagination(unittest.TestCase):\n    def test_partial_page(self):\n        self.assertEqual(pages(11, 5), 3)\n        self.assertEqual(pages(0, 5), 0)\n        self.assertEqual(pages(10, 5), 2)\n"
+        )
+        subprocess.check_call([*base_git, "add", "."], env=git_env)
+        subprocess.check_call(
+            [*base_git, "commit", "-qm", "Seed isolated pagination regression"],
+            env=git_env,
+        )
+    return Path(_FIXTURE_TEMPLATE_DIR.name).resolve() / "repo"
 
 
 class WorkerTest(unittest.TestCase):
@@ -74,24 +129,7 @@ class WorkerTest(unittest.TestCase):
 
     def fixture(self, name):
         path = self.root / name
-        path.mkdir()
-        self.git(path, "init", "-q", "-b", "main")
-        (path / ".python-version").write_text("3.13.13\n")
-        (path / "pyproject.toml").write_text(
-            '[project]\nname = "sample"\nversion = "0.1.0"\nrequires-python = ">=3.13"\n'
-        )
-        (path / "AGENTS.md").write_text(
-            "Use unittest. Keep all current tests intact. Do not install dependencies.\n"
-        )
-        (path / "pagination.py").write_text(
-            'def pages(size, capacity):\n    """Return the total page count for nonnegative size and positive capacity."""\n    return size // capacity\n'
-        )
-        (path / "tests").mkdir()
-        (path / "tests/test_pagination.py").write_text(
-            "import unittest\nfrom pagination import pages\n\n\nclass TestPagination(unittest.TestCase):\n    def test_partial_page(self):\n        self.assertEqual(pages(11, 5), 3)\n        self.assertEqual(pages(0, 5), 0)\n        self.assertEqual(pages(10, 5), 2)\n"
-        )
-        self.git(path, "add", ".")
-        self.git(path, "commit", "-qm", "Seed isolated pagination regression")
+        shutil.copytree(_worker_fixture_template(), path)
         (path / "pagination.py").write_text("# uncommitted developer draft\n")
         return path
 

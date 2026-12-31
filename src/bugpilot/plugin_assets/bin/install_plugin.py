@@ -959,10 +959,27 @@ def interactive_multiselect(
     )
 
     if can_posix_raw:
+        tty_errors = (
+            (OSError, ValueError, AttributeError, termios.error)
+            if termios is not None
+            else (OSError, ValueError, AttributeError)
+        )
         try:
-            can_posix_raw = os.isatty(sys.stdin.fileno())
-        except OSError:
+            in_fd = sys.stdin.fileno()
+            out_fd = sys.stdout.fileno()
+            can_posix_raw = os.isatty(in_fd) and os.isatty(out_fd)
+            if can_posix_raw and termios is not None:
+                termios.tcgetattr(in_fd)
+                termios.tcgetattr(out_fd)
+        except tty_errors:
             can_posix_raw = False
+    if can_win_raw:
+        try:
+            can_win_raw = os.isatty(sys.stdin.fileno()) and os.isatty(
+                sys.stdout.fileno()
+            )
+        except (OSError, ValueError, AttributeError):
+            can_win_raw = False
     if not (can_posix_raw or can_win_raw):
         print(title)
         avail = [a for a in ordered if a in enabled_set]

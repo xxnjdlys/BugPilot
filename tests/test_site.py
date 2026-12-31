@@ -16,6 +16,11 @@ from bugpilot import db, site
 from bugpilot.__main__ import main
 
 
+class _TTYStdin(io.StringIO):
+    def isatty(self) -> bool:
+        return True
+
+
 class SiteTest(unittest.TestCase):
     def setUp(self):
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
@@ -69,7 +74,7 @@ class SiteTest(unittest.TestCase):
             patch.object(site.secrets, "token_hex", return_value="123456")
         )
         self.enterContext(patch.object(site.time, "sleep"))
-        self.enterContext(patch("sys.stdin.isatty", return_value=True))
+        self.enterContext(patch("sys.stdin", _TTYStdin()))
         self.connector = self.enterContext(
             patch.object(site, "connector", return_value="/usr/bin/cloudflared")
         )

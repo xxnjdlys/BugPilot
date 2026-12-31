@@ -31,8 +31,8 @@
 先复现再修，按实际影响选择检查等级。
 
 - **L0** 纯说明文字不影响行为时免测、不打包、不升级，用户明确要求除外。行为指令、可执行示例和随包资源按实际影响验证。
-- **L1** 局部后端只跑对应测试及关联集成测试，并对改动文件跑 `ruff check` 和 `ruff format --check`。纯前端跑 `npm --prefix web run check` 和 `npm --prefix web run build`，不跑后端单测。HTTP 路由或模型变更检查 `schema:check`，契约变化时先 `npm --prefix web run generate` 再跑前端检查和构建。外网入口跑 `node --test tests/site.test.mjs` 与 `PYTHONPATH=src .venv/bin/python -m unittest tests.test_site`。日常局部改动禁止顺手追加全量回归。
-- **L2** 改公共底座、跨至少三个后端模块、准备提交或发版、用户明确要求，满足任一项才执行。跑 `PYTHONPATH=src .venv/bin/python -m unittest discover -s tests`、全量 Ruff 检查及格式检查。涉及接口、前端或外网时加对应检查。公共底座为 db、models、security、api 公共契约及鉴权、host、isolation、repair、worker、detect、projects、preview、previews/shared。
+- **L1** 日常局部迭代与单功能提交跑 `.venv/bin/python scripts/check.py`（提交前用 `--staged`），自动执行改动文件 Ruff、关联单测、前端增量检查及 `vue-tsc`。局部增改 `api.py` 或 `models.py` 业务接口与字段归入 L1 稳健增量包（核心权限事务集 + `schema:check`）；契约变化先跑 `npm --prefix web run generate`。日常局部改动禁止顺手跑全量回归。
+- **L2** 改核心底座（`db`、`security`、全局鉴权中间件、`host`、`isolation`、`repair`、`previews/shared`）、跨至少三个后端模块、发版前或用户明确要求，满足任一项执行 `.venv/bin/python scripts/check.py --full`（多核并行跑全量单测、Ruff、前端检查与构建及 `site.test.mjs`）。
 - 报告改动、已跑与未跑检查和原因。手工验收记录步骤、预期与结果。隔离替身不能代替真实模型、公网和真机。界面截图脱敏存入 `evidence/`，仅引用的截图可经授权加白。发行包和 SHA-256 放 `dist/`，排除个人运行数据。
 - 源码分支 `develop`，修复分支 `bugpilot/bug-<项目编号>-<轮次>`。获准提交后先跑 `git diff --cached --check`。主题用 `feat|fix|docs|refactor|test: 中文主题`，正文说明目的、关联问题与验证。
 - 长任务按需查看 `docs/PROGRESS.md`，仅在当前状态、已知风险或待办变化时整页更新，约 2 KB 内。个人安装状态另记，不追加过程记录，不单独提交进度。长期决定归入专题文档，结束时清理临时记录。
