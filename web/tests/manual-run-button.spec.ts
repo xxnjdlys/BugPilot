@@ -15,20 +15,32 @@ function toast() {
 }
 
 describe('立即请求修复', () => {
-  it('项目暂停或有阻塞项时禁用，并说明原因', async () => {
+  it('项目暂停或有阻塞项时置灰，点击用错误色 toast 说明原因且不占文档流', async () => {
     const post = vi.spyOn(api, 'POST')
     const paused = mount(ManualRunButton, { props: { project: { ...project, enabled: false } } })
     const pausedButton = paused.get('button')
-    expect(pausedButton.attributes('disabled')).toBeDefined()
-    expect(paused.text()).toContain('请先在项目设置中启用自动修复')
+    expect(pausedButton.attributes('disabled')).toBeUndefined()
+    expect(pausedButton.attributes('aria-disabled')).toBe('true')
+    expect(pausedButton.attributes('title')).toBe('请先在项目设置中启用自动修复。')
+    expect(paused.text()).not.toContain('请先在项目设置中启用自动修复')
     await pausedButton.trigger('click')
     expect(post).not.toHaveBeenCalled()
+    expect(toast()?.textContent).toBe('请先在项目设置中启用自动修复。')
+    expect(toast()?.classList).toContain('toast-error')
+    paused.unmount()
+
     const blocked = mount(ManualRunButton, {
       props: { project: { ...project, enabled: false, blockers: ['依赖无法隔离'] } },
     })
-    expect(blocked.get('button').attributes('disabled')).toBeDefined()
-    expect(blocked.text()).toContain('处理预检阻塞项后才能运行')
-    paused.unmount()
+    const blockedButton = blocked.get('button')
+    expect(blockedButton.attributes('disabled')).toBeUndefined()
+    expect(blockedButton.attributes('aria-disabled')).toBe('true')
+    expect(blockedButton.attributes('title')).toBe('处理预检阻塞项后才能运行。')
+    expect(blocked.text()).not.toContain('处理预检阻塞项后才能运行')
+    await blockedButton.trigger('click')
+    expect(post).not.toHaveBeenCalled()
+    expect(toast()?.textContent).toBe('处理预检阻塞项后才能运行。')
+    expect(toast()?.classList).toContain('toast-error')
     blocked.unmount()
   })
 
@@ -45,6 +57,7 @@ describe('立即请求修复', () => {
     })
     const button = view.get('button')
     expect(button.text()).toContain('立即请求修复')
+    expect(button.attributes('aria-disabled')).toBeUndefined()
     void button.trigger('click')
     void button.trigger('click')
     await flushPromises()
@@ -56,7 +69,6 @@ describe('立即请求修复', () => {
     expect(toast()?.classList).toContain('toast-info')
     expect(document.body.querySelector('.toast-region')?.getAttribute('aria-live')).toBe('polite')
     expect(view.element.textContent).not.toContain('修复请求已排队，请等待执行')
-    expect(view.find('.manual-run-message').exists()).toBe(false)
     expect(view.get('button').attributes('disabled')).toBeUndefined()
     view.unmount()
   })
@@ -75,7 +87,6 @@ describe('立即请求修复', () => {
     expect(toast()?.textContent).toContain('没有待处理的 Bug')
     expect(toast()?.classList).toContain('toast-error')
     expect(view.element.textContent).not.toContain('没有待处理的 Bug')
-    expect(view.find('.manual-run-message').exists()).toBe(false)
     expect(view.text()).not.toContain('修复请求已排队，请等待执行')
     view.unmount()
   })

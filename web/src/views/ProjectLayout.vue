@@ -218,9 +218,6 @@ const agentMode = computed(
     min-height: 44px;
     flex: 1 0 calc(50% - 5px);
   }
-  .project-header .inline-actions :deep(.manual-run-message) {
-    order: 1;
-  }
   .project-tabs a {
     flex: 1 0 0;
     justify-content: center;

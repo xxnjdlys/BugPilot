@@ -144,7 +144,8 @@ button {
   padding: 0;
   cursor: pointer;
 }
-button:disabled {
+button:disabled,
+button[aria-disabled='true'] {
   cursor: not-allowed;
 }
 :focus-visible {
@@ -237,11 +238,11 @@ img {
     box-shadow var(--motion),
     background-color var(--motion);
 }
-.button:hover:not(:disabled) {
+.button:hover:not(:disabled):not([aria-disabled='true']) {
   transform: translate(1px, 1px);
   box-shadow: 2px 2px 0 #111;
 }
-.button:active:not(:disabled) {
+.button:active:not(:disabled):not([aria-disabled='true']) {
   transform: translate(3px, 3px);
   box-shadow: 0 0 0 #111;
 }
@@ -250,7 +251,7 @@ img {
   border-color: var(--ink);
   color: var(--rail-ink);
 }
-.button-primary:hover:not(:disabled) {
+.button-primary:hover:not(:disabled):not([aria-disabled='true']) {
   background: var(--ink);
 }
 .button-secondary {
@@ -262,10 +263,10 @@ img {
   background: var(--red-ink);
   border-color: var(--ink);
 }
-.button-danger:hover:not(:disabled) {
+.button-danger:hover:not(:disabled):not([aria-disabled='true']) {
   background: var(--red-hover);
 }
-.button-danger:active:not(:disabled) {
+.button-danger:active:not(:disabled):not([aria-disabled='true']) {
   background: var(--red-hover);
 }
 .button-icon {
@@ -280,7 +281,7 @@ img {
   border-color: transparent;
   box-shadow: none;
 }
-.button-minimal:hover:not(:disabled) {
+.button-minimal:hover:not(:disabled):not([aria-disabled='true']) {
   color: var(--amber-ink);
   transform: none;
   box-shadow: none;
@@ -288,14 +289,16 @@ img {
   text-decoration-thickness: 2px;
   text-underline-offset: 0.2em;
 }
-.button:disabled {
+.button:disabled,
+.button[aria-disabled='true'] {
   background: var(--line-soft);
   border-color: var(--line-soft);
   color: var(--ink-2);
   transform: none;
   box-shadow: none;
 }
-.button:disabled:hover:not(:disabled) {
+.button:disabled:hover:not(:disabled),
+.button[aria-disabled='true']:hover {
   transform: none;
 }
 .text-link {
@@ -1086,7 +1089,7 @@ legend {
   .button-icon {
     width: 44px;
   }
-  .button:active:not(:disabled) {
+  .button:active:not(:disabled):not([aria-disabled='true']) {
     transform: none;
     box-shadow: var(--sh-s);
   }
