@@ -15,6 +15,7 @@ export type AgentOption = components['schemas']['AgentOption']
 export type AgentUpdate = components['schemas']['AgentUpdate']
 export type ThinkingLevel = NonNullable<AgentSettings['thinking_level']>
 export type Transition = components['schemas']['Transition']
+export type MergeConflict = components['schemas']['MergeConflict']
 export type RepairRisk = components['schemas']['RepairRisk']
 export type Preview = components['schemas']['Preview']
 export type BuildPreview = components['schemas']['BuildPreview']

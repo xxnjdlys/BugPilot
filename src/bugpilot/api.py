@@ -65,6 +65,7 @@ from .models import (
     Login,
     MainBranch,
     ManualRun,
+    MergeConflict,
     MemberNotifyUpdate,
     MeWecomStatus,
     NotifyStatus,
@@ -965,6 +966,11 @@ def detail(pid: str, number: int, ctx: Ctx) -> Detail:
 @router.post("/projects/{pid}/bugs/{number}/comments")
 def comment(pid: str, number: int, data: Comment, ctx: Ctx) -> None:
     return operations.comment(pid, number, data, ctx)
+
+
+@router.get("/projects/{pid}/bugs/{number}/merge-conflict")
+def merge_conflict(pid: str, number: int, run_id: int, ctx: ReadCtx) -> MergeConflict:
+    return operations.merge_conflict(ctx, pid, number, run_id)
 
 
 @router.post("/projects/{pid}/bugs/{number}/transition")

@@ -23,6 +23,7 @@ const eventLabels: Record<string, string> = {
   preview: '更新了预览状态',
   wechat: '更新了微信预览',
   merge: '更新了合并状态',
+  resolve_conflict: '发起了冲突修复',
   agent: '更新了修复进度',
 }
 </script>

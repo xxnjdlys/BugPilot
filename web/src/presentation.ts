@@ -168,6 +168,7 @@ export const actionLabels = {
   release: '发布复测',
   close: '确认并关闭',
   cancel_merge: '取消等待合入',
+  resolve_conflict: 'AI 隔离解决冲突',
   reopen: '打回重开',
   retry: '重新排队',
   approve_repair: '确认风险，允许 AI 修复',

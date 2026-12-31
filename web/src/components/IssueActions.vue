@@ -22,6 +22,7 @@ const props = withDefaults(
   defineProps<{
     bug: Bug
     user: User
+    conflictBranch?: string | undefined
     preview?: Preview | undefined
     repairRisk?: RepairRisk | null | undefined
     pending: boolean
@@ -30,11 +31,22 @@ const props = withDefaults(
     buildReady?: BuildReady
     attachmentCount?: number | undefined
   }>(),
-  { preview: undefined, repairRisk: null, buildReady: true, attachmentCount: undefined },
+  {
+    conflictBranch: undefined,
+    preview: undefined,
+    repairRisk: null,
+    buildReady: true,
+    attachmentCount: undefined,
+  },
 )
 const emit = defineEmits<{ transition: [body: Transition, files?: File[]] }>()
 const actions = computed(() =>
-  issueActions(props.bug, props.user, props.preview, props.buildReady, props.repairRisk),
+  issueActions(props.bug, props.user, props.preview, props.buildReady, props.repairRisk).filter(
+    ({ action }) =>
+      !props.conflictBranch ||
+      props.bug.reporter_id === props.user.id ||
+      !['close', 'reopen'].includes(action),
+  ),
 )
 const busy = computed(() => props.pending)
 const acceptanceRunId = computed(() => props.preview?.acceptance_run_id ?? null)
@@ -52,7 +64,12 @@ const snapshotRunId = shallowRef<number | null | undefined>()
 function canRun(action: Transition['action'], platform?: PlatformKey) {
   if (actions.value.some((item) => item.action === action && item.platform === platform))
     return true
-  return action === 'close' && platform === undefined && canAdminClose(props.bug, props.user)
+  return (
+    action === 'close' &&
+    platform === undefined &&
+    canAdminClose(props.bug, props.user) &&
+    (!props.conflictBranch || (!props.preview?.commit && props.bug.status !== 'retest'))
+  )
 }
 
 const canDialogAction = computed(
@@ -184,6 +201,7 @@ defineExpose({ choose })
     :bug="bug"
     :admin="user.admin"
     :preview="preview"
+    :conflict-branch="conflictBranch"
     :repair-risk="repairRisk"
     :platform="dialogPlatform"
     :pending="pending"

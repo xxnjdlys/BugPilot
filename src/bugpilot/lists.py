@@ -92,6 +92,10 @@ def bugs(
             WHERE stage='merge' AND (project_id, number) IN (
                 SELECT project_id, number FROM page WHERE status='closed'
             )
+            AND NOT EXISTS (
+                SELECT 1 FROM merge_repairs c WHERE c.project_id=runs.project_id
+                AND c.number=runs.number AND c.merge_id IS NOT runs.id
+            )
             GROUP BY project_id, number
         )
         SELECT b.*, r.result AS merge_hint FROM page b

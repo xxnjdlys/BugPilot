@@ -191,6 +191,13 @@ class PreviewTest(unittest.TestCase):
                 "VALUES(?,'admin',?,'original','main')",
                 (rid, self.repair_run),
             )
+            original.execute(
+                "INSERT INTO merge_repairs(project_id,number,source_id,admin_id,repository,target_branch,"
+                "original_branch,original_fix,base,incoming,incoming_branch,paths,conflicts,tree) "
+                "VALUES('P0001',1,?,1,'original','main','bugpilot/bug-P0001-1','old','base','old',"
+                "'bugpilot/bug-P0001-1','[]','[]','tree')",
+                (rid,),
+            )
         preview.clone_database(self.data, home, control, "P0001", 88, snapshot)
         credentials = json.loads((control / "credentials.json").read_text())
         self.assertEqual(set(credentials["codes"]), {"1", "5"})
@@ -205,6 +212,9 @@ class PreviewTest(unittest.TestCase):
         )
         self.assertEqual(
             conn.execute("SELECT count(*) FROM merge_authorizations").fetchone()[0], 0
+        )
+        self.assertEqual(
+            conn.execute("SELECT count(*) FROM merge_repairs").fetchone()[0], 0
         )
         self.assertIsNone(
             conn.execute("SELECT id FROM runs WHERE id=?", (rid,)).fetchone()

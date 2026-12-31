@@ -1500,6 +1500,7 @@ def _bind(conn, row: dict, info: dict, size: int, digest: str) -> tuple[bool, bo
             or not commits
             or repair.commit_oid(commits[0], repos[0]["name"]) != row["fix"]
             or latest["branch"] != row["branch"]
+            or not shared.conflict_source_matches(conn, row)
         ):
             return False, False
     now = db.now()

@@ -10,7 +10,15 @@ from typing import TYPE_CHECKING
 from fastapi import HTTPException
 
 from . import db, preview, runlog, schedule, worker
-from .models import Detail, Event, Project, ProjectPreview, Repo, ScanSchedule
+from .models import (
+    ConflictProgress,
+    Detail,
+    Event,
+    Project,
+    ProjectPreview,
+    Repo,
+    ScanSchedule,
+)
 
 if TYPE_CHECKING:
     from .operations import Context
@@ -131,7 +139,21 @@ def detail(pid: str, number: int, ctx: Context) -> Detail:
         "WHERE r.project_id=? AND r.number=? ORDER BY r.id DESC",
         (pid, number),
     )
+    source = (
+        worker.conflict_source(ctx.conn, pid, number)
+        if ctx.user.admin and bug.status == "closed"
+        else None
+    )
+    state = db.merge_repair(ctx.conn, pid, number)
     return Detail(
+        conflict_run_id=source["id"] if source else None,
+        conflict_progress=ConflictProgress(
+            branch=state["original_branch"],
+            merge_id=state["merge_id"],
+            written=bool(state["written"] and state["written"] == state["candidate"]),
+        )
+        if state
+        else None,
         bug=bug,
         events=[Event.model_validate(dict(r)) for r in events],
         runs=[db.run_view(r) for r in runs],

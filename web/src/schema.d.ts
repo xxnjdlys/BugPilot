@@ -548,6 +548,23 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/projects/{pid}/bugs/{number}/merge-conflict": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Merge Conflict */
+        get: operations["merge_conflict_api_projects__pid__bugs__number__merge_conflict_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/projects/{pid}/bugs/{number}/previews/{run_id}/qr": {
         parameters: {
             query?: never;
@@ -1463,9 +1480,21 @@ export interface components {
             /** Text */
             text: string;
         };
+        /** ConflictProgress */
+        ConflictProgress: {
+            /** Branch */
+            branch: string;
+            /** Merge Id */
+            merge_id: number | null;
+            /** Written */
+            written: boolean;
+        };
         /** Detail */
         Detail: {
             bug: components["schemas"]["Bug"];
+            conflict_progress?: components["schemas"]["ConflictProgress"] | null;
+            /** Conflict Run Id */
+            conflict_run_id?: number | null;
             /** Events */
             events: components["schemas"]["Event"][];
             preview?: components["schemas"]["Preview"];
@@ -1884,6 +1913,19 @@ export interface components {
              * @default
              */
             wecom_userid?: string;
+        };
+        /** MergeConflict */
+        MergeConflict: {
+            /** Branch */
+            branch: string;
+            /** Files */
+            files: string[];
+            /** Revision */
+            revision: string;
+            /** Run Id */
+            run_id: number;
+            /** Target */
+            target: string;
         };
         /** NotifyEventOption */
         NotifyEventOption: {
@@ -2677,7 +2719,7 @@ export interface components {
              * Action
              * @enum {string}
              */
-            action: "release" | "close" | "cancel_merge" | "reopen" | "retry" | "approve_repair" | "manual" | "more" | "start_preview" | "stop_preview" | "refresh_qr";
+            action: "release" | "close" | "cancel_merge" | "resolve_conflict" | "reopen" | "retry" | "approve_repair" | "manual" | "more" | "start_preview" | "stop_preview" | "refresh_qr";
             /**
              * Apk
              * @default
@@ -4089,6 +4131,40 @@ export interface operations {
                 };
                 content: {
                     "application/json": unknown;
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    merge_conflict_api_projects__pid__bugs__number__merge_conflict_get: {
+        parameters: {
+            query: {
+                run_id: number;
+            };
+            header?: never;
+            path: {
+                pid: string;
+                number: number;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["MergeConflict"];
                 };
             };
             /** @description Validation Error */

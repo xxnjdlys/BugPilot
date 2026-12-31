@@ -27,7 +27,7 @@ import tarfile
 import time
 from urllib.parse import quote, urlparse
 
-from . import db, host, isolation, notify, repair, runlog
+from . import db, host, isolation, mergeback, notify, repair, runlog
 from .models import (
     BuildPreview,
     Preview,
@@ -489,6 +489,27 @@ def request(run_id: int) -> Request:
         return Request(run_id, row["project_id"], row["number"], repo, fix, kind)
 
 
+def validate_candidate(conn, pid, number, repo, fix, home) -> bool:
+    """Only the registered conflict repair may use a merge commit as a preview."""
+    state = db.merge_repair(conn, pid, number)
+    if not state:
+        return False
+    run = _latest_repair(conn, pid, number)
+    if (
+        not run
+        or run["branch"] != repo.work_branch
+        or repository_identity({"name": repo.name, "path": repo.source})
+        != state["repository"]
+    ):
+        raise PreviewError("冲突修复已过期或仓库已变化")
+    try:
+        mergeback._refs(repo, home, fix)
+        mergeback.check_candidate(repo, home, fix, state)
+    except (repair.RepairError, OSError, subprocess.SubprocessError, ValueError):
+        raise PreviewError("冲突候选、原修复分支或合入目标已变化") from None
+    return True
+
+
 def _check_snapshot_ref(req: Request, home: Path) -> None:
     _private(home)
     if req.number is None:
@@ -496,6 +517,11 @@ def _check_snapshot_ref(req: Request, home: Path) -> None:
         if actual != req.fix:
             raise PreviewError("主分支已变化，不能预览与当前主分支不同的提交")
         return
+    with db.connect() as conn:
+        if validate_candidate(
+            conn, req.project_id, req.number, req.repo, req.fix, home
+        ):
+            return
     repair._baseline(req.repo, home)
     ref = req.repo.work_branch
     if not ref.startswith("refs/heads/"):
@@ -875,6 +901,8 @@ def _mark(
         ).fetchone()
         if not row or row["result"] not in {"starting", "ready"}:
             return
+        if result == "ready" and not shared.conflict_source_matches(conn, row):
+            raise PreviewError("冲突候选或原修复分支已变化，请重新核对")
         local = bool(row["summary"] and row["summary"].startswith(_STATIC_QUEUE_LABEL))
         static_lan = bool(
             row["summary"] and row["summary"].startswith(_STATIC_LAN_QUEUE_LABEL)

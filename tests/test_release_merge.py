@@ -4,6 +4,7 @@ The project here is an ordinary business repository (no BugPilot sources), so th
 flow does not depend on the BugPilot-only isolated preview.
 """
 
+from concurrent.futures import ThreadPoolExecutor
 import json
 import os
 import unittest
@@ -13,6 +14,8 @@ from fastapi.testclient import TestClient
 
 from bugpilot import db, projects, worker
 from bugpilot.api import create_app
+from bugpilot.pi_agent import AgentResult
+import pi_stub
 
 
 class ReleaseMergeTest(unittest.TestCase):
@@ -118,6 +121,525 @@ class ReleaseMergeTest(unittest.TestCase):
             for event in self.client.get(self.detail).json()["events"]
             if event["kind"] == "merge"
         ]
+
+    original = "bugpilot/bug-P0001-2"
+    combined = "先合入的功能 + 满 2000 字禁止翻页\n\n中间行\n\n页尾\n"
+
+    def start_conflict(self, *, enqueue=True):
+        path = self.repo / "letter.txt"
+        helper = self.repo / "paging.txt"
+        path.write_text("允许翻页\n\n中间行\n\n页尾\n")
+        helper.write_text("原分页\n\n中间行\n\n页尾\n")
+        self.git(self.repo, "add", "letter.txt", "paging.txt")
+        self.git(self.repo, "commit", "-qm", "base")
+        work = self.root / "worktrees" / "bug-P0001-2" / "client"
+        work.parent.mkdir(parents=True)
+        self.git(
+            self.repo, "worktree", "add", "-q", "-b", self.original, str(work), "main"
+        )
+        (work / "letter.txt").write_text(
+            path.read_text().replace("允许翻页", "满 2000 字禁止翻页")
+        )
+        (work / "paging.txt").write_text(helper.read_text().replace("原分页", "新分页"))
+        self.git(work, "commit", "-qam", "bug fix")
+        self.fix = self.git(work, "rev-parse", "HEAD")
+        self.record(self.original, [f"client: {self.fix}"])
+        with db.connect(write=True) as conn:
+            conn.execute("UPDATE projects SET round=2")
+        path.write_text(path.read_text().replace("允许翻页", "先合入的功能"))
+        helper.write_text(helper.read_text().replace("页尾", "新页尾"))
+        self.git(self.repo, "add", "letter.txt", "paging.txt")
+        self.git(self.repo, "commit", "-qm", "concurrent fix")
+        self.tip = self.git(self.repo, "rev-parse", "main")
+        self.enable()
+        self.release()
+        self.old = self.decision()
+        self.close()
+        [result] = worker.drain_merges()
+        self.assertEqual(result["result"], "manual", result)
+        self.assertNotIn("paging.txt", result["error"])
+        self.assertEqual(
+            self.client.get(self.detail).json()["conflict_run_id"],
+            result["run_id"],
+            result,
+        )
+        self.assertIsNone(self.member.get(self.detail).json()["conflict_run_id"])
+        self.preflight = f"{self.detail}/merge-conflict?run_id={result['run_id']}"
+        self.assertEqual(self.member.get(self.preflight).status_code, 403)
+        response = self.client.get(self.preflight)
+        self.assertEqual(response.status_code, 200, response.text)
+        plan = response.json()
+        self.assertEqual(plan["files"], ["letter.txt"])
+        self.request = {
+            "action": "resolve_conflict",
+            "expected_run_id": plan["run_id"],
+            "expected_revision": plan["revision"],
+        }
+        self.assertEqual(
+            self.member.post(self.transition, json=self.request).status_code, 403
+        )
+        if not enqueue:
+            return
+        response = self.client.post(self.transition, json=self.request)
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertEqual(
+            (response.json()["status"], response.json()["test_version"]),
+            ("pending", ""),
+        )
+        self.assertEqual(
+            self.client.post(self.transition, json=self.request).status_code, 409
+        )
+        pi_stub.install(self)
+
+    def decision(self, action="close"):
+        version = self.member.get(self.detail).json()["preview"]
+        return {
+            "action": action,
+            "expected_run_id": version["acceptance_run_id"],
+            "expected_revision": version["revision"],
+        }
+
+    def resolve(self, edit=None, checks=None):
+        def invoke(
+            runtime, session, images, prompt, *, task, log=None, readonly_git=False
+        ):
+            self.assertTrue(readonly_git)
+            work = task[0] / "client"
+            self.assertIn("merge_conflict", prompt)
+            self.assertIn("<<<<<<<", (work / "letter.txt").read_text())
+            self.assertEqual(
+                (work / "paging.txt").read_text(), "新分页\n\n中间行\n\n新页尾\n"
+            )
+            (work / "letter.txt").write_text(self.combined)
+            if edit:
+                edit(work)
+            return AgentResult(
+                report={
+                    "status": "modified",
+                    "analysis": "保留两处功能",
+                    "summary": "已解决冲突",
+                    "verification": ["自测通过：验证翻页上限"]
+                    if checks is None
+                    else checks,
+                }
+            )
+
+        with patch("bugpilot.repair.pi_agent.invoke", side_effect=invoke):
+            [result] = worker.run()
+        self.assertEqual(self.git(self.repo, "rev-parse", self.original), self.fix)
+        self.assertEqual(self.git(self.repo, "rev-parse", "main"), self.tip)
+        return result
+
+    def candidate(self):
+        self.start_conflict()
+        result = self.resolve()
+        self.assertEqual(result["result"], "modified", result)
+        self.assertTrue(result["unverified"])
+        oid = result["commits"][0].split(": ")[1]
+        self.assertEqual(
+            self.git(self.repo, "show", "-s", "--format=%P", oid),
+            f"{self.tip} {self.fix}",
+        )
+        self.release("新复测版本")
+        return oid
+
+    def confirm(self):
+        with patch("bugpilot.worker.wake_merges"):
+            response = self.member.post(self.transition, json=self.decision())
+        self.assertEqual(response.status_code, 200, response.text)
+
+    def test_conflict_preflight_rechecks_historical_evidence_and_revision(self):
+        self.start_conflict(enqueue=False)
+        with db.connect(write=True) as conn:
+            conn.execute("ALTER TABLE merge_authorizations DROP COLUMN failure")
+            conn.execute("UPDATE runs SET error='任意历史展示内容' WHERE stage='merge'")
+        db.setup()
+        self.assertEqual(self.client.get(self.preflight).status_code, 200)
+        with patch.dict(os.environ, BUGPILOT_PREVIEW_ID="88"):
+            self.assertEqual(
+                self.client.post(self.transition, json=self.request).status_code, 409
+            )
+        self.assertEqual(
+            self.client.post(
+                self.transition, json={**self.request, "target": "test"}
+            ).status_code,
+            422,
+        )
+        self.advance("new.txt", "新版本")
+        self.assertEqual(
+            self.client.post(self.transition, json=self.request).status_code, 409
+        )
+        with db.connect(write=True) as conn:
+            self.assertIsNone(db.merge_repair(conn, "P0001", self.number))
+            conn.execute("UPDATE merge_authorizations SET failure='cancelled'")
+        self.assertEqual(self.client.get(self.preflight).status_code, 409)
+        with db.connect(write=True) as conn:
+            conn.execute("DELETE FROM merge_authorizations")
+        self.assertEqual(self.client.get(self.preflight).status_code, 409)
+
+    def test_conflict_concurrent_admin_confirmations_create_only_one_task(self):
+        self.start_conflict(enqueue=False)
+
+        def submit(_):
+            return self.client.post(self.transition, json=self.request).status_code
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            self.assertEqual(sorted(pool.map(submit, range(2))), [200, 409])
+        with db.connect() as conn:
+            self.assertEqual(
+                conn.execute("SELECT count(*) FROM merge_repairs").fetchone()[0], 1
+            )
+            self.assertEqual(
+                conn.execute(
+                    "SELECT count(*) FROM events WHERE kind='resolve_conflict'"
+                ).fetchone()[0],
+                1,
+            )
+
+    def test_conflict_claim_rechecks_authorization_before_starting_agent(self):
+        self.start_conflict()
+        with db.connect(write=True) as conn:
+            conn.execute("UPDATE merge_authorizations SET revoked=1")
+        with patch("bugpilot.agents.resolve") as resolve:
+            [result] = worker.run()
+        resolve.assert_not_called()
+        self.assertEqual(result["result"], "manual")
+        self.assertEqual(self.git(self.repo, "rev-parse", self.original), self.fix)
+
+    def test_conflict_candidate_shared_web_and_mobile_source_validation(self):
+        from bugpilot import preview
+        from bugpilot.previews import shared, wechat
+
+        oid = self.candidate()
+        branch = self.member.get(self.detail).json()["preview"]["branch"]
+        home = self.root / "git-home"
+        home.mkdir()
+        row = {
+            "project_id": "P0001",
+            "number": self.number,
+            "branch": branch,
+            "fix": oid,
+        }
+        repo = wechat._repo(row, home)
+        req = preview.Request(40, "P0001", self.number, repo, oid)
+        preview._check_snapshot_ref(req, home)
+        self.assertEqual(
+            set(shared.changed_files(self.repo, oid)), {"letter.txt", "paging.txt"}
+        )
+        self.assertTrue(shared.watch_missed(self.repo, oid, ["docs"]))
+        self.assertFalse(shared.watch_missed(self.repo, oid, ["letter.txt"]))
+        with db.connect(write=True) as conn:
+            self.assertTrue(shared.conflict_source_matches(conn, row))
+            conn.execute("UPDATE merge_repairs SET base=original_fix")
+            self.assertFalse(shared.conflict_source_matches(conn, row))
+        with self.assertRaises(shared.PreviewError):
+            wechat._repo(row, home)
+        with self.assertRaises(shared.PreviewError):
+            preview._check_snapshot_ref(req, home)
+
+    def test_conflict_confirmation_respects_disabled_auto_merge_and_hides_old_hint(
+        self,
+    ):
+        self.candidate()
+        self.assertEqual(
+            self.client.patch(
+                "/api/projects/P0001", json={"auto_merge": False}
+            ).status_code,
+            200,
+        )
+        self.confirm()
+        self.assertEqual(len(self.merges()), 1)
+        self.assertIsNone(
+            self.member.get(self.detail).json()["conflict_progress"]["merge_id"]
+        )
+        [closed] = self.member.get("/api/bugs", params={"status": "closed"}).json()[
+            "bugs"
+        ]
+        self.assertIsNone(closed.get("merge_hint"))
+        self.assertEqual(self.git(self.repo, "rev-parse", self.original), self.fix)
+        self.assertEqual(self.git(self.repo, "rev-parse", "main"), self.tip)
+
+    def test_conflict_repair_retests_then_advances_original_and_baseline(self):
+        oid = self.candidate()
+        self.assertEqual(
+            self.client.post(self.transition, json=self.decision()).status_code, 403
+        )
+        self.assertEqual(
+            self.member.post(self.transition, json=self.old).status_code, 409
+        )
+        self.confirm()
+        [result] = worker.drain_merges()
+        self.assertEqual(result["result"], "merged", result)
+        for branch in ("main", self.original):
+            self.assertEqual(self.git(self.repo, "rev-parse", branch), oid)
+        self.assertEqual((self.repo / "letter.txt").read_text(), self.combined)
+        self.assertEqual((self.repo / "pagination.py").read_text(), self.draft)
+        self.assertTrue(
+            self.client.get(self.detail).json()["conflict_progress"]["written"]
+        )
+
+    def advance(self, name, content):
+        (self.repo / name).write_text(content)
+        self.git(self.repo, "add", name)
+        self.git(self.repo, "commit", "-qm", "baseline changes again")
+        return self.git(self.repo, "rev-parse", "main")
+
+    def test_conflict_repair_related_file_needs_failure_and_recheck(self):
+        self.start_conflict()
+
+        def edit(work):
+            (work / "paging.txt").write_text("新分页兼容翻页限制\n\n中间行\n\n新页尾\n")
+
+        result = self.resolve(edit)
+        self.assertEqual(result["result"], "manual", result)
+        self.assertIn("补改原因", result["error"])
+        self.assertEqual(
+            self.client.post(self.transition, json={"action": "retry"}).status_code, 200
+        )
+        result = self.resolve(
+            edit,
+            [
+                "首次失败：翻页单测失败",
+                "补改原因：paging.txt 未检查边界",
+                "自测通过：分页用例通过",
+            ],
+        )
+        self.assertEqual(result["result"], "modified", result)
+
+    def test_conflict_repair_refuses_unsafe_changes_and_incomplete_verification(self):
+        self.start_conflict()
+        for name, edit, checks in (
+            ("新增文件", lambda w: (w / "unrelated.txt").write_text("new"), None),
+            (
+                "遗留标记",
+                lambda w: (w / "letter.txt").write_text("<<<<<<< base\n"),
+                None,
+            ),
+            ("删除", lambda w: (w / "letter.txt").unlink(), None),
+            ("改了分支", lambda w: self.git(w, "checkout", "-qb", "wrong"), None),
+            ("未复验", None, ["测试失败"]),
+            ("缺报告", None, []),
+        ):
+            with self.subTest(name=name):
+                result = self.resolve(edit, checks)
+                self.assertEqual(
+                    (result["result"], result["commits"]), ("manual", []), result
+                )
+                self.assertFalse(
+                    self.member.get(self.detail).json()["preview"]["commit"]
+                )
+                self.assertEqual(
+                    self.client.post(
+                        self.transition, json={"action": "retry"}
+                    ).status_code,
+                    200,
+                )
+
+    def test_conflict_repair_rejected_candidate_cannot_authorize_late_release(self):
+        self.candidate()
+        old = self.decision()
+        rejected = self.member.post(
+            self.transition, json={**self.decision("reopen"), "text": "仍能翻页"}
+        )
+        self.assertEqual(rejected.status_code, 200, rejected.text)
+        self.assertEqual(rejected.json()["status"], "pending")
+        detail = self.member.get(self.detail).json()
+        self.assertFalse(detail["preview"]["commit"])
+        self.assertIsNone(detail["preview"]["acceptance_run_id"])
+        self.assertIn("仍能翻页", detail["events"][-1]["text"])
+        self.assertEqual(self.member.post(self.transition, json=old).status_code, 409)
+        self.assertEqual(self.resolve()["result"], "modified")
+        self.release("重新测试")
+        self.assertEqual(self.member.post(self.transition, json=old).status_code, 409)
+
+    def test_conflict_repair_related_drift_queues_exactly_one_clean_retest_without_pi(
+        self,
+    ):
+        oid = self.candidate()
+        old = self.decision()
+        tip = self.advance("letter.txt", "先合入的功能\n\n中间行\n\n更新页尾\n")
+        self.confirm()
+        self.assertEqual(worker.drain_merges(), [])
+        self.assertEqual(len(self.merges()), 1)
+        self.assertIn("重新生成复测版本", self.events()[-1])
+        detail = self.client.get(self.detail).json()
+        self.assertEqual(detail["bug"]["status"], "pending")
+        self.assertIsNone(detail["conflict_progress"]["merge_id"])
+        self.assertIsNone(detail["conflict_run_id"])
+        with patch("bugpilot.agents.resolve") as resolve:
+            [new] = worker.run()
+            self.assertEqual(new["result"], "modified", new)
+            resolve.assert_not_called()
+        new_oid = new["commits"][0].split(": ")[1]
+        self.assertEqual(
+            self.git(self.repo, "show", "-s", "--format=%P", new_oid), f"{tip} {oid}"
+        )
+        self.assertEqual(self.git(self.repo, "rev-parse", self.original), self.fix)
+        self.release("已同步")
+        self.assertEqual(self.member.post(self.transition, json=old).status_code, 409)
+        self.confirm()
+        [merged] = worker.drain_merges()
+        self.assertEqual(merged["result"], "merged", merged)
+        self.assertEqual(self.git(self.repo, "rev-parse", self.original), new_oid)
+        self.assertEqual(
+            (self.repo / "letter.txt").read_text(),
+            self.combined.replace("页尾", "更新页尾"),
+        )
+
+    def test_conflict_repair_reverted_helper_still_invalidates_retest(self):
+        self.candidate()
+        self.confirm()
+        old = (self.repo / "paging.txt").read_text()
+        self.advance("paging.txt", "临时变更\n")
+        self.advance("paging.txt", old)
+        [result] = worker.drain_merges()
+        self.assertEqual(result["result"], "stopped")
+        self.assertIn("重新复测", self.merges()[-1]["summary"])
+        self.assertEqual(
+            self.member.get(self.detail).json()["bug"]["status"], "pending"
+        )
+        self.assertEqual(self.git(self.repo, "rev-parse", self.original), self.fix)
+
+    def test_conflict_repair_unrelated_drift_keeps_acceptance(self):
+        oid = self.candidate()
+        tip = self.advance("elsewhere.txt", "无关更新")
+        self.confirm()
+        [result] = worker.drain_merges()
+        self.assertEqual(result["result"], "merged", result)
+        self.assertEqual(
+            self.git(self.repo, "show", "-s", "--format=%P", "main"), f"{tip} {oid}"
+        )
+        self.assertEqual(self.git(self.repo, "rev-parse", self.original), oid)
+
+    def test_conflict_repair_new_conflict_requires_most_recent_admin_decision(self):
+        self.candidate()
+        tip = self.advance("letter.txt", "又有新变动\n")
+        self.confirm()
+        [result] = worker.drain_merges()
+        self.assertEqual(result["result"], "manual", result)
+        self.assertEqual(self.git(self.repo, "rev-parse", self.original), self.fix)
+        self.assertEqual(self.git(self.repo, "rev-parse", "main"), tip)
+        self.assertEqual(self.client.get(self.preflight).status_code, 409)
+        self.assertEqual(
+            self.client.post(self.transition, json=self.request).status_code, 409
+        )
+        response = self.client.get(
+            f"{self.detail}/merge-conflict?run_id={result['run_id']}"
+        )
+        self.assertEqual(response.status_code, 200, response.text)
+        plan = response.json()
+        self.assertEqual(plan["branch"], self.original)
+        again = self.client.post(
+            self.transition,
+            json={
+                "action": "resolve_conflict",
+                "expected_run_id": plan["run_id"],
+                "expected_revision": plan["revision"],
+            },
+        )
+        self.assertEqual(again.status_code, 200, again.text)
+        self.tip = tip
+        self.combined = "又有新变动 + " + self.combined
+        new = self.resolve()
+        self.assertEqual(new["result"], "modified", new)
+        self.release("再次解决冲突")
+        self.confirm()
+        [merged] = worker.drain_merges()
+        self.assertEqual(merged["result"], "merged", merged)
+        self.assertEqual(
+            self.git(self.repo, "rev-parse", self.original),
+            self.git(self.repo, "rev-parse", "main"),
+        )
+        self.git(self.repo, "merge-base", "--is-ancestor", self.fix, self.original)
+
+    def test_conflict_repair_moved_candidate_cannot_close(self):
+        self.candidate()
+        branch = self.member.get(self.detail).json()["preview"]["branch"]
+        self.git(self.repo, "update-ref", f"refs/heads/{branch}", self.tip)
+        self.assertEqual(
+            self.member.post(self.transition, json=self.decision()).status_code, 409
+        )
+        self.assertEqual(len(self.merges()), 1)
+
+    def test_conflict_repair_dirty_original_preserved(self):
+        self.candidate()
+        path = self.root / "worktrees" / "bug-P0001-2" / "client" / "letter.txt"
+        path.write_text("草稿")
+        self.confirm()
+        [result] = worker.drain_merges()
+        self.assertEqual(result["result"], "manual")
+        self.assertEqual(path.read_text(), "草稿")
+        self.assertEqual(self.git(self.repo, "rev-parse", self.original), self.fix)
+
+    def test_conflict_repair_revocation_between_writes_blocks_baseline(self):
+        oid = self.candidate()
+        self.confirm()
+        uid = self.member.get("/api/me").json()["id"]
+        apply = worker.mergeback._apply
+
+        def revoke_then_apply(*args):
+            self.assertEqual(
+                self.client.delete(f"/api/team/members/{uid}").status_code, 200
+            )
+            return apply(*args)
+
+        with patch.object(worker.mergeback, "_apply", side_effect=revoke_then_apply):
+            [result] = worker.drain_merges()
+        self.assertEqual(result["result"], "manual")
+        self.assertIn("授权", result["error"])
+        self.assertEqual(self.git(self.repo, "rev-parse", self.original), oid)
+        self.assertEqual(self.git(self.repo, "rev-parse", "main"), self.tip)
+
+    def test_conflict_repair_records_partial_success(self):
+        oid = self.candidate()
+        self.confirm()
+        with patch("bugpilot.mergeback._apply", side_effect=OSError("blocked")):
+            [result] = worker.drain_merges()
+        self.assertEqual(result["result"], "manual", result)
+        self.assertEqual(self.git(self.repo, "rev-parse", self.original), oid)
+        self.assertEqual(self.git(self.repo, "rev-parse", "main"), self.tip)
+        self.assertTrue(
+            self.client.get(self.detail).json()["conflict_progress"]["written"]
+        )
+
+    def interrupt_merge(self, after_both):
+        oid = self.candidate()
+        self.confirm()
+        job = worker._claim_merge()
+        apply = worker.mergeback._apply
+
+        def interrupt(*args, **kwargs):
+            if after_both:
+                apply(*args, **kwargs)
+            raise KeyboardInterrupt
+
+        with (
+            patch("bugpilot.mergeback._apply", side_effect=interrupt),
+            self.assertRaises(KeyboardInterrupt),
+        ):
+            worker._execute_merge(job)
+        self.assertEqual(self.git(self.repo, "rev-parse", self.original), oid)
+        with db.connect(write=True) as conn:
+            conn.execute("UPDATE runs SET heartbeat=0 WHERE id=?", (job["id"],))
+            if not after_both:
+                conn.execute("UPDATE merge_repairs SET written='',planned_tip=''")
+            worker.recover(conn, scope="merge")
+        self.assertEqual(worker.drain_merges(), [])
+        self.assertEqual(
+            self.git(self.repo, "rev-parse", "main"), oid if after_both else self.tip
+        )
+        self.assertTrue(
+            self.client.get(self.detail).json()["conflict_progress"]["written"]
+        )
+        self.assertEqual(
+            self.merges()[-1]["result"], "merged" if after_both else "manual"
+        )
+
+    def test_conflict_repair_recovers_only_origin(self):
+        self.interrupt_merge(False)
+
+    def test_conflict_repair_recovers_both_writes(self):
+        self.interrupt_merge(True)
 
     def queue_nonconflicting_draft(self):
         path = self.repo / "notes.txt"

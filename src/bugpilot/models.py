@@ -429,6 +429,7 @@ class Transition(Input):
         "release",
         "close",
         "cancel_merge",
+        "resolve_conflict",
         "reopen",
         "retry",
         "approve_repair",
@@ -771,12 +772,28 @@ class RepairRisk(BaseModel):
     matches: list[RiskMatch]
 
 
+class MergeConflict(BaseModel):
+    run_id: int
+    branch: str
+    target: str
+    files: list[str]
+    revision: str
+
+
+class ConflictProgress(BaseModel):
+    branch: str
+    merge_id: int | None
+    written: bool
+
+
 class Detail(BaseModel):
     bug: Bug
     events: list[Event]
     runs: list[Run]
     preview: Preview = Field(default_factory=Preview)
     repair_risk: RepairRisk | None = None
+    conflict_run_id: int | None = None
+    conflict_progress: ConflictProgress | None = None
 
 
 class Cloudflare(Input):

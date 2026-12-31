@@ -19,6 +19,8 @@ import pi_stub
 from test_worker import WorkerTest
 from bugpilot import db, projects, worker
 from bugpilot.api import create_app
+from bugpilot.pi_agent import AgentResult
+from bugpilot.repair import repair as isolated_repair
 
 
 def isolated_agent_home(case):
@@ -106,6 +108,70 @@ def main():
                 ).rowcount
                 assert inserted == 1
 
+        def seed_conflict():
+            case.git(case.repo, "checkout", "-qb", "develop", "main")
+            chosen = case.client.patch(
+                "/api/projects/P0001",
+                json={"main_branch": "develop", "auto_merge": True},
+            )
+            assert chosen.status_code == 200, chosen.text
+            path = case.repo / "LetterPaperFlip.vue"
+            path.write_text("允许翻页\n")
+            case.git(case.repo, "add", path.name)
+            case.git(case.repo, "commit", "-qm", "pagination")
+            work = case.root / "worktrees" / "bug-P0001-69" / case.repo.name
+            work.parent.mkdir(parents=True)
+            branch = "bugpilot/bug-P0001-69"
+            case.git(
+                case.repo, "worktree", "add", "-q", "-b", branch, str(work), "develop"
+            )
+            (work / path.name).write_text("满 2000 字禁止翻页\n")
+            case.git(work, "commit", "-qam", "limit")
+            fix = case.git(work, "rev-parse", "HEAD")
+            case.git(case.repo, "checkout", "-qb", "bugpilot/bug-P0001-68")
+            path.write_text("新增分页功能\n")
+            case.git(case.repo, "add", path.name)
+            case.git(case.repo, "commit", "-qm", "pagination update")
+            case.git(case.repo, "checkout", "-q", "develop")
+            case.git(case.repo, "merge", "--ff-only", "bugpilot/bug-P0001-68")
+            with db.connect(write=True) as conn:
+                conn.execute("UPDATE projects SET round=69 WHERE id='P0001'")
+                conn.execute(
+                    "INSERT INTO bugs(project_id,number,reporter_id,reporter,description,priority,module,device,"
+                    "version,steps,expected,status,created_at,updated_at) "
+                    "SELECT project_id,29,reporter_id,reporter,'写满 2000 字时禁止继续翻页',2,'写信','','','','',"
+                    "'modified',created_at,updated_at FROM bugs WHERE project_id='P0001' AND number=1"
+                )
+                conn.execute(
+                    "INSERT INTO runs(project_id,number,stage,result,started_at,heartbeat,branch,commits) "
+                    "VALUES('P0001',29,'finished','modified',?,0,?,?)",
+                    (db.now(), branch, json.dumps([fix])),
+                )
+
+        def run_conflict():
+            def invoke(*args, task, readonly_git, **kwargs):
+                assert readonly_git
+                path = task[0] / "client" / "LetterPaperFlip.vue"
+                assert "<<<<<<<" in path.read_text()
+                path.write_text("新增分页功能，满 2000 字禁止翻页\n")
+                return AgentResult(
+                    report={
+                        "status": "modified",
+                        "analysis": "已保留新分页功能和字数限制",
+                        "summary": "已解决翻页组件冲突",
+                        "verification": ["自测通过：隔离替身检查字数限制"],
+                    }
+                )
+
+            with (
+                patch.object(worker, "repair", isolated_repair),
+                patch("bugpilot.repair.pi_agent.invoke", invoke),
+            ):
+                [result] = worker.run("P0001")
+                assert result["result"] == "modified", result
+            assert (case.repo / "LetterPaperFlip.vue").read_text() == "新增分页功能\n"
+            return result["commits"][0].split(": ")[1]
+
         def seed_pagination():
             with db.connect(write=True) as conn:
                 stamp = "2025-01-01T00:00:00Z"
@@ -184,6 +250,23 @@ def main():
                         elif line.strip() == "SEED_RETEST":
                             seed_close_fixture()
                             print("SEEDED", file=process.stdin, flush=True)
+                        elif line.strip() == "SEED_CONFLICT" and not args.live:
+                            seed_conflict()
+                            print("SEEDED", file=process.stdin, flush=True)
+                        elif line.strip() == "RUN_CONFLICT" and not args.live:
+                            candidate = run_conflict()
+                            print("MODIFIED", file=process.stdin, flush=True)
+                        elif line.strip() == "CHECK_CONFLICT" and not args.live:
+                            for branch in ("develop", "bugpilot/bug-P0001-69"):
+                                assert (
+                                    case.git(case.repo, "rev-parse", branch)
+                                    == candidate
+                                )
+                            assert (
+                                case.git(case.repo, "rev-parse", "main")
+                                == case.baseline
+                            )
+                            print("MERGED", file=process.stdin, flush=True)
                         elif line.strip() == "SEED_PAGINATION" and not args.live:
                             seed_pagination()
                             print("SEEDED", file=process.stdin, flush=True)
@@ -211,9 +294,16 @@ def main():
                 assert not conn.execute("SELECT 1 FROM run_requests").fetchone()
                 assert (
                     conn.execute(
-                        "SELECT result FROM runs WHERE project_id='P0001'"
+                        "SELECT result FROM runs WHERE project_id='P0001' AND number=1"
                     ).fetchone()[0]
                     == "manual"
+                )
+                assert (
+                    conn.execute(
+                        "SELECT m.result FROM merge_repairs c JOIN runs m ON m.id=c.merge_id "
+                        "WHERE c.project_id='P0001' AND c.number=29 AND c.candidate=c.written AND c.written!=''"
+                    ).fetchone()[0]
+                    == "merged"
                 )
     finally:
         case.doCleanups()

@@ -954,6 +954,44 @@ async function main() {
         ["已结束", "已结束", "已结束"],
       );
       await snapshot(mobileAdmin, "runs-page-two-mobile");
+
+      console.log("SEED_CONFLICT");
+      assert.equal((await lines.next()).value, "SEEDED");
+      const issue = url + "/p/P0001/bugs/29";
+      await desktop.goto(issue);
+      assert.equal(await action(desktop, "发布复测", "1.0-rc1"), "retest");
+      await mobile.goto(issue);
+      assert.equal(await confirmClose(mobile), "closed");
+      await mobile.getByText(/修复未自动合入/).first().waitFor();
+      assert.equal(await button(mobile, "AI 隔离解决冲突").count(), 0);
+      await desktop.reload();
+      const record = desktop.locator(".run-record").first();
+      await record.locator("summary").click();
+      await button(record, "AI 隔离解决冲突").waitFor();
+      await snapshot(desktop, "merge-conflict");
+      await button(record, "AI 隔离解决冲突").click();
+      const resolve = desktop.getByRole("dialog", { name: "让 AI 隔离解决冲突？" });
+      await resolve.getByText("LetterPaperFlip.vue").waitFor();
+      await snapshot(desktop, "merge-conflict-confirm", false);
+      await desktop.setViewportSize({ width: 390, height: 844 });
+      await drawerClosed(desktop);
+      await snapshot(desktop, "mobile-merge-conflict-confirm", false);
+      await button(resolve, "开始隔离修复").click();
+      await resolve.waitFor({ state: "hidden" });
+      await desktop.getByText(/新版本须由原提报人/).waitFor();
+      console.log("RUN_CONFLICT");
+      assert.equal((await lines.next()).value, "MODIFIED");
+      await desktop.reload();
+      assert.equal(await action(desktop, "发布复测", "1.0-rc2"), "retest");
+      assert.equal(await button(desktop, "关闭问题").count(), 0);
+      await mobile.reload();
+      await mobile.getByLabel("问题详情", { exact: true }).getByText("1.0-rc2", { exact: true }).waitFor();
+      await snapshot(mobile, "mobile-conflict-retest", false);
+      assert.equal(await confirmClose(mobile), "closed");
+      await mobile.getByText(/修复已合入本地基线/).first().waitFor();
+      console.log("CHECK_CONFLICT");
+      assert.equal((await lines.next()).value, "MERGED");
+      await desktop.setViewportSize({ width: 1440, height: 950 });
     }
     await button(desktop, "退出登录").click();
     await desktop.locator("#invite-code").waitFor();

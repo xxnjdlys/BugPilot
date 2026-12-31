@@ -30,7 +30,7 @@ from urllib.parse import urlparse
 
 from PIL import Image, UnidentifiedImageError
 
-from .. import db, detect, host, isolation, notify, repair, runlog
+from .. import db, detect, host, isolation, mergeback, notify, repair, runlog
 
 
 MARKER = ".bugpilot-preview"
@@ -263,11 +263,39 @@ def project_repos(conn, pid: str) -> list[dict]:
 
 
 def latest_repair(conn, pid: str, number: int):
-    return conn.execute(
+    run = conn.execute(
         "SELECT * FROM runs WHERE project_id=? AND number=? AND result='modified' "
         "ORDER BY id DESC LIMIT 1",
         (pid, number),
     ).fetchone()
+    state = db.merge_repair(conn, pid, number)
+    if state and (
+        not run
+        or run["id"] != state["run_id"]
+        or not state["candidate"]
+        or repair_fix(run) != state["candidate"]
+    ):
+        return None
+    return run
+
+
+def conflict_source_matches(conn, row) -> bool:
+    """Check the actual refs again before publishing a long-running build."""
+    pid, number = row["project_id"], row["number"]
+    if number is None or not db.merge_repair(conn, pid, number):
+        return True
+    from .. import preview
+
+    repos = project_repos(conn, pid)
+    if len(repos) != 1:
+        return False
+    try:
+        repo = mergeback.repository(repos[0], row["branch"])
+        fix = row["fix"] if "fix" in row.keys() else repair_fix(row, repo.name)
+        with tempfile.TemporaryDirectory() as home:
+            return preview.validate_candidate(conn, pid, number, repo, fix, Path(home))
+    except (OSError, PreviewError):
+        return False
 
 
 def repair_fix(run, name: str = "") -> str:
@@ -1802,7 +1830,7 @@ def auto_link_ignored_inputs(
 
 
 def changed_files(repo: Path, fix: str) -> list[str] | None:
-    """Changed POSIX paths of a single-parent repair commit, read-only; None on Git failure."""
+    """Changed POSIX paths relative to the repair’s baseline (first parent), read-only; None on Git failure."""
     with tempfile.TemporaryDirectory(prefix="bugpilot-watch-git-") as name:
         git_home = Path(name)
         env = repair._git_env(git_home)

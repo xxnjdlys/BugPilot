@@ -164,6 +164,8 @@ class McpServerTests(unittest.TestCase):
         self.assertEqual(len(names), 11)
         self.assertIn("bugpilot_submit_bug", names)
         self.assertIn("bugpilot_transition_bug", names)
+        transition = tools[names.index("bugpilot_transition_bug")]["inputSchema"]
+        self.assertNotIn("resolve_conflict", transition["properties"]["action"]["enum"])
         for tool in tools:
             self.assertEqual(tool["inputSchema"]["type"], "object")
             self.assertNotIn("$defs", tool["inputSchema"])

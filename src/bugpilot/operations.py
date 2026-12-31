@@ -5,13 +5,15 @@ import json
 import os
 import re
 import sqlite3
+import subprocess
+import tempfile
 import time
 from pathlib import Path
 from urllib.parse import quote
 
 from fastapi import BackgroundTasks, HTTPException, Request
 
-from . import cert, db, notify, preview, repair, security, worker
+from . import cert, db, mergeback, notify, preview, repair, security, worker
 from .models import (
     Bug,
     BuildPreview,
@@ -19,6 +21,7 @@ from .models import (
     InstallLink,
     InstallLinkRequest,
     ManualRun,
+    MergeConflict,
     Preview,
     ProjectPreview,
     ProjectPreviewAction,
@@ -319,6 +322,26 @@ def _authorize_merge(
     return merge_id, unmerged
 
 
+def merge_conflict(
+    ctx: Context, pid: str, number: int, run_id: int, revision: str | None = None
+) -> MergeConflict:
+    ctx.require_admin()
+    ctx.require(pid)
+    try:
+        return worker.conflict_plan(
+            ctx.conn,
+            pid,
+            number,
+            run_id,
+            admin_id=ctx.user.id if revision else None,
+            revision=revision,
+        )
+    except (ValueError, repair.RepairError) as exc:
+        raise HTTPException(409, str(exc)) from exc
+    except (OSError, subprocess.SubprocessError):
+        raise HTTPException(409, "无法安全核对合入冲突，请人工检查") from None
+
+
 def transition(
     pid: str,
     number: int,
@@ -328,6 +351,28 @@ def transition(
 ) -> Bug:
     bug = ctx.bug(pid, number)
     action = data.action
+    if action == "resolve_conflict":
+        ctx.require_admin()
+        if (
+            data.model_fields_set != {"action", "expected_run_id", "expected_revision"}
+            or not data.expected_run_id
+            or not data.expected_revision
+        ):
+            raise HTTPException(422, "解决冲突只接受合入运行编号和预检版本")
+        plan = merge_conflict(
+            ctx, pid, number, data.expected_run_id, data.expected_revision
+        )
+        ctx.conn.execute(
+            "UPDATE bugs SET status='pending',test_version='' WHERE project_id=? AND number=?",
+            (pid, number),
+        )
+        ctx.event(
+            pid,
+            number,
+            "resolve_conflict",
+            f"已发起合入运行 #{plan.run_id} 的 AI 隔离冲突修复，复测通过前不更新原分支",
+        )
+        return ctx.bug(pid, number)
     if action == "cancel_merge":
         ctx.require_admin()
         if os.getenv("BUGPILOT_PREVIEW_ID") or bug.status != "closed":
@@ -342,6 +387,10 @@ def transition(
         ).rowcount
         if not changed:
             raise HTTPException(409, "等待合入的运行已变化，请刷新问题详情")
+        ctx.conn.execute(
+            "UPDATE merge_authorizations SET failure='cancelled' WHERE run_id=?",
+            (data.expected_run_id,),
+        )
         ctx.event(
             pid, number, "merge", message + (f"。{data.text}" if data.text else "")
         )
@@ -367,6 +416,55 @@ def transition(
         "refresh_qr": ({"retest"}, "retest", "重新出码"),
     }[action]
     current = preview.view(ctx.conn, pid, number, ctx.user.id, admin=ctx.user.admin)
+    refresh = None
+    conflict = db.merge_repair(ctx.conn, pid, number)
+    if conflict and action in {"close", "reopen", "release"}:
+        abandon = (
+            action == "close"
+            and ctx.user.admin
+            and not conflict["candidate"]
+            and not data.merge
+        )
+        if not abandon:
+            if action in {"close", "reopen"}:
+                if ctx.user.id != bug.reporter_id:
+                    raise HTTPException(403, "冲突修复须由原提报人复测确认")
+                if (
+                    bug.status != "retest"
+                    or not current.acceptance_run_id
+                    or data.expected_run_id != current.acceptance_run_id
+                ):
+                    raise HTTPException(409, "请重新核对本轮冲突修复的复测版本")
+            else:
+                ctx.require_admin()
+            if (
+                not current.commit
+                or data.expected_revision != current.revision
+                or conflict["candidate"] != current.commit
+                or conflict["repository"] != current._repository
+                or conflict["target_branch"] != current.target_branch
+            ):
+                raise HTTPException(409, "请重新核对本轮冲突修复的复测版本与目标")
+            (item,) = json.loads(ctx.require(pid)["repos"])
+            try:
+                repo = mergeback.repository(item, current.branch)
+                with tempfile.TemporaryDirectory() as home:
+                    preview.validate_candidate(
+                        ctx.conn,
+                        pid,
+                        number,
+                        repo,
+                        current.commit,
+                        Path(home),
+                    )
+                    if action == "close" and (
+                        data.merge or (not ctx.user.admin and current.merge_on_close)
+                    ):
+                        refresh = mergeback.retest_work(repo, Path(home), conflict)
+            except (OSError, subprocess.SubprocessError, repair.RepairError):
+                raise HTTPException(409, "无法核对最新基线，请重新检查") from None
+            except PreviewError as exc:
+                raise HTTPException(409, str(exc)) from exc
     entry = _platform(data, current, action)
     is_wechat = entry is not None and entry.platform == "wechat"
     run_id = entry.run_id if entry is not None else current.run_id
@@ -537,8 +635,22 @@ def transition(
         version = ""
     merge_id = None
     unmerged = ""
-    if action == "close":
+    if refresh:
+        worker.queue_refresh(ctx.conn, pid, number, current.branch, refresh)
+        target, version = "pending", ""
+        label = "基线涉及本次修复的文件已更新，已排队重新生成复测版本"
+    elif action == "close":
         merge_id, unmerged = _authorize_merge(ctx, pid, number, data, bug, current)
+        if conflict:
+            ctx.conn.execute(
+                "UPDATE merge_repairs SET merge_id=? WHERE project_id=? AND number=?",
+                (merge_id, pid, number),
+            )
+    elif conflict and target == "pending":
+        ctx.conn.execute(
+            "UPDATE merge_repairs SET run_id=NULL,candidate='',merge_id=NULL,feedback=feedback OR ? WHERE project_id=? AND number=?",
+            (action == "reopen", pid, number),
+        )
     if bug.status == "pending":
         ctx.conn.execute(
             "DELETE FROM repair_approvals WHERE project_id=? AND number=?",
@@ -554,7 +666,9 @@ def transition(
     android_stopped: list[int] = []
     ios_stopped: list[int] = []
     if action in {"close", "reopen"}:
-        outcome = "已关闭" if action == "close" else "已打回"
+        outcome = (
+            "基线已更新" if refresh else ("已关闭" if action == "close" else "已打回")
+        )
         running = [
             item.run_id
             for item in current.platforms
@@ -597,10 +711,15 @@ def transition(
                     )
                 )
                 android_stopped.append(item.run_id)
-    ctx.event(pid, number, action, label + (f"：{data.text}" if data.text else ""))
+    ctx.event(
+        pid,
+        number,
+        "merge" if refresh else action,
+        label + (f"：{data.text}" if data.text else ""),
+    )
     notify_event = {
         "release": "bug.released",
-        "close": "bug.closed",
+        "close": None if refresh else "bug.closed",
         "reopen": "bug.reopened",
         "manual": "repair.manual",
         "more": "repair.more",

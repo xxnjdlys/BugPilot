@@ -24,7 +24,12 @@ function screenshot(id: number): BugEvent {
 function openIssue(
   events: BugEvent[] = [],
   runs: Run[] = [],
-  current: { bug: Bug; preview?: Preview } = { bug },
+  current: {
+    bug: Bug
+    preview?: Preview
+    conflict_run_id?: number
+    conflict_progress?: { branch: string; merge_id: number | null; written: boolean }
+  } = { bug },
 ) {
   setActivePinia(createPinia())
   vi.spyOn(api, 'GET').mockResolvedValue({
@@ -165,6 +170,96 @@ it('等待合入只有管理员能确认取消，并携带所见的运行编号'
     expect.objectContaining({ body: { action: 'cancel_merge', expected_run_id: run.id } }),
   )
   expect(cancel()).toBeUndefined()
+})
+
+it('仅正式管理员能预检最新冲突，确认时只提交原运行和预检版本', async () => {
+  const run = mergeRun('manual', '合并冲突')
+  const closed = { ...bug, status: 'closed' as const }
+  const view = openIssue([], [run, { ...run, id: 5 }], { bug: closed, conflict_run_id: run.id })
+  const workspace = useWorkspace()
+  workspace.user = reporter
+  vi.spyOn(workspace, 'loadProjects').mockResolvedValue(undefined)
+  const post = vi
+    .spyOn(api, 'POST')
+    .mockResolvedValueOnce({ response: new Response(), data: { ...bug, status: 'pending' } })
+  await flushPromises()
+  const buttons = () => view.findAll('button').filter((el) => el.text() === 'AI 隔离解决冲突')
+  expect(buttons()).toHaveLength(0)
+  workspace.user = { ...admin, preview: true }
+  await flushPromises()
+  expect(buttons()).toHaveLength(0)
+  workspace.user = admin
+  await flushPromises()
+  expect(buttons()).toHaveLength(1)
+  const plan = {
+    run_id: run.id,
+    revision: 'a'.repeat(64),
+    branch: run.branch,
+    target: 'develop',
+    files: ['LetterPaperFlip.vue'],
+  }
+  vi.mocked(api.GET).mockResolvedValueOnce({ response: new Response(), data: plan })
+  await buttons()[0]?.trigger('click')
+  await flushPromises()
+  expect(view.get('dialog').text()).toContain('LetterPaperFlip.vue')
+  expect(view.get('dialog').text()).toContain('原提报人')
+  expect(post).not.toHaveBeenCalled()
+  vi.mocked(api.GET).mockResolvedValueOnce({
+    response: new Response(),
+    data: {
+      bug: { ...bug, status: 'pending' },
+      events: [],
+      runs: [run],
+      conflict_progress: { branch: run.branch, merge_id: null, written: false },
+    },
+  })
+  await view.get('dialog form').trigger('submit')
+  await flushPromises()
+  expect(post).toHaveBeenCalledExactlyOnceWith(
+    '/api/projects/{pid}/bugs/{number}/transition',
+    expect.objectContaining({
+      body: {
+        action: 'resolve_conflict',
+        expected_run_id: run.id,
+        expected_revision: plan.revision,
+      },
+    }),
+  )
+  expect(buttons()).toHaveLength(0)
+  expect(view.text()).not.toContain('修复未自动合入')
+  expect(view.text()).toContain('新版本须由原提报人')
+})
+
+it('非提报管理员不能代替复测，原分支已更新时单独说明基线受阻', async () => {
+  const run = mergeRun('manual', '基线不能快进')
+  const view = openIssue([], [run], {
+    bug: { ...bug, status: 'retest' },
+    conflict_progress: { branch: run.branch, merge_id: null, written: false },
+  })
+  const workspace = useWorkspace()
+  workspace.user = admin
+  await flushPromises()
+  expect(view.text()).not.toContain('关闭问题')
+  expect(view.text()).not.toContain('打回')
+  workspace.user = reporter
+  await flushPromises()
+  expect(view.text()).toContain('关闭')
+  vi.mocked(api.GET).mockResolvedValueOnce({
+    response: new Response(),
+    data: {
+      bug: { ...bug, status: 'closed' },
+      events: [],
+      runs: [run],
+      conflict_progress: { branch: run.branch, merge_id: run.id, written: true },
+    },
+  })
+  await view
+    .findAll('button')
+    .find((el) => el.text() === '刷新')
+    ?.trigger('click')
+  await flushPromises()
+  expect(view.text()).toContain('基线合入受阻')
+  expect(view.text()).not.toContain('修复已合入')
 })
 
 it('合入冲突详情只在运行记录展示一次，并标明未自动合入', async () => {

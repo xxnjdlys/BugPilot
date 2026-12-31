@@ -16,9 +16,9 @@ from pydantic import BaseModel, ConfigDict, model_validator
 
 from . import agents, db, domain, guides, mergeback, notify, preview, schedule
 from .isolation import BRANCH_PREFIX
-from .models import RepairRisk, RiskMatch
+from .models import MergeConflict, RepairRisk, RiskMatch
 from .previews import android, ios, static, wechat
-from .repair import Repo, commit_oid, repair
+from .repair import MergeWork, RepairError, commit_oid, repair
 
 LEASE_SECONDS = 120
 HEARTBEAT_SECONDS = 15
@@ -165,6 +165,26 @@ class Outcome(BaseModel):
         return self
 
 
+def _recover_merge(conn, row):
+    state = db.merge_repair(conn, row["project_id"], row["number"])
+    if not state or state["merge_id"] != row["id"]:
+        return ""
+    try:
+        item, fix = _authorized_target(conn, row)
+        with tempfile.TemporaryDirectory() as home:
+            tip = mergeback.observed(
+                mergeback.repository(item, row["branch"]), Path(home), state
+            )
+    except (ValueError, OSError, subprocess.SubprocessError, RepairError):
+        return ""
+    conn.execute(
+        "UPDATE merge_repairs SET written=? WHERE merge_id=?", (fix, row["id"])
+    )
+    if not tip:
+        return ""
+    return f"{item['name']}: {item['branch']} @ {tip}"
+
+
 def recover(
     conn: sqlite3.Connection, *, scope: Literal["all", "repair", "merge"] = "all"
 ) -> bool:
@@ -179,10 +199,29 @@ def recover(
         (time.time() - LEASE_SECONDS,),
     ):
         if row["stage"] == "merge":
+            recovered = _recover_merge(conn, row)
+            if recovered:
+                reason = f"中断后核对原分支和基线，修复已合入 {recovered}"
+                conn.execute(
+                    "UPDATE runs SET result='merged',summary=?,error='',finished_at=? WHERE id=?",
+                    (recovered, db.now(), row["id"]),
+                )
+                db.event(
+                    conn, row["project_id"], row["number"], "merge", "Worker", reason
+                )
+                if notify.enqueue(
+                    conn, "merge.done", row["project_id"], row["number"], detail=reason
+                ):
+                    enqueued = True
+                continue
             reason = "合并时中断，请核查基线分支后人工处理"
             conn.execute(
                 "UPDATE runs SET result='manual',error=?,finished_at=? WHERE id=?",
                 (reason, db.now(), row["id"]),
+            )
+            conn.execute(
+                "UPDATE merge_authorizations SET failure='interrupted' WHERE run_id=?",
+                (row["id"],),
             )
             db.event(conn, row["project_id"], row["number"], "merge", "Worker", reason)
             if notify.enqueue(
@@ -284,6 +323,11 @@ def claim(pid: str | None = None, scheduled: bool = False) -> dict | None:
                     images=[db.home() / "attachments" / name for name in images],
                     risk_approved=risk_approved,
                 )
+                if conn.execute(
+                    "UPDATE merge_repairs SET run_id=?,candidate='',merge_id=NULL WHERE project_id=? AND number=?",
+                    (rid, pid, number),
+                ).rowcount:
+                    claimed["conflict"] = True
     if recovered_notify:
         notify.wake()
     return claimed
@@ -331,6 +375,20 @@ def finish(rid: int, outcome: Outcome) -> int | None:
         if not row:
             raise RuntimeError("拒绝回填已过期的任务")
         pid, number = row["project_id"], row["number"]
+        state = db.merge_repair(conn, pid, number)
+        if state and outcome.result == "modified":
+            commits = json.loads(row["commits"])
+            if (
+                rid != state["run_id"]
+                or len(commits) != 1
+                or commits != outcome.commits
+                or not commit_oid(commits[0])
+            ):
+                raise RuntimeError("冲突修复缺少本轮唯一候选")
+            conn.execute(
+                "UPDATE merge_repairs SET candidate=? WHERE run_id=?",
+                (commit_oid(commits[0]), rid),
+            )
         stage = row["stage"] if outcome.error else "finished"
         conn.execute(
             "UPDATE runs SET stage=?,result=?,finished_at=?,analysis=?,summary=?,tests=?,commits=?,error=? WHERE id=?",
@@ -432,25 +490,81 @@ def finish(rid: int, outcome: Outcome) -> int | None:
     return wechat_run
 
 
+def _prepare_conflict(job) -> MergeWork:
+    ticket = job["ticket"]
+    pid, number = ticket["project_id"], ticket["number"]
+    with db.connect() as conn:
+        state = db.merge_repair(conn, pid, number)
+        source = conn.execute(
+            "SELECT p.repos,m.commits,m.branch,f.commits AS repair_commits,a.acceptance_id FROM merge_repairs c "
+            "JOIN users u ON u.id=c.admin_id AND u.admin "
+            "JOIN projects p ON p.id=c.project_id AND p.enabled AND p.fault='' "
+            "JOIN bugs b ON b.project_id=c.project_id AND b.number=c.number AND b.status='fixing' "
+            "JOIN runs m ON m.id=c.source_id AND m.stage='merge' AND m.result='manual' "
+            "AND m.project_id=c.project_id AND m.number=c.number "
+            "JOIN merge_authorizations a ON a.run_id=m.id AND NOT a.revoked AND a.repository=c.repository "
+            "AND a.target_branch=c.target_branch AND a.failure IN ('','conflict') "
+            "JOIN runs f ON f.id=a.repair_id AND f.project_id=c.project_id AND f.number=c.number "
+            "AND f.result='modified' AND f.branch=m.branch "
+            "JOIN runs r ON r.id=c.run_id AND r.result='running' AND r.branch=? "
+            "WHERE c.project_id=? AND c.number=? AND c.run_id=? AND "
+            "(a.kind='admin' OR EXISTS(SELECT 1 FROM members WHERE project_id=c.project_id AND user_id=b.reporter_id))",
+            (job["branch"], pid, number, job["id"]),
+        ).fetchone()
+        if not source or not state or os.getenv("BUGPILOT_PREVIEW_ID"):
+            raise RepairError("无法核对管理员授权或原合入任务")
+        (item,) = json.loads(source["repos"])
+        (entry,) = json.loads(source["commits"])
+        fix = commit_oid(entry, item["name"])
+        (repair_commit,) = json.loads(source["repair_commits"])
+        if not fix or fix != commit_oid(repair_commit, item["name"]):
+            raise RepairError("原修复提交已变化")
+        _check_acceptance(
+            conn, pid, number, source["acceptance_id"], fix, source["branch"]
+        )
+    (claimed,) = job["repos"]
+    if any(
+        preview.repository_identity(repo) != state["repository"]
+        or repo["branch"] != state["target_branch"]
+        for repo in (item, claimed)
+    ):
+        raise RepairError("冲突修复的仓库或目标已变化")
+    with tempfile.TemporaryDirectory() as home:
+        return mergeback.prepare(
+            mergeback.repository(item, state["incoming_branch"]), Path(home), state
+        )
+
+
 def execute(job: dict) -> Outcome:
     rid = job["id"]
     ticket = job["ticket"]
     approved = job.pop("risk_approved", False)
     if not approved and SENSITIVE.search(json.dumps(ticket, ensure_ascii=False)):
         return Outcome(result="manual", error=SENSITIVE_ERROR)
+    work = None
     try:
-        runtime = agents.resolve(
-            job["active"],
-            thinking_level=job.get("thinking_level", agents.DEFAULT_THINKING),
-            timeout_minutes=job.get("timeout_minutes"),
+        if job.pop("conflict", False):
+            work = _prepare_conflict(job)
+        runtime = (
+            None
+            if work and not work.needs_agent
+            else agents.resolve(
+                job["active"],
+                thinking_level=job.get("thinking_level", agents.DEFAULT_THINKING),
+                timeout_minutes=job.get("timeout_minutes"),
+            )
         )
+    except RepairError as exc:
+        return Outcome(result="manual", error=str(exc))
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return Outcome(result="manual", error="无法核对冲突修复输入，请人工检查")
     except agents.Unavailable as exc:
         return Outcome(
             result="manual",
             error="修复配置不可用，请在 Agents 页面重新选择模型后 resume",
             blocker=str(exc),
         )
-    if job["images"] and not runtime.profile.images:
+    if runtime and job["images"] and not runtime.profile.images:
         return Outcome(
             result="manual", error="当前修复配置不支持图片，未调用模型，请管理员确认"
         )
@@ -465,6 +579,7 @@ def execute(job: dict) -> Outcome:
         }
         report = repair(
             **details,
+            **({"merge_work": work} if work else {}),
             runtime=runtime,
             stage=lambda name: pulse(rid, name),
             on_commit=lambda commit: record_commit(rid, commit),
@@ -610,17 +725,31 @@ def _claim_merge(waiting_id: int | None = None) -> dict | None:
     return job
 
 
-def _authorized_target(conn, job: dict) -> tuple[dict, str]:
+def _check_acceptance(conn, pid, number, acceptance_id, fix, branch, version=None):
+    if acceptance_id is None:
+        return
+    # A close stops previews. The historical test version is cleared upon requeue.
+    acceptance = conn.execute(
+        "SELECT branch,commits FROM runs WHERE id=? AND project_id=? AND number=? "
+        "AND ((stage='release' AND result='released' AND (? IS NULL OR summary=?)) OR "
+        "(stage IN ('preview','wechat','build') AND result IN ('stopped','ready')))",
+        (acceptance_id, pid, number, version, version),
+    ).fetchone()
+    if not acceptance or not preview._stands_for(acceptance, fix, branch):
+        raise ValueError("合入授权对应的验收记录已变化")
+
+
+def _authorized_target(conn, job: dict, *, failed=False) -> tuple[dict, str]:
     """Recheck the exact close decision on each attempt, including waiting retries."""
     pid, number = job["project_id"], job["number"]
     auth = conn.execute(
         "SELECT a.*,p.repos,p.auto_merge,b.status,b.test_version FROM merge_authorizations a "
         "JOIN runs m ON m.id=a.run_id JOIN projects p ON p.id=m.project_id "
         "JOIN bugs b ON b.project_id=m.project_id AND b.number=m.number "
-        "WHERE m.id=? AND m.project_id=? AND m.number=? AND m.stage='merge' AND m.result='running' "
+        "WHERE m.id=? AND m.project_id=? AND m.number=? AND m.stage='merge' AND m.result=? "
         "AND (a.kind='admin' OR EXISTS (SELECT 1 FROM members "
         "WHERE project_id=b.project_id AND user_id=b.reporter_id))",
-        (job["id"], pid, number),
+        (job["id"], pid, number, "manual" if failed else "running"),
     ).fetchone()
     if not auth or os.getenv("BUGPILOT_PREVIEW_ID"):
         raise ValueError("无法核对合入授权，请人工核查")
@@ -652,17 +781,132 @@ def _authorized_target(conn, job: dict) -> tuple[dict, str]:
     fix = commit_oid(commit, item["name"])
     if not fix or fix != commit_oid(json.loads(latest["commits"])[0], item["name"]):
         raise ValueError("授权提交与修复提交不一致")
-    # 关闭同步停止各端预览，验收记录不再是 ready，仍须对应同一修复。
-    if auth["acceptance_id"] is not None:
-        acceptance = conn.execute(
-            "SELECT branch,commits FROM runs WHERE id=? AND project_id=? AND number=? "
-            "AND ((stage='release' AND result='released' AND summary=?) OR "
-            "(stage IN ('preview','wechat','build') AND result IN ('stopped','ready')))",
-            (auth["acceptance_id"], pid, number, auth["test_version"]),
+    _check_acceptance(
+        conn,
+        pid,
+        number,
+        auth["acceptance_id"],
+        fix,
+        job["branch"],
+        auth["test_version"],
+    )
+    state = db.merge_repair(conn, pid, number)
+    if state and (
+        state["merge_id"] != job["id"]
+        or state["candidate"] != fix
+        or state["repository"] != auth["repository"]
+        or state["target_branch"] != auth["target_branch"]
+        or auth["acceptance_id"] is None
+        or not conn.execute(
+            "SELECT 1 FROM users WHERE id=? AND admin=1", (state["admin_id"],)
         ).fetchone()
-        if not acceptance or not preview._stands_for(acceptance, fix, job["branch"]):
-            raise ValueError("合入授权对应的验收记录已变化")
+        or (
+            auth["kind"] == "admin"
+            and not conn.execute(
+                "SELECT 1 FROM bugs b JOIN users u ON u.id=b.reporter_id AND u.admin "
+                "WHERE b.project_id=? AND b.number=?",
+                (pid, number),
+            ).fetchone()
+        )
+    ):
+        raise ValueError("本轮冲突修复与合入授权不一致")
     return item, fix
+
+
+def conflict_source(conn, pid, number):
+    # Empty failure = historical authorization. Git evidence is required in either case.
+    if os.getenv("BUGPILOT_PREVIEW_ID"):
+        return None
+    return conn.execute(
+        "SELECT m.* FROM runs m JOIN merge_authorizations a ON a.run_id=m.id "
+        "JOIN projects p ON m.project_id=p.id JOIN bugs b ON b.project_id=p.id AND b.number=m.number "
+        "LEFT JOIN merge_repairs c ON c.project_id=p.id AND c.number=b.number "
+        "WHERE m.project_id=? AND m.number=? AND b.status='closed' AND p.enabled AND p.fault='' "
+        "AND m.id=(SELECT max(id) FROM runs WHERE project_id=m.project_id AND number=m.number AND stage='merge') "
+        "AND (c.source_id IS NULL OR c.merge_id=m.id) AND m.result='manual' AND NOT a.revoked "
+        "AND (a.failure='conflict' OR (a.failure='' AND (SELECT e.actor FROM events e "
+        "WHERE e.project_id=m.project_id AND e.number=m.number AND e.kind='merge' ORDER BY e.id DESC LIMIT 1)='Worker')) "
+        "AND (a.kind='admin' OR p.auto_merge)",
+        (pid, number),
+    ).fetchone()
+
+
+def conflict_plan(conn, pid, number, run_id, *, admin_id=None, revision=None):
+    source = conflict_source(conn, pid, number)
+    if not source or source["id"] != run_id:
+        raise ValueError("合入记录已变化或不支持冲突修复")
+    item, fix = _authorized_target(conn, source, failed=True)
+    state = db.merge_repair(conn, pid, number)
+    repo = mergeback.repository(item, source["branch"])
+    with tempfile.TemporaryDirectory() as home:
+        work = mergeback.inspect(repo, Path(home), fix, state)
+    if not work.conflicts:
+        raise ValueError("当前未发现普通文本内容冲突，请重新核查合入记录")
+    original = state["original_branch"] if state else source["branch"]
+    identity = preview.repository_identity(item)
+    plan = MergeConflict(
+        run_id=run_id,
+        branch=original,
+        target=repo.branch,
+        files=work.conflicts,
+        revision=db.digest(
+            json.dumps(
+                [
+                    pid,
+                    number,
+                    run_id,
+                    original,
+                    source["branch"],
+                    identity,
+                    repo.branch,
+                    fix,
+                    work.base,
+                    work.tree,
+                    work.paths,
+                    work.conflicts,
+                ]
+            )
+        ),
+    )
+    if admin_id is not None:
+        if not identity or revision != plan.revision:
+            raise ValueError("冲突或目标版本已变化，请重新检查")
+        conn.execute(
+            "INSERT INTO merge_repairs(project_id,number,source_id,admin_id,repository,target_branch,"
+            "original_branch,original_fix,base,incoming,incoming_branch,paths,conflicts,tree,written)"
+            " VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(project_id,number) DO UPDATE SET "
+            "source_id=excluded.source_id,admin_id=excluded.admin_id,base=excluded.base,incoming=excluded.incoming,"
+            "incoming_branch=excluded.incoming_branch,paths=excluded.paths,conflicts=excluded.conflicts,"
+            "tree=excluded.tree,run_id=NULL,candidate='',merge_id=NULL,feedback=0,planned_tip=''",
+            (
+                pid,
+                number,
+                run_id,
+                admin_id,
+                identity,
+                repo.branch,
+                original,
+                state["original_fix"] if state else fix,
+                work.base,
+                fix,
+                source["branch"],
+                json.dumps(work.paths),
+                json.dumps(work.conflicts),
+                work.tree,
+                state["written"] if state else "",
+            ),
+        )
+    return plan
+
+
+def queue_refresh(conn, pid, number, branch, work: MergeWork):
+    if not conn.execute(
+        "UPDATE merge_repairs SET base=?,incoming=?,incoming_branch=?,tree=?,conflicts='[]',"
+        "run_id=NULL,candidate='',merge_id=NULL,feedback=0,planned_tip='' "
+        "WHERE project_id=? AND number=? AND candidate=?",
+        (work.base, work.incoming, branch, work.tree, pid, number, work.incoming),
+    ).rowcount:
+        raise ValueError("复测版本已变化")
 
 
 def _execute_merge(job: dict) -> dict:
@@ -670,9 +914,31 @@ def _execute_merge(job: dict) -> dict:
     stop = threading.Event()
     timer = threading.Thread(target=heartbeats, args=(rid, stop), daemon=True)
     timer.start()
+    failure = "other"
+    refresh = None
+    pid, number = job["project_id"], job["number"]
     try:
         with db.connect() as conn:
             item, fix = _authorized_target(conn, job)
+            current = db.merge_repair(conn, pid, number)
+            state = dict(current) if current else None
+
+        def recorded(planned_tip):
+            with db.connect(write=True) as conn:
+                if not conn.execute(
+                    "UPDATE merge_repairs SET written=?,planned_tip=? WHERE merge_id=? AND candidate=?",
+                    (fix, planned_tip, rid, fix),
+                ).rowcount:
+                    raise ValueError("原修复分支已更新，无法回填记录，请人工核查")
+                if current["written"] != fix:
+                    db.event(
+                        conn,
+                        pid,
+                        number,
+                        "merge",
+                        "Worker",
+                        f"原修复分支 {state['original_branch']} 已快进至 {fix[:12]}，等待写入基线",
+                    )
 
         def recheck() -> None:
             # Git preflight can be slow. Recheck in a fresh snapshot, then
@@ -680,16 +946,7 @@ def _execute_merge(job: dict) -> dict:
             with db.connect() as conn:
                 _authorized_target(conn, job)
 
-        repo = Repo(
-            name=item["name"],
-            source=Path(item["path"]).resolve(),
-            worktree=Path("/nonexistent"),
-            branch=item["branch"],
-            stack=item.get("stack", ""),
-            checks=item.get("checks", []),
-            guides=item.get("guides", []),
-            work_branch=job["branch"],
-        )
+        repo = mergeback.repository(item, job["branch"])
         with tempfile.TemporaryDirectory(prefix="bugpilot-merge-") as home:
             outcome = mergeback.merge(
                 repo,
@@ -697,12 +954,16 @@ def _execute_merge(job: dict) -> dict:
                 fix,
                 f"{job['project_id']} #{job['number']}",
                 recheck=recheck,
+                **({"state": state, "recorded": recorded} if state else {}),
             )
+        refresh = outcome.refresh
         summary = (
             f"{repo.name}: {repo.branch} @ {outcome.tip}" if outcome.merged else ""
         )
         error = outcome.error
         result = outcome.result
+        if outcome.conflict:
+            failure = "conflict"
         tip = outcome.tip
     except Exception as exc:
         result = "manual"
@@ -713,15 +974,45 @@ def _execute_merge(job: dict) -> dict:
         stop.set()
         timer.join()
     with db.connect(write=True) as conn:
+        if refresh:
+            try:
+                _authorized_target(conn, job)
+            except ValueError as exc:
+                error = str(exc)
+            else:
+                queue_refresh(conn, pid, number, job["branch"], refresh)
+                conn.execute(
+                    "UPDATE bugs SET status='pending',test_version='' WHERE project_id=? AND number=?",
+                    (pid, number),
+                )
+                result, summary, error = "stopped", error + "，已排队重新生成版本", ""
         updated = conn.execute(
             "UPDATE runs SET result=?,summary=?,error=?,finished_at=? WHERE id=? AND result='running'",
             (result, summary, error, "" if result == "waiting" else db.now(), rid),
         ).rowcount
-        if updated and (result != "waiting" or job["result"] != "waiting"):
+        if updated and result == "manual":
+            conn.execute(
+                "UPDATE merge_authorizations SET failure=? WHERE run_id=?",
+                (failure, rid),
+            )
+        if updated and result == "stopped":
+            db.event(conn, pid, number, "merge", "Worker", summary)
+            merge_notify = 0
+        elif updated and (result != "waiting" or job["result"] != "waiting"):
             if result == "merged":
                 text = f"修复已合入 {summary}"
+            elif failure == "conflict":
+                text = f"未自动合入：{error}。管理员可在本次运行中检查能否由 AI 隔离解决冲突。"
             elif result == "waiting":
                 text = f"等待合入：{error} 处理本地改动后会自动重试。"
+            elif progress := db.merge_repair(conn, pid, number):
+                first = (
+                    f"原修复分支 {progress['original_branch']} 已更新，"
+                    if progress["written"]
+                    and progress["written"] == progress["candidate"]
+                    else ""
+                )
+                text = f"{first}基线未确认合入，需人工核查。{error}"
             else:
                 text = f"未自动合入：{error}，请手动合并分支 {job['branch']}"
             db.event(conn, job["project_id"], job["number"], "merge", "Worker", text)

@@ -19,6 +19,7 @@ export type DialogAction = Transition['action']
 
 const props = defineProps<{
   action: DialogAction | null
+  conflictBranch?: string | undefined
   bug: Bug
   admin?: boolean
   preview?: Preview | undefined
@@ -636,6 +637,13 @@ function submit() {
           <template v-else>发布后问题进入「待复测」，</template>由提报人或管理员验证并确认关闭。
         </p>
         <template v-else-if="action === 'close'">
+          <p
+            v-if="conflictBranch && (mergeOnClose || (!admin && preview?.merge_on_close))"
+            class="notice notice-warn"
+          >
+            将先更新原修复分支 {{ conflictBranch }}，再合入本地
+            {{ preview?.target_branch }}。若相关文件又有改动，需要重新复测。
+          </p>
           <fieldset v-if="canChooseMerge" class="merge-choices">
             <legend>本地主分支处理</legend>
             <label class="merge-option" :class="{ 'is-selected': !mergeOnClose }">

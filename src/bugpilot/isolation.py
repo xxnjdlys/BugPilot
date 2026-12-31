@@ -427,7 +427,7 @@ def _runtime_paths(home: Path) -> list[Path]:
     return directories
 
 
-def bash_profile(task, sources, session, cwd=None, secrets=()):
+def bash_profile(task, sources, session, cwd=None, secrets=(), *, readonly_git=False):
     """Apply the build sandbox's local-test policy to Agent and guide commands."""
     from . import db
     from .previews import shared
@@ -454,7 +454,9 @@ def bash_profile(task, sources, session, cwd=None, secrets=()):
     if gradle := shared.host_gradle_ro_cache():
         read.append(gradle[1])
     git_dirs = [source / ".git" for source in sources]
-    git_writes = [git / name for git in git_dirs for name in _AGENT_GIT]
+    git_writes = (
+        [] if readonly_git else [git / name for git in git_dirs for name in _AGENT_GIT]
+    )
     hidden = [session, worktrees, previews, *sources, *private]
     cache = checked_agent_cache(hidden)
     writes = [task, session / "home", session / "tmp", cache, *git_writes]
@@ -492,6 +494,10 @@ def bash_profile(task, sources, session, cwd=None, secrets=()):
             if not any(item.is_relative_to(path) for path in hidden)
         ],
     )
+    if readonly_git:
+        # The Worker owns the merge index, refs and the worktree's Git pointer.
+        for marker in (task / ".git", *task.glob("*/.git")):
+            profile += f"(deny file-write* (subpath {json.dumps(str(marker), ensure_ascii=False)}))\n"
     # Local servers and test sockets are needed for builds. Keep the real API,
     # external origin and HTTPS gateway off limits, including custom ports.
     for port in {db.lan_port(), db.api_port(), db.external_port()}:

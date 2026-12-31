@@ -150,11 +150,17 @@ class AgentIsolationTest(unittest.TestCase):
             env={"PATH": "/usr/bin:/bin", "HOME": str(self.home)},
         ).strip()
 
-    def sandbox(self, argv, task, cwd=None, extra_env=None):
+    def sandbox(self, argv, task, cwd=None, extra_env=None, *, readonly_git=False):
         """Run argv exactly as the guard does: inside sandbox-exec with bash_profile and bash_env."""
         profile = self.session / "bash.sb"
         profile.write_text(
-            isolation.bash_profile(task, [self.source], self.session, cwd=cwd or task)
+            isolation.bash_profile(
+                task,
+                [self.source],
+                self.session,
+                cwd=cwd or task,
+                readonly_git=readonly_git,
+            )
         )
         env = {**isolation.bash_env(self.session), **(extra_env or {})}
         done = subprocess.run(
@@ -180,6 +186,24 @@ class AgentIsolationTest(unittest.TestCase):
             work or self.work,
             extra_env={"BUGPILOT_DATA": str(self.data), "BUGPILOT_PI": str(self.pi)},
         )
+
+    def test_conflict_agent_can_edit_files_but_cannot_change_git_refs_or_index(self):
+        report = self.sandbox(
+            [
+                sys.executable,
+                str(self.script),
+                str(self.work),
+                str(self.source),
+                str(self.port),
+            ],
+            self.work,
+            readonly_git=True,
+            extra_env={"BUGPILOT_DATA": str(self.data), "BUGPILOT_PI": str(self.pi)},
+        )["out"]
+        self.assertEqual(report["worktree"], "ok")
+        for op in ("commit", "other_branch", "repair_branch"):
+            self.assertNotEqual(report[op], 0)
+        self.assertEqual(self.git("rev-parse", "bugpilot/bug-P0001-1"), self.base)
 
     def test_agent_bash_runs_tools_but_cannot_reach_secrets_or_other_git_data(self):
         report = self.run_stand_in()

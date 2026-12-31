@@ -105,6 +105,7 @@ function errorTitle(run: Run) {
           <h3>{{ errorTitle(run) }}</h3>
           <p class="pre-wrap">{{ run.error }}</p>
         </section>
+        <slot />
         <p
           v-if="
             !run.summary && !run.analysis && !run.error && !run.tests.length && !run.commits.length

@@ -277,6 +277,20 @@ class AgentReport(BaseModel):
     subjects: list[CommitSubject] = []
 
 
+@dataclass(frozen=True)
+class MergeWork:
+    base: str
+    incoming: str
+    tree: str
+    conflicts: list[str]
+    paths: list[str]
+    feedback: bool = False
+
+    @property
+    def needs_agent(self) -> bool:
+        return bool(self.conflicts or self.feedback)
+
+
 @dataclass
 class Repo:
     name: str
@@ -293,6 +307,7 @@ class Repo:
     managed_guide: str = ""
     toolchains: dict[str, str] | None = None
     preseeded_node_modules: list[str] = field(default_factory=list)
+    merge_work: MergeWork | None = None
 
 
 def _git_env(home):
@@ -554,10 +569,14 @@ def _baseline_head(repo, home) -> str:
 
 def _baseline(repo, home):
     repo.base = _baseline_head(repo, home)
-    tree = _git(repo.source, home, "ls-tree", "-r", "-z", "--full-tree", repo.base)
+    repo.tracked = _tracked_tree(repo, home, repo.base)
+
+
+def _tracked_tree(repo, home, oid):
+    tree = _git(repo.source, home, "ls-tree", "-r", "-z", "--full-tree", oid)
     if len(tree) > _MAX_HASH_TREE:
         raise RepairError(f"仓库 {repo.name} 的文件清单超出隔离修复上限", blocker=True)
-    repo.tracked = {}
+    tracked = {}
     seen = {}
     for entry in tree.split(b"\0")[:-1]:
         header, raw_path = entry.split(b"\t", 1)
@@ -574,7 +593,8 @@ def _baseline(repo, home):
                 raise RepairError(
                     f"仓库 {repo.name} 基线在 macOS 有文件名冲突", blocker=True
                 )
-        repo.tracked[path] = mode
+        tracked[path] = mode
+    return tracked
 
 
 def _checkout(repo, home, branch):
@@ -1113,8 +1133,71 @@ def _subject(report, repo):
     )[:_SUBJECT_WIDTH].rstrip()
 
 
-def _commit_tree(repo, home, subject):
+def changed_paths(repo, home, before, after):
+    raw = _git(
+        repo.source,
+        home,
+        "diff",
+        "--no-ext-diff",
+        "--no-textconv",
+        "--name-only",
+        "--no-renames",
+        "-z",
+        before,
+        after,
+        "--",
+    )
+    return set(raw.decode().split("\0")[:-1])
+
+
+def _validate_resolution(repo, home, tree, report):
+    work = repo.merge_work
+    edited = changed_paths(repo, home, work.tree, tree)
+    final = changed_paths(repo, home, work.base, tree)
+    if not final or not (edited | final) <= set(work.paths):
+        raise RepairError("冲突修复为空或超出原修复涉及的文件范围")
+    if not work.needs_agent:
+        if edited:
+            raise RepairError("重新生成复测版本时合并内容已变化")
+        return
+    before = _tracked_tree(repo, home, work.tree)
+    after = _tracked_tree(repo, home, tree)
+    if not edited or not set(work.conflicts) <= edited:
+        raise RepairError("未完成全部合入冲突的处理")
+    for path in edited:
+        if path not in after or before.get(path) != after[path]:
+            raise RepairError("冲突修复仅允许编辑已有文本文件")
+        for oid in (work.tree, tree):
+            blob = _git(repo.source, home, "cat-file", "blob", f"{oid}:{path}")
+            if b"\0" in blob or len(blob) > _MAX_CHANGE:
+                raise RepairError("冲突修复仅允许普通文本内容")
+            blob.decode("utf-8")
+        if re.search(rb"(?m)^[ \t]*(?:<{7,}|>{7,}|\|{7,}|={7,})(?:\s|$)", blob):
+            raise RepairError("冲突修复文件仍有冲突标记")
+    checks = [line.strip() for line in report.verification]
+    if (
+        not report.analysis.strip()
+        or not checks
+        or not re.fullmatch(r"自测通过：\S.*", checks[-1])
+    ):
+        raise RepairError("冲突修复缺少分析或最终自测通过记录")
+    if edited - set(work.conflicts) and work.conflicts:
+        if (
+            len(checks) < 3
+            or not re.fullmatch(r"首次失败：\S.*", checks[0])
+            or not re.fullmatch(r"补改原因：\S.*", checks[1])
+        ):
+            raise RepairError("补改关联文件须说明首次失败、补改原因和复验结果")
+        if re.search(
+            r"缺少依赖|缺依赖|超时|timeout|timed out|module not found", checks[0], re.I
+        ):
+            raise RepairError("环境缺失或超时不能作为扩大修改范围的依据")
+
+
+def _commit_tree(repo, home, subject, report=None):
     tree = _git(repo.worktree, home, "write-tree").decode().strip()
+    if repo.merge_work:
+        _validate_resolution(repo, home, tree, report)
     sha = (
         _git(
             repo.worktree,
@@ -1123,6 +1206,7 @@ def _commit_tree(repo, home, subject):
             tree,
             "-p",
             repo.base,
+            *(("-p", repo.merge_work.incoming) if repo.merge_work else ()),
             "-m",
             subject or _DEFAULT_SUBJECT,
             "-m",
@@ -1135,6 +1219,7 @@ def _commit_tree(repo, home, subject):
         repo.worktree,
         home,
         "update-ref",
+        "--no-deref",
         "-m",
         "BugPilot local repair",
         repo.work_branch,
@@ -1310,6 +1395,8 @@ def _changes(repo, home):
         raise RepairError(f"仓库 {repo.name} 的当前分支被 Agent 改变；未提交")
     # Whatever the Agent committed folds back into plain worktree changes.
     if _git(repo.worktree, home, "rev-parse", "HEAD").decode().strip() != repo.base:
+        if repo.merge_work:
+            raise RepairError("冲突修复期间分支提交发生变化")
         _git(repo.worktree, home, "reset", "--soft", repo.base)
     paths = []
     for entry in _worktree_status(repo, home):
@@ -1350,7 +1437,7 @@ def _changes(repo, home):
     return paths
 
 
-def _commit_agent(repo, home, paths, subject):
+def _commit_agent(repo, home, paths, subject, report=None):
     """Commit exactly the collected worktree changes; anything else is a surprise."""
     if not paths:
         return
@@ -1375,7 +1462,7 @@ def _commit_agent(repo, home, paths, subject):
         for entry in _worktree_status(repo, home)
     ):
         raise RepairError(f"仓库 {repo.name} 暂存后仍有未纳入提交的改动", blocker=True)
-    return _commit_tree(repo, home, subject)
+    return _commit_tree(repo, home, subject, report)
 
 
 def _report(args):
@@ -1434,6 +1521,9 @@ def _unfinished_worktree_changes(repos, home) -> bool:
                 _git(repo.worktree, home, "rev-parse", "HEAD").decode().strip()
                 != repo.base
             ):
+                if repo.merge_work:
+                    dirty = True
+                    continue
                 _git(repo.worktree, home, "reset", "--soft", repo.base)
             if any(not _skipped(entry) for entry in _worktree_status(repo, home)):
                 dirty = True
@@ -1463,12 +1553,30 @@ def _agent_repair(
         (session / name).mkdir(mode=0o700)
     staged_images = _stage_images(images, session)
     payload = _agent_payload(repos, ticket)
+    prompt = _AGENT_PROMPT
+    work = repos[0].merge_work
+    if work:
+        payload["merge_conflict"] = {
+            "conflicts": work.conflicts,
+            "allowed_paths": work.paths,
+        }
+        prompt = (
+            "This is an isolated merge resolution. Preserve BOTH the current baseline and the original bug fix. "
+            "Prepared files contain clean merges. Resolve every conflict marker (baseline first, fix second). "
+            "Edit only conflict files first. Only if their self-test fails because of the merge, minimally adjust necessary "
+            "related files listed in allowed_paths. For a clean merge returned with reporter feedback, address that feedback within allowed_paths. "
+            "Do not delete or rename files. Never commit. Report manual on failed or unavailable checks, timeouts or missing dependencies. "
+            "For related edits after a failure, start verification with two separate entries '首次失败：<failing check and result>' and "
+            "'补改原因：<paths and why necessary>'. On success always end verification with '自测通过：<actual checks and result>'.\n"
+            + prompt
+        )
     outcome = pi_agent.invoke(
         runtime,
         session,
         staged_images,
-        _AGENT_PROMPT + json.dumps(payload, ensure_ascii=False),
+        prompt + json.dumps(payload, ensure_ascii=False),
         task=(worktree_root, [repo.source for repo in repos]),
+        **({"readonly_git": True} if work else {}),
         log=log,
     )
     stats.update(outcome.stats)
@@ -1528,7 +1636,9 @@ def _agent_repair(
     marks["commit"] = time.monotonic()
     stage("commit")
     for repo in repos:
-        commit = _commit_agent(repo, home, changes[repo.name], _subject(report, repo))
+        commit = _commit_agent(
+            repo, home, changes[repo.name], _subject(report, repo), report
+        )
         if not commit:
             continue
         result["commits"].append(commit)
@@ -1555,7 +1665,8 @@ def repair(
     images: list[Path],
     task: str,
     branch: str,
-    runtime: Runtime,
+    runtime: Runtime | None,
+    merge_work: MergeWork | None = None,
     stage: Callable[[str], None],
     on_commit: Callable[[str], None] | None = None,
     log: Path | None = None,
@@ -1602,21 +1713,28 @@ def repair(
             raise RepairError("worktree 上级目录不能是符号链接", blocker=True)
         worktree_root = root.resolve() / task
         entries = _snapshot(repos, worktree_root)
-        cache = checked_agent_cache(
-            [
-                root,
-                runtime.agent_dir,
-                *agent_secrets(),
-                *(repo.source for repo in entries),
-            ]
-        )
-        if any(
-            program.is_relative_to(root)
-            for program in (runtime.executable, runtime.script)
-            if program
-            for root in (worktree_root, *(repo.source for repo in entries))
-        ):
-            raise RepairError("不能从目标仓库执行 Agent CLI", blocker=True)
+        if merge_work:
+            if len(entries) != 1:
+                raise RepairError("冲突修复仅支持单仓库")
+            entries[0].merge_work = merge_work
+        if not merge_work or merge_work.needs_agent:
+            if runtime is None:
+                raise RepairError("缺少隔离修复配置")
+            cache = checked_agent_cache(
+                [
+                    root,
+                    runtime.agent_dir,
+                    *agent_secrets(),
+                    *(repo.source for repo in entries),
+                ]
+            )
+            if any(
+                program.is_relative_to(root)
+                for program in (runtime.executable, runtime.script)
+                if program
+                for root in (worktree_root, *(repo.source for repo in entries))
+            ):
+                raise RepairError("不能从目标仓库执行 Agent CLI", blocker=True)
         with tempfile.TemporaryDirectory(prefix="bugpilot-repair-") as temporary:
             temp = Path(temporary).resolve()
             home = temp / "git"
@@ -1648,7 +1766,38 @@ def repair(
             worktree_root.mkdir(parents=True, mode=0o700, exist_ok=False)
             try:
                 for repo in entries:
+                    if merge_work and repo.base != merge_work.base:
+                        raise RepairError("冲突预检后的基线已变化，请重新核对")
                     _checkout(repo, home, branch)
+                    if merge_work:
+                        _git(
+                            repo.worktree,
+                            home,
+                            "read-tree",
+                            "--reset",
+                            "-u",
+                            merge_work.tree,
+                        )
+                        paths = _changes(repo, home)
+                        if not paths or not set(paths) <= set(merge_work.paths):
+                            raise RepairError("合并内容已变化或超出原修复范围")
+                        if not merge_work.needs_agent:
+                            mark("commit")
+                            commit = _commit_tree(
+                                repo, home, "fix: 同步复测期间更新的基线"
+                            )
+                            result["commits"].append(commit)
+                            if on_commit:
+                                on_commit(commit)
+                            result.update(
+                                result="modified",
+                                summary="已同步最新基线，需要重新复测",
+                                unverified=True,
+                            )
+                            result["tests"].append(
+                                "Git 预检合并无冲突，未调用模型，未经独立验证"
+                            )
+                            return result
             except Exception:
                 try:
                     worktree_root.rmdir()
@@ -1792,7 +1941,8 @@ def clean_worktrees(
         active_bug_keys: set[tuple[str, int]] = set()
         for r in conn.execute(
             "SELECT project_id, number FROM runs "
-            "WHERE number IS NOT NULL AND result IN ('running','queued','building','uploading','starting','waiting')"
+            "WHERE number IS NOT NULL AND result IN ('running','queued','building','uploading','starting','waiting') "
+            "UNION SELECT c.project_id,c.number FROM merge_repairs c JOIN runs m ON m.id=c.merge_id WHERE m.result='manual'"
         ):
             active_bug_keys.add((str(r["project_id"]), int(r["number"])))
 

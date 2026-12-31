@@ -219,6 +219,7 @@ def invoke(
     *,
     task,
     log: Path | None = None,
+    readonly_git: bool = False,
 ) -> AgentResult:
     """Run the Agent inside the task worktrees; a classified AgentResult, never an exception for the model."""
     root, sources = task
@@ -227,7 +228,12 @@ def invoke(
     profile = session / "bash.sb"
     profile.write_text(
         isolation.bash_profile(
-            root, sources, session, cwd=root, secrets=[runtime.agent_dir]
+            root,
+            sources,
+            session,
+            cwd=root,
+            secrets=[runtime.agent_dir],
+            readonly_git=readonly_git,
         )
     )
     profile.chmod(0o600)

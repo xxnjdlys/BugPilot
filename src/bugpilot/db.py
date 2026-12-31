@@ -127,8 +127,22 @@ CREATE TABLE IF NOT EXISTS merge_authorizations (
     kind TEXT NOT NULL CHECK(kind IN ('admin','reporter')),
     repair_id INTEGER NOT NULL, acceptance_id INTEGER,
     repository TEXT NOT NULL, target_branch TEXT NOT NULL,
+    failure TEXT NOT NULL DEFAULT '',
     revoked INTEGER NOT NULL DEFAULT 0,
     CHECK(kind='admin' OR acceptance_id IS NOT NULL)
+);
+-- 每个问题只有一份当前冲突上下文。历史修复、预览、授权和合入结果仍归各自的运行。
+CREATE TABLE IF NOT EXISTS merge_repairs (
+    project_id TEXT NOT NULL, number INTEGER NOT NULL,
+    source_id INTEGER NOT NULL REFERENCES runs(id) ON DELETE CASCADE,
+    admin_id INTEGER NOT NULL, repository TEXT NOT NULL, target_branch TEXT NOT NULL,
+    original_branch TEXT NOT NULL, original_fix TEXT NOT NULL,
+    base TEXT NOT NULL, incoming TEXT NOT NULL, incoming_branch TEXT NOT NULL,
+    paths TEXT NOT NULL, conflicts TEXT NOT NULL, tree TEXT NOT NULL,
+    run_id INTEGER, candidate TEXT NOT NULL DEFAULT '', merge_id INTEGER,
+    written TEXT NOT NULL DEFAULT '', planned_tip TEXT NOT NULL DEFAULT '', feedback INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY(project_id,number),
+    FOREIGN KEY(project_id,number) REFERENCES bugs ON DELETE CASCADE
 );
 CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS run_requests (
@@ -677,6 +691,13 @@ def setup(*, upgrade: Callable[[], None] | None = None) -> None:
             elif maintenance():
                 raise ValueError("BugPilot 正在升级维护，请稍后重试")
             conn.executescript(SCHEMA)
+            if not any(
+                row[1] == "failure"
+                for row in conn.execute("PRAGMA table_info(merge_authorizations)")
+            ):
+                conn.execute(
+                    "ALTER TABLE merge_authorizations ADD COLUMN failure TEXT NOT NULL DEFAULT ''"
+                )
             # 旧队列只有地址，无法证明入队时的身份或群聊。保留已完成记录，取消其余派发。
             for table in ("notifications", "mail_notifications"):
                 columns = {
@@ -1158,6 +1179,12 @@ def project(
     from .project_views import project as assemble
 
     return assemble(conn, row, admin=admin)
+
+
+def merge_repair(conn: sqlite3.Connection, pid: str, number: int) -> sqlite3.Row | None:
+    return conn.execute(
+        "SELECT * FROM merge_repairs WHERE project_id=? AND number=?", (pid, number)
+    ).fetchone()
 
 
 def run_view(row: sqlite3.Row) -> Run:

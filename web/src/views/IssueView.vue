@@ -3,7 +3,7 @@ import { ArrowLeft, CircleX, Copy, RefreshCw } from 'lucide-vue-next'
 import { computed, nextTick, shallowRef, useTemplateRef, watch } from 'vue'
 import { RouterLink, useRoute } from 'vue-router'
 import { ApiError, api, checked } from '../api'
-import type { BuildPreview, Project, Transition } from '../api'
+import type { BuildPreview, MergeConflict, Project, Transition } from '../api'
 import { isBuilding, type PlatformKey, testVersionLabels } from '../buildPlatforms'
 import AsyncState from '../components/AsyncState.vue'
 import ConfirmDialog from '../components/ConfirmDialog.vue'
@@ -50,7 +50,55 @@ const attachments = computed(
   () => detail.data.value?.events.filter((event) => event.attachment_id != null).length ?? 0,
 )
 const runs = computed(() => [...(detail.data.value?.runs ?? [])].sort((a, b) => b.id - a.id))
-const latestMerge = computed(() => runs.value.find((run) => run.stage === 'merge'))
+const progress = computed(() => detail.data.value?.conflict_progress)
+const latestMerge = computed(() =>
+  runs.value.find(
+    (run) => run.stage === 'merge' && (!progress.value || run.id === progress.value.merge_id),
+  ),
+)
+const conflict = shallowRef<MergeConflict>()
+const preflight = useMutation()
+const conflictId = computed(() => {
+  const current = detail.data.value
+  return workspace.user?.admin &&
+    !workspace.user.preview &&
+    current?.bug.status === 'closed' &&
+    latestMerge.value?.result === 'manual' &&
+    latestMerge.value.id === current.conflict_run_id
+    ? current.conflict_run_id
+    : undefined
+})
+function checkConflict(id: number) {
+  const path = { pid: props.project.id, number: number.value }
+  void preflight.run(async () => {
+    const plan = await checked(
+      api.GET('/api/projects/{pid}/bugs/{number}/merge-conflict', {
+        params: { path, query: { run_id: id } },
+        signal: AbortSignal.timeout(25_000),
+      }),
+    )
+    if (
+      path.pid === props.project.id &&
+      path.number === number.value &&
+      plan.run_id === conflictId.value
+    ) {
+      transition.error.value = ''
+      conflict.value = plan
+    }
+  })
+}
+function startConflictRepair() {
+  if (!conflict.value || conflict.value.run_id !== conflictId.value) return
+  change({
+    action: 'resolve_conflict',
+    expected_run_id: conflict.value.run_id,
+    expected_revision: conflict.value.revision,
+  })
+}
+watch([number, () => props.project.id, conflictId], () => {
+  conflict.value = undefined
+  preflight.error.value = ''
+})
 const cancelMergeId = shallowRef<number>()
 function askCancelMerge(id: number) {
   transition.error.value = ''
@@ -97,7 +145,13 @@ usePackageScan(
 )
 const actions = useTemplateRef<InstanceType<typeof IssueActions>>('actions')
 const showAdminClose = computed(() =>
-  detail.data.value ? canAdminClose(detail.data.value.bug, workspace.user) : false,
+  detail.data.value
+    ? canAdminClose(detail.data.value.bug, workspace.user) &&
+      (!progress.value ||
+        (detail.data.value.bug.status === 'retest'
+          ? detail.data.value.bug.reporter_id === workspace.user?.id
+          : !detail.data.value.preview?.commit))
+    : false,
 )
 function openCloseDialog(event: Event) {
   actions.value?.choose('close', event)
@@ -163,12 +217,20 @@ function change(body: Transition, files?: File[]) {
         cause.status === 409
       ) {
         cancelMergeId.value = undefined
+        conflict.value = undefined
         detail.reload()
         showToast(cause.message, 'error')
       }
       throw cause
     })
+    if (body.action === 'close' && bug.status === 'pending') {
+      showToast('相关文件已更新，正在准备新的复测版本。', 'info')
+    }
     if (body.action === 'cancel_merge') cancelMergeId.value = undefined
+    if (body.action === 'resolve_conflict') {
+      conflict.value = undefined
+      showToast('冲突修复已排队，完成后需由原提报人重新复测。', 'info')
+    }
     if (detail.data.value) detail.data.value = { ...detail.data.value, bug }
     detail.reloadSilent()
     void workspace.loadProjects({ silent: true })
@@ -269,7 +331,14 @@ async function copyDetail() {
                 :class="{ 'notice-warn': latestMerge.result !== 'merged' }"
                 role="status"
               >
-                <span v-if="['queued', 'running'].includes(latestMerge.result)">
+                <span v-if="progress?.written && latestMerge.result !== 'merged'">
+                  原修复分支 {{ progress.branch }} 已更新，{{
+                    latestMerge.result === 'manual'
+                      ? '基线合入受阻，请查看运行记录。'
+                      : '正在等待基线合入。'
+                  }}
+                </span>
+                <span v-else-if="['queued', 'running'].includes(latestMerge.result)">
                   正在合入本地基线分支，请稍候…
                 </span>
                 <span v-else-if="latestMerge.result === 'waiting'">
@@ -278,7 +347,20 @@ async function copyDetail() {
                 <span v-else-if="latestMerge.result === 'merged'">
                   修复已合入本地基线分支；未推送、未部署。
                 </span>
+                <span v-else-if="conflictId"
+                  >修复未自动合入。展开运行 #{{ conflictId }}，可检查能否由 AI 隔离解决冲突。</span
+                >
                 <span v-else>修复未自动合入，请按运行记录人工处理。</span>
+              </div>
+              <div v-else-if="progress" class="notice" role="status">
+                <span v-if="detail.data.value.bug.status === 'closed'"
+                  >已关闭，未自动更新原修复分支或基线。</span
+                >
+                <span v-else
+                  >冲突修复使用独立工作树。新版本须由原提报人
+                  {{ detail.data.value.bug.reporter }} 复测，通过前不会更新
+                  <code>{{ progress.branch }}</code> 或基线。</span
+                >
               </div>
               <div
                 v-if="
@@ -362,6 +444,7 @@ async function copyDetail() {
             :user="workspace.user"
             :preview="detail.data.value.preview"
             :repair-risk="detail.data.value.repair_risk"
+            :conflict-branch="progress?.branch"
             :pending="transition.pending.value"
             :error="transition.error.value"
             :build-ready="buildReady"
@@ -431,19 +514,65 @@ async function copyDetail() {
               </div>
               <span class="badge mono">{{ runs.length }}</span>
             </div>
-            <template v-if="runs.length"
-              ><RunRecord v-for="entry in runs" :key="entry.id" :run="entry"
-            /></template>
+            <template v-if="runs.length">
+              <RunRecord v-for="entry in runs" :key="entry.id" :run="entry">
+                <div v-if="entry.id === conflictId" class="stack">
+                  <div class="inline-actions">
+                    <button
+                      class="button button-primary"
+                      type="button"
+                      aria-haspopup="dialog"
+                      :disabled="preflight.pending.value || transition.pending.value"
+                      @click="checkConflict(entry.id)"
+                    >
+                      {{ preflight.pending.value ? '正在检查冲突…' : 'AI 隔离解决冲突' }}
+                    </button>
+                  </div>
+                  <p v-if="preflight.error.value" class="inline-error small" role="alert">
+                    {{ preflight.error.value }}
+                  </p>
+                </div>
+              </RunRecord>
+            </template>
             <p v-else class="inset quiet small">还没有修复运行。</p>
           </section>
         </aside>
       </div>
     </template>
+    <ConfirmDialog
+      :open="!!conflict"
+      title="让 AI 隔离解决冲突？"
+      :subject="conflict ? `问题 #${number} · 合入记录 #${conflict.run_id}` : undefined"
+      confirm-label="开始隔离修复"
+      pending-label="正在排队…"
+      :pending="transition.pending.value"
+      :error="transition.error.value"
+      @confirm="startConflictRepair"
+      @dismiss="conflict = undefined"
+    >
+      <template v-if="conflict">
+        <p>当前有 {{ conflict.files.length }} 个文本冲突文件</p>
+        <ul class="conflict-files mono small">
+          <li v-for="file in conflict.files" :key="file">{{ file }}</li>
+        </ul>
+        <p>AI 会在独立工作树中解决冲突并自测。仅在自测失败时，可补改原修复涉及的必要关联文件。</p>
+        <p>
+          旧验收失效。新版本由原提报人重新复测，确认并授权合入后，先更新
+          <code>{{ conflict.branch }}</code>，再合入本地 <code>{{ conflict.target }}</code>。
+        </p>
+      </template>
+    </ConfirmDialog>
     <ToastMessage :message="toastMessage" :tone="toastTone" />
   </div>
 </template>
 
 <style scoped lang="scss">
+.conflict-files {
+  padding-left: 1.3rem;
+  max-height: 25vh;
+  overflow: auto;
+  overflow-wrap: anywhere;
+}
 .issue-detail-toolbar {
   display: flex;
   flex-wrap: wrap;

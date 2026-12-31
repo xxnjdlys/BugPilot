@@ -111,6 +111,36 @@ class MergebackTest(unittest.TestCase):
         )
         self.assertFalse((self.source / ".git/MERGE_HEAD").exists())
 
+    def test_only_content_conflicts_are_eligible_even_when_mixed(self):
+        for kind in ("add", "delete", "binary", "rename"):
+            with self.subTest(kind=kind):
+                git(self.source, "reset", "--hard", self.base)
+                git(self.work, "reset", "--hard", self.fix)
+                (self.source / "value.txt").write_text("concurrent\n")
+                other = self.source / "other.txt"
+                if kind == "add":
+                    (self.source / "new.txt").write_text("ours")
+                    (self.work / "new.txt").write_text("theirs")
+                else:
+                    (self.work / "other.txt").write_text("modified")
+                    if kind == "delete":
+                        other.unlink()
+                    elif kind == "binary":
+                        other.write_bytes(b"other\0data")
+                    else:
+                        other.rename(self.source / "renamed.txt")
+                        (self.work / "other.txt").unlink()
+                        (self.work / "different.txt").write_text("other\n")
+                for root in (self.source, self.work):
+                    git(root, "add", "-A")
+                    git(root, "commit", "-qm", "mixed conflict")
+                tip = git(self.source, "rev-parse", "HEAD")
+                fix = git(self.work, "rev-parse", "HEAD")
+                result = mergeback.merge(self.repo, self.home, fix, "P0001 #1")
+                self.assertFalse(result.conflict, result)
+                self.assertEqual(result.result, "manual")
+                self.assertEqual(git(self.source, "rev-parse", "HEAD"), tip)
+
     def test_dirty_overlapping_file_is_preserved(self):
         (self.source / "value.txt").write_text("developer draft\n")
         tip = git(self.source, "rev-parse", "HEAD")

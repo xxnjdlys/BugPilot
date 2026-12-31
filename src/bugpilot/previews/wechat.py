@@ -1501,7 +1501,13 @@ def _repo(row: dict, git_home: Path) -> repair.Repo:
         head = git("rev-parse", "--verify", "--end-of-options", f"{ref}^{{commit}}")
         if head.decode().strip() != row["fix"]:
             raise PreviewError("修复分支已变化，不能生成与修复不同的提交")
-        if (
+        from .. import preview
+
+        with db.connect() as conn:
+            candidate = preview.validate_candidate(
+                conn, row["project_id"], row["number"], repo, row["fix"], git_home
+            )
+        if not candidate and (
             len(git("rev-list", "--parents", "-n", "1", row["fix"]).decode().split())
             != 2
         ):
@@ -2526,6 +2532,7 @@ def _bind(
             or not latest
             or _fix(latest, repos[0]["name"]) != row["fix"]
             or latest["branch"] != row["branch"]
+            or not shared.conflict_source_matches(conn, row)
         ):
             return False, False
     now = db.now()
