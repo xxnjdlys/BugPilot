@@ -1509,9 +1509,9 @@ class ExecutorTest(WechatCase):
             (run["result"], extra["qr_count"], extra["qr_refreshing"]),
             ("ready", 1, 0),
         )
-        self.assertEqual(extra["qr_error"], "微信侧 IP 白名单拦截，旧二维码保留")
+        self.assertEqual(extra["qr_error"], "微信侧 IP 白名单拦截")
         self.assertEqual(wechat.qr_path(PID, run_id).read_bytes(), old)
-        self.assertIn("旧二维码保留", self.events()[-1])
+        self.assertIn("微信侧 IP 白名单拦截", self.events()[-1])
         self.assertFalse(wechat.placeholder())
 
     def test_tick_wakes_only_for_work_and_recovers_what_a_crash_left(self):
@@ -4455,7 +4455,7 @@ class BoundaryTest(WechatCase):
             self.execute()
         again = self.act("refresh_qr", expected_run_id=run_id, check=409)
         self.assertIn("不足 60 秒", again.text)
-        self.assertEqual(self.state(run_id)[1]["qr_error"], "出码失败，旧二维码保留")
+        self.assertEqual(self.state(run_id)[1]["qr_error"], "出码失败")
 
     def test_run_logs_refuse_hard_links_before_appending(self):
         original = self.root / "unrelated"

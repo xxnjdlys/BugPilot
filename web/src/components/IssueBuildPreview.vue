@@ -962,7 +962,7 @@ function onSheetClose() {
               正在重新出码，暂时保留旧二维码。本轮复测版本不变。
             </p>
             <p v-else-if="current.wechat?.qr_error" class="notice notice-error small" role="alert">
-              {{ current.wechat.qr_error }} 旧二维码仍保留。
+              {{ current.wechat.qr_error }}，旧二维码仍保留。
             </p>
           </template>
 

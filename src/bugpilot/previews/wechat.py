@@ -2375,7 +2375,7 @@ class Executor(shared.BuildExecutor):
                 except Cancelled as exc:
                     self._refresh_error(
                         run_id,
-                        f"重新出码{exc}，旧二维码保留",
+                        f"重新出码{exc}",
                         row["qr_refresh_requested_at"],
                     )
                 except (
@@ -2387,7 +2387,7 @@ class Executor(shared.BuildExecutor):
                 ) as exc:
                     self._refresh_error(
                         run_id,
-                        f"{_reason(exc)}，旧二维码保留",
+                        _reason(exc),
                         row["qr_refresh_requested_at"],
                     )
                 finally:

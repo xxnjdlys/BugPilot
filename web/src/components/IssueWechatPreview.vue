@@ -179,7 +179,7 @@ const help = computed(() =>
           正在重新出码，暂时保留旧二维码。本轮复测版本不变。
         </p>
         <p v-else-if="wechat?.qr_error" class="notice notice-error small" role="alert">
-          {{ wechat.qr_error }} 旧二维码仍保留。
+          {{ wechat.qr_error }}，旧二维码仍保留。
         </p>
       </template>
       <template v-else-if="activeStatus">

@@ -78,7 +78,7 @@ describe('微信小程序预览', () => {
     await view.setProps({
       platform: { ...ready, wechat: { ...ready.wechat, qr_error: '产物校验未通过' } },
     })
-    expect(view.get('[role="alert"]').text()).toContain('旧二维码仍保留')
+    expect(view.get('[role="alert"]').text()).toBe('产物校验未通过，旧二维码仍保留。')
     expect(view.get('figure img').attributes('src')).toBe(original)
     await view.setProps({
       platform: {
