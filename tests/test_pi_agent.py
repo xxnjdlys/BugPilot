@@ -389,6 +389,13 @@ class PiAgentTest(unittest.TestCase):
         sent = self.server.requests[0]
         self.assertFalse(sent.get("tools"))
         self.assertEqual(sent["model"], "mock-1")
+        system = "\n".join(
+            str(m["content"]) for m in sent["messages"] if m["role"] == "system"
+        )
+        for section in ("【复现步骤】", "【实际现象】", "【预期行为】"):
+            self.assertIn(section, system)
+        self.assertIn("必须追问", system)
+        self.assertNotIn(text, system)
         messages = json.dumps(sent["messages"], ensure_ascii=False)
         self.assertIn(text, messages)
         self.assertNotIn("全局协作规则", messages)
