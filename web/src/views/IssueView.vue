@@ -231,8 +231,11 @@ watch(
 function change(body: Transition, files?: File[]) {
   void transition.run(async () => {
     if (files?.length) {
-      for (const file of files) {
-        await uploadAttachment(props.project.id, number.value, file)
+      while (files.length) {
+        const next = files[0]
+        if (!next) break
+        await uploadAttachment(props.project.id, number.value, next)
+        files.shift()
       }
     }
     const bug = await checked(

@@ -7,6 +7,15 @@ export default defineConfig({
     emptyOutDir: true,
     manifest: 'manifest.json',
     license: { fileName: 'licenses/THIRD-PARTY.md' },
+    rollupOptions: {
+      output: {
+        manualChunks(id) {
+          if (id.includes('node_modules/lucide-vue-next/')) {
+            return 'icons'
+          }
+        },
+      },
+    },
   },
   server: {
     // 显式绑 IPv4 回环：localhost 在本机先解析为 ::1，vite 只绑 ::1 时

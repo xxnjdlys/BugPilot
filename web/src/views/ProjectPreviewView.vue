@@ -41,6 +41,7 @@ import { useCopyFeedback } from '../composables/useCopyFeedback'
 import { usePackageScan } from '../composables/usePackageScan'
 import { useRunLog } from '../composables/useRunLog'
 import { useVisibleRefresh } from '../composables/useVisibleRefresh'
+import { combineAbortSignals } from '../presentation'
 import { useProjectPreviewStore } from '../stores/projectPreview'
 import { useWorkspace } from '../stores/workspace'
 
@@ -417,7 +418,7 @@ async function submit(snapshot: Choice) {
       api.POST('/api/projects/{pid}/preview', {
         params: { path: { pid } },
         body: snapshot.body,
-        signal: AbortSignal.any([lifetime.signal, AbortSignal.timeout(25_000)]),
+        signal: combineAbortSignals(lifetime.signal, 25_000),
       }),
     )
     if (current()) {

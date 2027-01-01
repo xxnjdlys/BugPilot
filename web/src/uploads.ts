@@ -68,11 +68,7 @@ export function validateDimensions(url: string): Promise<string> {
  */
 export async function normalizeImageForUpload(file: File): Promise<File> {
   const mediaType = effectiveImageType(file)
-  if (
-    !IMAGE_TYPES.includes(mediaType) ||
-    file.size <= CLIENT_NORMALIZE_BYTES ||
-    typeof document === 'undefined'
-  ) {
+  if (!IMAGE_TYPES.includes(mediaType) || typeof document === 'undefined') {
     return file
   }
   const url = URL.createObjectURL(file)
@@ -86,6 +82,8 @@ export async function normalizeImageForUpload(file: File): Promise<File> {
     const origW = img.naturalWidth
     const origH = img.naturalHeight
     if (!origW || !origH) return file
+    const overPixels = origW * origH > IMAGE_PIXELS
+    if (!overPixels && file.size <= CLIENT_NORMALIZE_BYTES) return file
     const aspect = Math.max(origW, origH) / Math.max(1, Math.min(origW, origH))
     // 手机超长滚动截图放宽长边上限，保护短边文字可读性。
     const maxSide = aspect > 2.5 ? 4096 : CLIENT_NORMALIZE_MAX_SIDE
@@ -102,15 +100,25 @@ export async function normalizeImageForUpload(file: File): Promise<File> {
     const ctx = canvas.getContext('2d')
     if (!ctx) return file
     ctx.drawImage(img, 0, 0, targetW, targetH)
-    const outType = mediaType === 'image/png' ? 'image/webp' : mediaType
-    const blob = await new Promise<Blob | null>((resolve) =>
-      canvas.toBlob((result) => resolve(result), outType, 0.9),
+    const preferred = mediaType === 'image/png' ? 'image/webp' : mediaType
+    let blob = await new Promise<Blob | null>((resolve) =>
+      canvas.toBlob((result) => resolve(result), preferred, 0.9),
     )
-    if (!blob || blob.size >= file.size) return file
+    // Safari 对 image/webp 编码可能静默回退 PNG；若体积反而变大则改用 JPEG 兜底。
+    if (
+      preferred === 'image/webp' &&
+      (!blob || (blob.type !== 'image/webp' && blob.size >= file.size))
+    ) {
+      const jpeg = await new Promise<Blob | null>((resolve) =>
+        canvas.toBlob((result) => resolve(result), 'image/jpeg', 0.9),
+      )
+      if (jpeg && (!blob || jpeg.size < blob.size)) blob = jpeg
+    }
+    if (!blob || (!overPixels && blob.size >= file.size)) return file
     const ext = blob.type === 'image/webp' ? '.webp' : blob.type === 'image/jpeg' ? '.jpg' : '.png'
     const baseName = file.name.replace(/\.(png|jpe?g|webp)$/i, '') || 'screenshot'
     return new File([blob], `${baseName}${ext}`, {
-      type: blob.type || outType,
+      type: blob.type || preferred,
       lastModified: file.lastModified,
     })
   } catch {

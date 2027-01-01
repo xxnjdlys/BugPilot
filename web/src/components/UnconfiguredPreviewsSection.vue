@@ -246,7 +246,7 @@ async function copyCli(key: string, command: string) {
 .preview-guide {
   border: 1.5px solid var(--border);
   border-radius: var(--r);
-  background: var(--paper);
+  background: var(--bg);
 }
 .preview-guide.is-recommended {
   border-color: var(--ink);

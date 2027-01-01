@@ -12,7 +12,7 @@ import { useQuery } from '../composables/useQuery'
 import { dateText, issueTitle, statusCount } from '../presentation'
 import { findSimilarIssues } from '../similarIssues'
 import { useWorkspace } from '../stores/workspace'
-import { uploadAttachment } from '../uploads'
+import { IMAGE_LIMIT, uploadAttachment } from '../uploads'
 
 const props = defineProps<{ project: Project }>()
 const router = useRouter()
@@ -162,6 +162,7 @@ function retry() {
         :assistant="provider ? { pid: project.id, provider } : undefined"
         :pending="pending"
         :created="number !== undefined"
+        :max-images="Math.max(0, IMAGE_LIMIT - uploadedCount)"
         :error="error"
         :progress="message"
         :awaiting-images="awaitingImages"

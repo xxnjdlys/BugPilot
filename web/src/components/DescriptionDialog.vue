@@ -3,6 +3,7 @@ import { Check, MessageCircleQuestionMark, X } from 'lucide-vue-next'
 import { computed, onBeforeUnmount, onMounted, shallowRef, useTemplateRef } from 'vue'
 import { api, ApiError, checked, type DescriptionDraft } from '../api'
 import { useMutation } from '../composables/useMutation'
+import { combineAbortSignals } from '../presentation'
 
 const props = defineProps<{ pid: string; provider: string; description: string }>()
 const emit = defineEmits<{ apply: [text: string]; dismiss: [refresh: boolean] }>()
@@ -23,7 +24,7 @@ function generate() {
         api.POST('/api/projects/{pid}/description-assist', {
           params: { path: { pid: props.pid } },
           body: { provider: props.provider, description: original },
-          signal: AbortSignal.any([controller.signal, AbortSignal.timeout(12_000)]),
+          signal: combineAbortSignals(controller.signal, 12_000),
         }),
       )
       draft.value = result.description

@@ -220,7 +220,7 @@ async function toggleLog() {
 .preview-log-box {
   border: 1.5px solid var(--border);
   border-radius: var(--r);
-  background: var(--paper);
+  background: var(--bg);
   padding: 10px 12px;
   max-height: 280px;
   overflow: auto;

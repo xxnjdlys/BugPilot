@@ -628,6 +628,11 @@ describe('项目预览', () => {
 
   it('局域网 HTTPS 为匹配的 IPA 请求无线安装令牌，外网只提供下载', async () => {
     const assign = vi.fn()
+    vi.stubGlobal('navigator', {
+      ...navigator,
+      userAgent: 'Mozilla/5.0 (iPhone; CPU iPhone OS 17_4 like Mac OS X) AppleWebKit/605.1.15',
+      maxTouchPoints: 5,
+    })
     vi.stubGlobal('location', {
       origin: 'https://lan.local:8443',
       protocol: 'https:',

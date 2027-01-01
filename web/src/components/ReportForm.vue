@@ -11,6 +11,7 @@ const props = defineProps<{
   pending: boolean
   created: boolean
   awaitingImages?: boolean
+  maxImages?: number
   error: string
   progress: string
   assistant?: { pid: string; provider: string } | undefined
@@ -251,7 +252,7 @@ function submit() {
     <ImagePicker
       v-model="files"
       :disabled="pending"
-      :limit="IMAGE_LIMIT"
+      :limit="Math.max(0, maxImages ?? IMAGE_LIMIT)"
       @checking="checking = $event"
     />
     <p v-if="error" class="inline-error" role="alert">{{ error }}</p>

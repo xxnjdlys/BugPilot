@@ -1,0 +1,16 @@
+{
+  "name": "BugPilot",
+  "short_name": "BugPilot",
+  "description": "多项目 Bug 提报、隔离自动修复与复测工作台",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#FFF8E7",
+  "theme_color": "#FFF8E7",
+  "icons": [
+    {
+      "src": "/bugpilot-app-icon.png",
+      "sizes": "192x192",
+      "type": "image/png"
+    }
+  ]
+}

@@ -59,6 +59,7 @@ import {
   copyText,
   dateText,
   formatSize,
+  isIosDevice,
   isPlatformBuildReady,
   issueActions,
 } from '../presentation'
@@ -558,10 +559,10 @@ async function copyInstallLink() {
   }
 }
 
-// 局域网 HTTPS 下提供 iOS 无线 OTA 直装（itms-services://）；回环 HTTP 或外网入口降级为下载 IPA。
+// 局域网 HTTPS 下且为 iOS/iPadOS 时提供无线 OTA 直装（itms-services://）；其余设备降级为下载 IPA。
 const canOtaInstall = computed(() => {
   if (typeof window === 'undefined') return false
-  if (isExternalEntry.value) return false
+  if (isExternalEntry.value || !isIosDevice()) return false
   const { protocol, hostname } = window.location
   return (
     protocol === 'https:' &&
@@ -1536,18 +1537,6 @@ function onSheetClose() {
         </div>
       </div>
       <form method="dialog" class="form-actions sheet-foot">
-        <p v-if="logCopy.failed.value" class="inline-error small log-copy-note" role="alert">
-          无法访问剪贴板，请手动复制。
-        </p>
-        <button
-          type="button"
-          class="button button-secondary log-copy-button"
-          :disabled="dialogLog.pending.value || !dialogLog.text.value"
-          @click="copyDialogLog"
-        >
-          <component :is="logCopy.copied.value ? Check : Copy" :size="15" aria-hidden="true" />
-          {{ logCopy.copied.value ? '已复制' : '复制日志' }}
-        </button>
         <button class="button button-secondary" type="submit" autofocus>返回</button>
       </form>
     </dialog>
@@ -1578,7 +1567,7 @@ function onSheetClose() {
           <p v-else class="quiet">执行器还没有写入日志。</p>
         </div>
         <p class="quiet small">
-          日志已脱敏，完整内容在常驻 Mac 上用
+          日志已脱敏，完整内容在常驻宿主机上用
           <code class="mono">bugpilot log {{ logTarget.runId }}</code> 查看。
         </p>
       </div>

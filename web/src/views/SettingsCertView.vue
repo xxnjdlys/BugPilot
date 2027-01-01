@@ -72,7 +72,7 @@ onMounted(() => {
 </script>
 
 <template>
-  <AsyncState :loading="loading" :error="error" @retry="load">
+  <AsyncState :pending="loading" :error="error" label="正在读取局域网根证书信息…" @retry="load">
     <section class="panel" aria-labelledby="lan-cert-title" data-od-id="settings-cert">
       <div class="panel-head">
         <div>
@@ -437,7 +437,7 @@ onMounted(() => {
   padding: 10px 12px;
   border: 1.5px solid var(--ink);
   border-radius: var(--r);
-  background: var(--paper);
+  background: var(--bg);
   white-space: pre-wrap;
   overflow-wrap: anywhere;
 }

@@ -434,7 +434,7 @@ describe('卡身按所选端的状态', () => {
     expect(dialog.text()).toContain('Android 构建 #15')
     expect(dialog.text()).toContain('a7c91f2')
     expect(dialog.get('.log-viewport').text()).toContain('执行器还没有写入日志。')
-    expect(dialog.text()).toContain('日志已脱敏，完整内容在常驻 Mac 上用 bugpilot log 15 查看。')
+    expect(dialog.text()).toContain('日志已脱敏，完整内容在常驻宿主机上用 bugpilot log 15 查看。')
     expect(dialog.get('.log-copy-button').attributes('disabled')).toBeDefined()
     await dialog.trigger('cancel')
     await flushPromises()

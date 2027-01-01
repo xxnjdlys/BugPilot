@@ -44,6 +44,8 @@ const pageNames: Record<string, string> = {
   runs: '运行记录',
   'settings-account': '设置',
   'settings-notify': '设置',
+  'settings-cert': '设置',
+  'settings-team': '设置',
   'settings-global': '设置',
   'settings-agents': '设置',
   project: '问题列表',
@@ -61,6 +63,13 @@ watch(
     menuOpen.value = false
   },
 )
+watch(menuOpen, (open) => {
+  if (typeof document === 'undefined') return
+  document.body.style.overflow = open && narrow.value ? 'hidden' : ''
+})
+onBeforeUnmount(() => {
+  if (typeof document !== 'undefined') document.body.style.overflow = ''
+})
 
 function closeMenu() {
   if (!menuOpen.value) return
@@ -72,17 +81,21 @@ function closeMenu() {
 <template>
   <div class="workspace" :class="{ 'drawer-open': menuOpen }" @keydown.esc="closeMenu">
     <a class="skip-link" href="#main-content">跳到主要内容</a>
-    <aside class="sidebar" :class="{ 'sidebar-expanded': menuOpen }" data-od-id="workspace-nav">
+    <aside
+      class="sidebar"
+      :class="{ 'sidebar-expanded': menuOpen }"
+      :inert="narrow && !menuOpen ? true : undefined"
+      data-od-id="workspace-nav"
+    >
       <div class="sidebar-brand">
         <RouterLink :to="{ name: 'dashboard' }" aria-label="BugPilot 工作台"
           ><BrandMark
         /></RouterLink>
         <button
-          ref="menuToggle"
           class="button button-icon menu-toggle"
           type="button"
           aria-label="关闭导航"
-          @click="menuOpen = false"
+          @click="closeMenu"
         >
           <X :size="21" />
         </button>
@@ -163,6 +176,7 @@ function closeMenu() {
       <header class="topbar" :class="{ 'topbar-with-countdown': showCountdown }">
         <div class="topbar-left">
           <button
+            ref="menuToggle"
             class="button button-icon menu-toggle menu-open"
             type="button"
             :aria-expanded="menuOpen"

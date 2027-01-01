@@ -16,5 +16,9 @@ export function useVisibleRefresh(interval: MaybeRefOrGetter<number>, reload: ()
     { immediate: true },
   )
   document.addEventListener('visibilitychange', refresh)
-  onScopeDispose(() => document.removeEventListener('visibilitychange', refresh))
+  window.addEventListener('online', refresh)
+  onScopeDispose(() => {
+    document.removeEventListener('visibilitychange', refresh)
+    window.removeEventListener('online', refresh)
+  })
 }

@@ -5,7 +5,7 @@ import { api, checked, errorText } from '../api'
 import type { InstallLink, ProjectBuildPreview, User } from '../api'
 import { platformLabel } from '../buildPlatforms'
 import { requestInstallLink, safePackageDownloadUrl } from '../installLink'
-import { copyText, dateText, formatSize } from '../presentation'
+import { combineAbortSignals, copyText, dateText, formatSize, isIosDevice } from '../presentation'
 import LanCertDialog from './LanCertDialog.vue'
 import QrFigure from './QrFigure.vue'
 import WechatPreviewQr from './WechatPreviewQr.vue'
@@ -32,6 +32,7 @@ const canOta = computed(() => {
   const { protocol, hostname } = window.location
   return (
     isIos.value &&
+    isIosDevice() &&
     !props.user.preview &&
     props.user.entry !== 'external' &&
     protocol === 'https:' &&
@@ -58,7 +59,7 @@ async function loadInstallLink() {
     props.pid,
     props.runId,
     { platform, revoke_previous: false },
-    AbortSignal.any([lifetime.signal, AbortSignal.timeout(10_000)]),
+    combineAbortSignals(lifetime.signal, 10_000),
   )
   if (lifetime.signal.aborted) return
   if (result === 'inaccessible') {
@@ -94,7 +95,7 @@ async function installOta() {
     const result = await checked(
       api.POST('/api/projects/{pid}/runs/{run_id}/ipa/ota-token', {
         params: { path: { pid: props.pid, run_id: props.runId } },
-        signal: AbortSignal.any([lifetime.signal, AbortSignal.timeout(15_000)]),
+        signal: combineAbortSignals(lifetime.signal, 15_000),
       }),
     )
     if (!lifetime.signal.aborted && result.install_url.startsWith('itms-services://'))
@@ -115,7 +116,7 @@ async function installOta() {
         · 产物 <code class="mono">{{ staticInfo.dist }}</code>
       </template>
     </p>
-    <div v-if="staticInfo.access !== 'lan'" class="notice">仅此 Mac，127.0.0.1</div>
+    <div v-if="staticInfo.access !== 'lan'" class="notice">仅宿主机本机，127.0.0.1</div>
     <div v-else class="notice">同一局域网可在新窗口打开或用手机扫码直接访问预览网页。</div>
     <div v-if="staticUrl" class="inline-actions">
       <a

@@ -62,6 +62,7 @@ REQUIRED = (
     "web/dist/manifest.json",
     "web/dist/icon.svg",
     "web/dist/bugpilot-app-icon.png",
+    "web/dist/manifest.webmanifest",
     "web/dist/licenses/THIRD-PARTY.md",
     "web/dist/licenses/LICENSE-NotoSansSC.txt",
     "src/bugpilot/__init__.py",

@@ -167,6 +167,7 @@ describe('iOS 安装包预览卡片与无线 OTA', () => {
     expect(stepsDialog.get('.panel-head p').text()).toBe('在 iPhone / iPad 上安装 示例应用 iOS')
     expect(stepsDialog.findAll('.steps-list > li')).toHaveLength(4)
     expect(stepsDialog.text()).toContain('证书信任设置')
+    expect(stepsDialog.find('.log-copy-button').exists()).toBe(false)
     await stepsDialog.trigger('cancel')
     await flushPromises()
 
@@ -180,6 +181,11 @@ describe('iOS 安装包预览卡片与无线 OTA', () => {
 
   it('局域网 HTTPS 下点击「在 iPhone 上安装」请求短期 OTA 令牌，失败时展示明确提示并保留下载链接', async () => {
     const assign = vi.fn()
+    vi.stubGlobal('navigator', {
+      ...navigator,
+      userAgent: 'Mozilla/5.0 (iPhone; CPU iPhone OS 17_4 like Mac OS X) AppleWebKit/605.1.15',
+      maxTouchPoints: 5,
+    })
     vi.stubGlobal('location', {
       origin: 'https://192.168.9.6:8443',
       protocol: 'https:',
@@ -229,6 +235,11 @@ describe('iOS 安装包预览卡片与无线 OTA', () => {
   })
 
   it('自定义外网域名（非 .workers.dev）依据 user.entry 禁用无线 OTA 并展示外网扫码提示', async () => {
+    vi.stubGlobal('navigator', {
+      ...navigator,
+      userAgent: 'Mozilla/5.0 (iPhone; CPU iPhone OS 17_4 like Mac OS X) AppleWebKit/605.1.15',
+      maxTouchPoints: 5,
+    })
     vi.stubGlobal('location', {
       origin: 'https://bugs.company.example',
       protocol: 'https:',

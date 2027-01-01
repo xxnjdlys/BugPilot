@@ -417,12 +417,57 @@ export function projectLinks(project: Project) {
   return links
 }
 
+export function isIosDevice(): boolean {
+  if (typeof navigator === 'undefined') return false
+  const ua = navigator.userAgent || ''
+  return /iPhone|iPad|iPod/i.test(ua) || (/Macintosh/i.test(ua) && navigator.maxTouchPoints > 1)
+}
+
+export function combineAbortSignals(signal: AbortSignal, timeoutMs: number): AbortSignal {
+  if (typeof AbortSignal !== 'undefined' && typeof AbortSignal.any === 'function') {
+    return AbortSignal.any([signal, AbortSignal.timeout(timeoutMs)])
+  }
+  const controller = new AbortController()
+  if (signal.aborted) {
+    controller.abort(signal.reason)
+    return controller.signal
+  }
+  const onAbort = () => {
+    window.clearTimeout(timer)
+    controller.abort(signal.reason)
+  }
+  const timer = window.setTimeout(() => {
+    signal.removeEventListener('abort', onAbort)
+    controller.abort(new DOMException('TimeoutError', 'TimeoutError'))
+  }, timeoutMs)
+  signal.addEventListener('abort', onAbort, { once: true })
+  return controller.signal
+}
+
 export async function copyText(value: string) {
-  if (!navigator.clipboard) return false
+  if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
+    try {
+      await navigator.clipboard.writeText(value)
+      return true
+    } catch {
+      // Fall through to execCommand fallback for non-secure LAN HTTP origins.
+    }
+  }
+  if (typeof document === 'undefined' || !document.body) return false
+  const textarea = document.createElement('textarea')
+  textarea.value = value
+  textarea.setAttribute('readonly', '')
+  textarea.style.position = 'fixed'
+  textarea.style.opacity = '0'
+  textarea.style.pointerEvents = 'none'
+  document.body.appendChild(textarea)
+  textarea.focus()
+  textarea.select()
   try {
-    await navigator.clipboard.writeText(value)
-    return true
+    return document.execCommand('copy')
   } catch {
     return false
+  } finally {
+    document.body.removeChild(textarea)
   }
 }
