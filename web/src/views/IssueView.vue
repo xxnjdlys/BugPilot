@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { ArrowLeft, CircleX, Copy, GitMerge, RefreshCw } from 'lucide-vue-next'
+import { ArrowLeft, ChevronDown, CircleX, Copy, GitMerge, RefreshCw } from 'lucide-vue-next'
 import { computed, nextTick, shallowRef, useTemplateRef, watch } from 'vue'
 import { RouterLink, useRoute } from 'vue-router'
 import { ApiError, api, checked } from '../api'
@@ -65,6 +65,11 @@ const attachments = computed(
   () => detail.data.value?.events.filter((event) => event.attachment_id != null).length ?? 0,
 )
 const runs = computed(() => [...(detail.data.value?.runs ?? [])].sort((a, b) => b.id - a.id))
+const recentRunLimit = 5
+const showAllRuns = shallowRef(false)
+const visibleRuns = computed(() =>
+  showAllRuns.value ? runs.value : runs.value.slice(0, recentRunLimit),
+)
 const progress = computed(() => detail.data.value?.conflict_progress)
 const manuallyMerged = computed(
   () =>
@@ -486,7 +491,6 @@ async function copyDetail() {
             :attachment-count="attachments"
             @transition="change"
           />
-          <IssueTimeline :events="detail.data.value.events" />
           <IssueReply
             :pid="project.id"
             :number="number"
@@ -494,7 +498,7 @@ async function copyDetail() {
             @changed="detail.reloadSilent"
           />
         </div>
-        <aside class="stack detail-aside" aria-label="问题属性和运行">
+        <aside class="stack detail-aside" aria-label="问题属性、修复运行和时间线">
           <section class="panel" aria-label="问题属性">
             <div class="panel-head"><h2>问题属性</h2></div>
             <dl class="detail-meta">
@@ -541,17 +545,20 @@ async function copyDetail() {
               </div>
             </dl>
           </section>
-          <section class="panel" aria-label="问题相关运行" data-od-id="issue-runs">
-            <div class="panel-head">
+          <details open class="panel runs-panel" data-od-id="issue-runs">
+            <summary class="panel-head">
               <div>
                 <h2>修复运行</h2>
                 <p class="quiet small">保留每一轮的记录</p>
               </div>
-              <span class="badge mono">{{ runs.length }}</span>
-            </div>
+              <span class="inline-actions">
+                <span class="badge mono">{{ runs.length }}</span>
+                <ChevronDown class="runs-chevron quiet" :size="18" aria-hidden="true" />
+              </span>
+            </summary>
             <template v-if="runs.length">
               <RunRecord
-                v-for="entry in runs"
+                v-for="entry in visibleRuns"
                 :key="entry.id"
                 :run="entry"
                 :manually-merged="
@@ -575,9 +582,21 @@ async function copyDetail() {
                   </p>
                 </div>
               </RunRecord>
+              <button
+                v-if="runs.length > recentRunLimit"
+                class="button button-minimal runs-more"
+                type="button"
+                :aria-expanded="showAllRuns"
+                @click="showAllRuns = !showAllRuns"
+              >
+                {{
+                  showAllRuns ? `只看最近 ${recentRunLimit} 条` : `查看全部 ${runs.length} 条运行`
+                }}
+              </button>
             </template>
             <p v-else class="inset quiet small">还没有修复运行。</p>
-          </section>
+          </details>
+          <IssueTimeline :events="detail.data.value.events" />
         </aside>
       </div>
     </template>
@@ -659,6 +678,25 @@ async function copyDetail() {
   margin: 0;
   overflow-wrap: anywhere;
   text-align: end;
+}
+.runs-panel > summary {
+  cursor: pointer;
+  list-style: none;
+}
+.runs-panel > summary::-webkit-details-marker {
+  display: none;
+}
+.runs-panel:not([open]) > summary {
+  border-bottom: 0;
+}
+.runs-panel[open] .runs-chevron {
+  transform: rotate(180deg);
+}
+.runs-more {
+  width: 100%;
+  min-height: 44px;
+  border-top: 1px solid var(--border);
+  border-radius: 0;
 }
 @media (max-width: 1060px) {
   .detail-grid {

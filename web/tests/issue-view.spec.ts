@@ -107,6 +107,41 @@ afterEach(() => {
   vi.restoreAllMocks()
 })
 
+it('时间线紧跟右栏的修复运行，运行默认只列出最近五条，可展开全部再收回', async () => {
+  const runs = [4, 1, 7, 3, 6, 2, 5].map((id) => ({ ...mergeRun('merged'), id }))
+  const view = openIssue([], runs)
+  await flushPromises()
+  const panel = view.get('.detail-aside [data-od-id="issue-runs"]')
+  expect(panel.element.nextElementSibling).toBe(view.get('[data-od-id="issue-timeline"]').element)
+  const titles = () => panel.findAll('.run-title strong').map((title) => title.text())
+  const recent = ['运行 #7', '运行 #6', '运行 #5', '运行 #4', '运行 #3']
+  expect(titles()).toEqual(recent)
+  expect(panel.get('.badge').text()).toBe('7')
+  const toggle = panel.get('button[aria-expanded]')
+  await toggle.trigger('click')
+  expect(titles()).toEqual([...recent, '运行 #2', '运行 #1'])
+  expect(toggle.attributes('aria-expanded')).toBe('true')
+  await toggle.trigger('click')
+  expect(titles()).toEqual(recent)
+})
+
+it('恰好五条运行时可以折叠整块，无需展开更多，时间线保持可见', async () => {
+  const view = openIssue(
+    [],
+    [1, 2, 3, 4, 5].map((id) => ({ ...mergeRun('merged'), id })),
+  )
+  await flushPromises()
+  const panel = view.get('[data-od-id="issue-runs"]')
+  expect(panel.findAll('.run-record')).toHaveLength(5)
+  expect(panel.find('button[aria-expanded]').exists()).toBe(false)
+  const summary = panel.get('summary')
+  expect(panel.element.hasAttribute('open')).toBe(true)
+  await summary.trigger('click')
+  expect(panel.element.hasAttribute('open')).toBe(false)
+  expect(view.get('[data-od-id="issue-timeline"]').isVisible()).toBe(true)
+  await summary.trigger('click')
+  expect(panel.element.hasAttribute('open')).toBe(true)
+})
 it('详情自动跟进待处理、修复中和已修改，随后停止轮询', async () => {
   vi.useFakeTimers()
   const view = openIssue([], [], { bug: { ...bug, status: 'pending' } })
