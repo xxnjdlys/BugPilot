@@ -1466,5 +1466,373 @@ class CleanWorktreesTests(unittest.TestCase):
             self.assertIn("bugpilot/bug-P0001-2", remaining_branches)
 
 
+class CleanupMergedRepairTests(unittest.TestCase):
+    def setUp(self):
+        from bugpilot import db
+
+        base = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        self.base = base
+        self.data_home = base / "data"
+        self.wt_root = base / "worktrees"
+        self.wt_root.mkdir(mode=0o700)
+        self.repo_dir = base / "repo"
+        self.repo_dir.mkdir()
+        git(self.repo_dir, "init", "-q", "-b", "main")
+        (self.repo_dir / "app.txt").write_text("baseline\n", encoding="utf-8")
+        git(self.repo_dir, "add", ".")
+        git(self.repo_dir, "commit", "-qm", "init")
+        self.repo_cfg = {
+            "name": "repo",
+            "path": str(self.repo_dir),
+            "branch": "main",
+        }
+        self.enterContext(
+            patch.dict(
+                os.environ,
+                {
+                    "BUGPILOT_HOME": str(self.data_home),
+                    "BUGPILOT_WORKTREES": str(self.wt_root),
+                },
+            )
+        )
+        os.environ.pop("BUGPILOT_PREVIEW_ID", None)
+        db.setup()
+        with db.connect(write=True) as conn:
+            conn.execute(
+                "INSERT INTO users(id,name,admin,code_hash,code) VALUES(1,'Admin',1,'h','c')"
+            )
+            conn.execute(
+                "INSERT INTO projects(id,name,access,root,repos) VALUES('P0001','Demo','lan',?,?)",
+                (str(self.repo_dir), json.dumps([self.repo_cfg])),
+            )
+
+    def _add_bug(self, number: int, status: str = "closed") -> None:
+        from bugpilot import db
+
+        with db.connect(write=True) as conn:
+            conn.execute(
+                "INSERT INTO bugs(project_id,number,reporter_id,reporter,description,priority,"
+                "module,device,version,steps,expected,status,created_at,updated_at) "
+                "VALUES('P0001',?,1,'Admin','desc',2,'','','','','',?,'2026-01-01','2026-01-01')",
+                (number, status),
+            )
+
+    def _add_worktree_commit(
+        self, round_no: int, filename: str, content: str, *, merge_to_main: bool = False
+    ) -> tuple[str, Path, str]:
+        task = f"bug-P0001-{round_no}"
+        branch = f"bugpilot/{task}"
+        wt_dir = self.wt_root / task / "repo"
+        wt_dir.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        git(self.repo_dir, "worktree", "add", "-q", "-b", branch, str(wt_dir), "main")
+        (wt_dir / filename).write_text(content, encoding="utf-8")
+        git(wt_dir, "add", filename)
+        git(wt_dir, "commit", "-qm", f"fix round {round_no}")
+        oid = git(wt_dir, "rev-parse", "HEAD")
+        if merge_to_main:
+            git(self.repo_dir, "merge", "-q", "--ff-only", branch)
+        return branch, wt_dir.parent, oid
+
+    def _add_run(
+        self,
+        number: int,
+        branch: str,
+        *,
+        stage: str = "finished",
+        result: str = "modified",
+    ) -> int:
+        from bugpilot import db
+
+        with db.connect(write=True) as conn:
+            cur = conn.execute(
+                "INSERT INTO runs(project_id,number,stage,result,started_at,finished_at,heartbeat,branch) "
+                "VALUES('P0001',?,?,?,'2026-01-01',?,0,?)",
+                (
+                    number,
+                    stage,
+                    result,
+                    "" if result in ("running", "waiting") else "2026-01-01",
+                    branch,
+                ),
+            )
+            return int(cur.lastrowid)
+
+    def _branches(self) -> list[str]:
+        return git(
+            self.repo_dir, "for-each-ref", "--format=%(refname:short)", "refs/heads"
+        ).splitlines()
+
+    def test_cleans_merged_branch_and_old_round_worktrees_but_keeps_unmerged_old_branch(
+        self,
+    ):
+        self._add_bug(1, status="closed")
+        self._add_bug(2, status="retest")
+
+        # Round 1 for bug #1: rejected/unmerged historical attempt.
+        br1, wt1, oid1 = self._add_worktree_commit(
+            1, "draft1.txt", "attempt 1\n", merge_to_main=False
+        )
+        self._add_run(1, br1, stage="finished", result="modified")
+
+        # Round 2 for bug #1: accepted and merged into main.
+        br2, wt2, oid2 = self._add_worktree_commit(
+            2, "fix2.txt", "accepted 2\n", merge_to_main=True
+        )
+        self._add_run(1, br2, stage="finished", result="modified")
+        self._add_run(1, br2, stage="merge", result="merged")
+
+        # Round 3 for open bug #2: unrelated unclosed ticket.
+        br3, wt3, _ = self._add_worktree_commit(
+            3, "other.txt", "bug 2\n", merge_to_main=False
+        )
+        self._add_run(2, br3, stage="finished", result="modified")
+
+        res = repair_module.cleanup_merged_repair(
+            "P0001", 1, [br2, br2], [self.repo_cfg]
+        )
+        self.assertEqual(res["ok"], True)
+        self.assertEqual(res["skipped"], False)
+        self.assertEqual(set(res["removed_worktrees"]), {"bug-P0001-1", "bug-P0001-2"})
+        self.assertEqual(res["deleted_branches"], [br2])
+
+        self.assertFalse(wt1.exists())
+        self.assertFalse(wt2.exists())
+        self.assertTrue(wt3.is_dir())
+
+        branches = self._branches()
+        self.assertNotIn(br2, branches)
+        self.assertIn(br1, branches)
+        self.assertEqual(git(self.repo_dir, "rev-parse", br1), oid1)
+        self.assertIn(br3, branches)
+        self.assertEqual(git(self.repo_dir, "rev-parse", "main"), oid2)
+
+        wt_list = git(self.repo_dir, "worktree", "list", "--porcelain")
+        self.assertNotIn("bug-P0001-1", wt_list)
+        self.assertNotIn("bug-P0001-2", wt_list)
+        self.assertIn("bug-P0001-3", wt_list)
+
+    def test_never_deletes_unmerged_branch_even_if_passed_in_branches(self):
+        self._add_bug(1, status="closed")
+        br1, wt1, oid1 = self._add_worktree_commit(
+            1, "unmerged.txt", "not on main\n", merge_to_main=False
+        )
+        self._add_run(1, br1, stage="finished", result="modified")
+
+        res = repair_module.cleanup_merged_repair("P0001", 1, [br1], [self.repo_cfg])
+        self.assertEqual(res["ok"], True)
+        self.assertEqual(res["removed_worktrees"], ["bug-P0001-1"])
+        self.assertEqual(res["deleted_branches"], [])
+        self.assertFalse(wt1.exists())
+        self.assertIn(br1, self._branches())
+        self.assertEqual(git(self.repo_dir, "rev-parse", br1), oid1)
+
+    def test_rejects_symlinks_and_out_of_bounds_paths_without_touching_targets(self):
+        self._add_bug(1, status="closed")
+        victim = self.base / "victim"
+        victim.mkdir()
+        sentinel = victim / "keep.txt"
+        sentinel.write_text("do-not-delete\n", encoding="utf-8")
+
+        # Create a merged branch without a managed worktree first, then plant symlink traps.
+        git(self.repo_dir, "checkout", "-qb", "bugpilot/bug-P0001-1")
+        (self.repo_dir / "fix.txt").write_text("merged\n", encoding="utf-8")
+        git(self.repo_dir, "add", "fix.txt")
+        git(self.repo_dir, "commit", "-qm", "merged fix")
+        git(self.repo_dir, "checkout", "-q", "main")
+        git(self.repo_dir, "merge", "-q", "--ff-only", "bugpilot/bug-P0001-1")
+        self._add_run(1, "bugpilot/bug-P0001-1", stage="merge", result="merged")
+
+        # 1. Symlink worktree task directory -> rejected, victim & branch untouched.
+        sym_task = self.wt_root / "bug-P0001-1"
+        sym_task.symlink_to(victim, target_is_directory=True)
+        with self.assertLogs("bugpilot.repair", level="WARNING"):
+            res1 = repair_module.cleanup_merged_repair(
+                "P0001", 1, ["bugpilot/bug-P0001-1"], [self.repo_cfg]
+            )
+        self.assertEqual(res1["removed_worktrees"], [])
+        self.assertEqual(res1["deleted_branches"], [])
+        self.assertTrue(sym_task.is_symlink())
+        self.assertEqual(sentinel.read_text(encoding="utf-8"), "do-not-delete\n")
+        self.assertIn("bugpilot/bug-P0001-1", self._branches())
+        sym_task.unlink()
+
+        # 2. Real task directory containing a symlink repo subdirectory -> rejected.
+        real_task = self.wt_root / "bug-P0001-1"
+        real_task.mkdir(mode=0o700)
+        (real_task / "repo").symlink_to(victim, target_is_directory=True)
+        with self.assertLogs("bugpilot.repair", level="WARNING"):
+            res2 = repair_module.cleanup_merged_repair(
+                "P0001", 1, ["bugpilot/bug-P0001-1"], [self.repo_cfg]
+            )
+        self.assertEqual(res2["removed_worktrees"], [])
+        self.assertEqual(res2["deleted_branches"], [])
+        self.assertEqual(sentinel.read_text(encoding="utf-8"), "do-not-delete\n")
+        (real_task / "repo").unlink()
+        real_task.rmdir()
+
+        # 3. Out-of-bounds / traversal branch names and cross-project branch -> rejected.
+        other_proj_dir = self.wt_root / "bug-P0002-1"
+        other_proj_dir.mkdir(mode=0o700)
+        (other_proj_dir / "keep.txt").write_text("p2\n", encoding="utf-8")
+        with self.assertLogs("bugpilot.repair", level="WARNING"):
+            res3 = repair_module.cleanup_merged_repair(
+                "P0001",
+                1,
+                ["bugpilot/../victim", "../victim", "bugpilot/bug-P0002-1"],
+                [self.repo_cfg],
+            )
+        self.assertEqual(res3["removed_worktrees"], [])
+        self.assertEqual(res3["deleted_branches"], [])
+        self.assertEqual(sentinel.read_text(encoding="utf-8"), "do-not-delete\n")
+        self.assertTrue((other_proj_dir / "keep.txt").is_file())
+
+        # 4. Symlink worktrees root itself -> rejected immediately.
+        sym_root = self.base / "sym-worktrees"
+        sym_root.symlink_to(victim, target_is_directory=True)
+        with (
+            patch.dict(os.environ, {"BUGPILOT_WORKTREES": str(sym_root)}),
+            self.assertLogs("bugpilot.repair", level="WARNING"),
+        ):
+            res4 = repair_module.cleanup_merged_repair(
+                "P0001", 1, ["bugpilot/bug-P0001-1"], [self.repo_cfg]
+            )
+        self.assertEqual(res4["skipped"], True)
+        self.assertEqual(sentinel.read_text(encoding="utf-8"), "do-not-delete\n")
+        self.assertIn("bugpilot/bug-P0001-1", self._branches())
+
+    def test_refuses_cleanup_when_not_closed_or_active_waiting_or_manual_conflict(self):
+        from bugpilot import db
+
+        self._add_bug(1, status="retest")
+        br1, wt1, oid1 = self._add_worktree_commit(
+            1, "fix.txt", "merged\n", merge_to_main=True
+        )
+        self._add_run(1, br1, stage="finished", result="modified")
+
+        # 1. Bug not closed -> skipped.
+        res_open = repair_module.cleanup_merged_repair(
+            "P0001", 1, [br1], [self.repo_cfg]
+        )
+        self.assertEqual(res_open["skipped"], True)
+        self.assertTrue(wt1.is_dir())
+        self.assertIn(br1, self._branches())
+
+        # Close bug, but add a waiting merge run -> skipped.
+        with db.connect(write=True) as conn:
+            conn.execute(
+                "UPDATE bugs SET status='closed' WHERE project_id='P0001' AND number=1"
+            )
+        wait_id = self._add_run(1, br1, stage="merge", result="waiting")
+        res_wait = repair_module.cleanup_merged_repair(
+            "P0001", 1, [br1], [self.repo_cfg]
+        )
+        self.assertEqual(res_wait["skipped"], True)
+        self.assertTrue(wt1.is_dir())
+        self.assertIn(br1, self._branches())
+
+        # Active running preview/build on that bug -> skipped.
+        with db.connect(write=True) as conn:
+            conn.execute("UPDATE runs SET result='building' WHERE id=?", (wait_id,))
+        res_active = repair_module.cleanup_merged_repair(
+            "P0001", 1, [br1], [self.repo_cfg]
+        )
+        self.assertEqual(res_active["skipped"], True)
+        self.assertTrue(wt1.is_dir())
+
+        # Pending manual conflict merge in merge_repairs -> skipped.
+        with db.connect(write=True) as conn:
+            conn.execute("UPDATE runs SET result='manual' WHERE id=?", (wait_id,))
+            conn.execute(
+                "INSERT INTO merge_repairs(project_id,number,source_id,admin_id,repository,"
+                "target_branch,original_branch,original_fix,base,incoming,incoming_branch,"
+                "paths,conflicts,tree,merge_id) "
+                "VALUES('P0001',1,?,1,'repo','main',?,?,?,?,'bugpilot/bug-P0001-2','[]','[]','t',?)",
+                (wait_id, br1, oid1, oid1, oid1, wait_id),
+            )
+        res_conflict = repair_module.cleanup_merged_repair(
+            "P0001", 1, [br1], [self.repo_cfg]
+        )
+        self.assertEqual(res_conflict["skipped"], True)
+        self.assertTrue(wt1.is_dir())
+
+        # Once conflict merge transitions to 'merged', cleanup succeeds!
+        with db.connect(write=True) as conn:
+            conn.execute("UPDATE runs SET result='merged' WHERE id=?", (wait_id,))
+        res_merged = repair_module.cleanup_merged_repair(
+            "P0001", 1, [br1], [self.repo_cfg]
+        )
+        self.assertEqual(res_merged["skipped"], False)
+        self.assertEqual(res_merged["removed_worktrees"], ["bug-P0001-1"])
+        self.assertEqual(res_merged["deleted_branches"], [br1])
+        self.assertFalse(wt1.exists())
+        self.assertNotIn(br1, self._branches())
+
+    def test_skips_in_preview_copy_and_multi_repo_projects(self):
+        self._add_bug(1, status="closed")
+        br1, wt1, _ = self._add_worktree_commit(
+            1, "fix.txt", "merged\n", merge_to_main=True
+        )
+        self._add_run(1, br1, stage="merge", result="merged")
+
+        with patch.dict(os.environ, {"BUGPILOT_PREVIEW_ID": "preview-9"}):
+            res_preview = repair_module.cleanup_merged_repair(
+                "P0001", 1, [br1], [self.repo_cfg]
+            )
+        self.assertEqual(res_preview["skipped"], True)
+        self.assertTrue(wt1.is_dir())
+        self.assertIn(br1, self._branches())
+
+        second_repo = {**self.repo_cfg, "name": "repo2"}
+        res_multi = repair_module.cleanup_merged_repair(
+            "P0001", 1, [br1], [self.repo_cfg, second_repo]
+        )
+        self.assertEqual(res_multi["skipped"], True)
+        self.assertTrue(wt1.is_dir())
+        self.assertIn(br1, self._branches())
+
+    def test_internal_errors_only_log_warning_and_never_raise(self):
+        import sqlite3
+        from bugpilot import db
+
+        self._add_bug(1, status="closed")
+        br1, wt1, _ = self._add_worktree_commit(
+            1, "fix.txt", "merged\n", merge_to_main=True
+        )
+        self._add_run(1, br1, stage="merge", result="merged")
+
+        with (
+            patch.object(
+                db, "connect", side_effect=sqlite3.OperationalError("db unavailable")
+            ),
+            self.assertLogs("bugpilot.repair", level="WARNING") as cm_db,
+        ):
+            res_db = repair_module.cleanup_merged_repair(
+                "P0001", 1, [br1], [self.repo_cfg]
+            )
+        self.assertEqual(res_db["ok"], False)
+        self.assertEqual(res_db["skipped"], True)
+        self.assertTrue(any("db unavailable" in line for line in cm_db.output))
+        self.assertTrue(wt1.is_dir())
+
+        with (
+            patch.object(
+                repair_module.shutil, "rmtree", side_effect=OSError("perm denied")
+            ),
+            patch.object(
+                repair_module,
+                "_git",
+                side_effect=repair_module.RepairError("git failed"),
+            ),
+            self.assertLogs("bugpilot.repair", level="WARNING") as cm_io,
+        ):
+            res_io = repair_module.cleanup_merged_repair(
+                "P0001", 1, [br1], [self.repo_cfg]
+            )
+        self.assertEqual(res_io["removed_worktrees"], [])
+        self.assertEqual(res_io["deleted_branches"], [])
+        self.assertTrue(any("perm denied" in line for line in cm_io.output))
+        self.assertTrue(any("git failed" in line for line in cm_io.output))
+
+
 if __name__ == "__main__":
     unittest.main()

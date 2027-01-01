@@ -1,9 +1,10 @@
 """Run one BugPilot repair with the Pi Agent; the worktrees, not its word, decide."""
 
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 import io
 import json
+import logging
 import math
 import os
 from pathlib import Path, PurePosixPath
@@ -2220,3 +2221,353 @@ def clean_worktrees(
         "merged_branches": merged_branches,
         "deleted_branches": deleted_branches,
     }
+
+
+_ACTIVE_RUN_RESULTS = frozenset(
+    {"running", "queued", "building", "uploading", "starting", "waiting"}
+)
+
+
+def cleanup_merged_repair(
+    project_id: str,
+    number: int,
+    branches: Sequence[str],
+    repos: Sequence[dict],
+) -> dict[str, object]:
+    """Best-effort post-merge cleanup of managed worktrees and merged repair branches.
+
+    Called outside database write transactions after a single-repository controlled
+    merge (`stage='merge'`, `result='merged'`) has committed. Never raises: any
+    boundary violation or I/O, Git, or database error logs a warning and skips.
+    """
+    logger = logging.getLogger(__name__)
+    removed_worktrees: list[str] = []
+    deleted_branches: list[str] = []
+
+    def _done(*, ok: bool = True, skipped: bool = False) -> dict[str, object]:
+        return {
+            "ok": ok,
+            "skipped": skipped,
+            "removed_worktrees": removed_worktrees,
+            "deleted_branches": deleted_branches,
+        }
+
+    try:
+        if os.getenv("BUGPILOT_PREVIEW_ID"):
+            return _done(skipped=True)
+        if (
+            not isinstance(repos, Sequence)
+            or isinstance(repos, (str, bytes))
+            or len(repos) != 1
+        ):
+            return _done(skipped=True)
+        if (
+            not isinstance(project_id, str)
+            or not project_id
+            or isinstance(number, bool)
+            or not isinstance(number, int)
+            or number <= 0
+        ):
+            return _done(skipped=True)
+        if not isinstance(branches, Sequence) or isinstance(branches, (str, bytes)):
+            return _done(skipped=True)
+
+        repo_cfg = repos[0]
+        if not isinstance(repo_cfg, dict):
+            return _done(skipped=True)
+
+        configured = os.environ.get("BUGPILOT_WORKTREES")
+        root = (
+            Path(
+                configured
+                if configured
+                else str(Path.home() / ".bugpilot" / "worktrees")
+            )
+            .expanduser()
+            .absolute()
+        )
+        if not configured and os.path.lexists(root.parent):
+            parent_st = root.parent.lstat()
+            if stat.S_ISLNK(parent_st.st_mode):
+                logger.warning(
+                    "跳过合入后清理：worktrees 上级目录是符号链接 (%s)", root.parent
+                )
+                return _done(ok=False, skipped=True)
+
+        resolved_root: Path | None = None
+        if os.path.lexists(root):
+            st_root = root.lstat()
+            if (
+                stat.S_ISLNK(st_root.st_mode)
+                or not stat.S_ISDIR(st_root.st_mode)
+                or st_root.st_uid != os.getuid()
+            ):
+                logger.warning(
+                    "跳过合入后清理：worktrees 根目录无效、为符号链接或不属于当前用户 (%s)",
+                    root,
+                )
+                return _done(ok=False, skipped=True)
+            resolved_root = root.resolve(strict=True)
+
+        requested_branches: list[str] = []
+        seen_req: set[str] = set()
+        for raw_br in branches:
+            if not isinstance(raw_br, str):
+                continue
+            br = raw_br.strip()
+            if not br:
+                continue
+            if not _BRANCH.fullmatch(br):
+                logger.warning("跳过不合法或越界的修复分支名：%r", raw_br)
+                continue
+            if br not in seen_req:
+                seen_req.add(br)
+                requested_branches.append(br)
+
+        from . import db
+
+        with db.connect() as conn:
+            bug_row = conn.execute(
+                "SELECT status FROM bugs WHERE project_id=? AND number=?",
+                (project_id, number),
+            ).fetchone()
+            if not bug_row or str(bug_row["status"]) != "closed":
+                return _done(skipped=True)
+
+            active_for_bug = conn.execute(
+                "SELECT 1 FROM runs WHERE project_id=? AND number=? "
+                "AND result IN ('running','queued','building','uploading','starting','waiting') "
+                "LIMIT 1",
+                (project_id, number),
+            ).fetchone()
+            if active_for_bug is not None:
+                return _done(skipped=True)
+
+            manual_conflict = conn.execute(
+                "SELECT 1 FROM merge_repairs c JOIN runs m ON m.id=c.merge_id "
+                "WHERE c.project_id=? AND c.number=? AND m.result='manual' LIMIT 1",
+                (project_id, number),
+            ).fetchone()
+            if manual_conflict is not None:
+                return _done(skipped=True)
+
+            history_branches: list[str] = []
+            seen_hist: set[str] = set()
+            for row in conn.execute(
+                "SELECT DISTINCT branch FROM runs WHERE project_id=? AND number=? AND branch!=''",
+                (project_id, number),
+            ):
+                br = str(row["branch"]).strip()
+                if _BRANCH.fullmatch(br) and br not in seen_hist:
+                    seen_hist.add(br)
+                    history_branches.append(br)
+
+            candidate_branches = list(
+                dict.fromkeys([*requested_branches, *history_branches])
+            )
+            safe_branches: set[str] = set()
+            for br in candidate_branches:
+                rows = conn.execute(
+                    "SELECT project_id, number, result FROM runs WHERE branch=?",
+                    (br,),
+                ).fetchall()
+                if any(str(r["result"]) in _ACTIVE_RUN_RESULTS for r in rows):
+                    continue
+                linked_other_unsafe = False
+                for r in rows:
+                    r_pid = str(r["project_id"])
+                    r_num = None if r["number"] is None else int(r["number"])
+                    if r_num is None or (r_pid, r_num) == (project_id, number):
+                        continue
+                    other_bug = conn.execute(
+                        "SELECT status FROM bugs WHERE project_id=? AND number=?",
+                        (r_pid, r_num),
+                    ).fetchone()
+                    if not other_bug or str(other_bug["status"]) != "closed":
+                        linked_other_unsafe = True
+                        break
+                    other_active = conn.execute(
+                        "SELECT 1 FROM runs WHERE project_id=? AND number=? "
+                        "AND result IN ('running','queued','building','uploading','starting','waiting') "
+                        "LIMIT 1",
+                        (r_pid, r_num),
+                    ).fetchone()
+                    if other_active is not None:
+                        linked_other_unsafe = True
+                        break
+                    other_conflict = conn.execute(
+                        "SELECT 1 FROM merge_repairs c JOIN runs m ON m.id=c.merge_id "
+                        "WHERE c.project_id=? AND c.number=? AND m.result='manual' LIMIT 1",
+                        (r_pid, r_num),
+                    ).fetchone()
+                    if other_conflict is not None:
+                        linked_other_unsafe = True
+                        break
+                if not linked_other_unsafe:
+                    safe_branches.add(br)
+
+        if resolved_root is not None:
+            for br in candidate_branches:
+                if br not in safe_branches:
+                    continue
+                task_name = br.removeprefix(BRANCH_PREFIX)
+                m_task = _TASK_DIR_RE.fullmatch(task_name)
+                if m_task is None or m_task.group(1) != project_id:
+                    logger.warning(
+                        "跳过非当前项目受管命名格式的工作树：%s (project=%s)",
+                        task_name,
+                        project_id,
+                    )
+                    continue
+                target_dir = resolved_root / task_name
+                if not os.path.lexists(target_dir):
+                    continue
+                try:
+                    st_target = target_dir.lstat()
+                    if (
+                        stat.S_ISLNK(st_target.st_mode)
+                        or not stat.S_ISDIR(st_target.st_mode)
+                        or st_target.st_uid != os.getuid()
+                    ):
+                        logger.warning(
+                            "拒绝删除非受管目录或符号链接工作树：%s", target_dir
+                        )
+                        continue
+                    resolved_target = target_dir.resolve(strict=True)
+                    if (
+                        not resolved_target.is_relative_to(resolved_root)
+                        or resolved_target == resolved_root
+                    ):
+                        logger.warning(
+                            "拒绝删除越出 worktrees 根目录的工作树：%s", target_dir
+                        )
+                        continue
+                    unsafe_child = False
+                    with os.scandir(resolved_target) as it:
+                        for entry in it:
+                            st_child = entry.stat(follow_symlinks=False)
+                            if (
+                                stat.S_ISLNK(st_child.st_mode)
+                                or st_child.st_uid != os.getuid()
+                            ):
+                                unsafe_child = True
+                                break
+                    if unsafe_child:
+                        logger.warning(
+                            "拒绝删除含顶层符号链接或非当前用户子项的工作树：%s",
+                            target_dir,
+                        )
+                        continue
+                    shutil.rmtree(resolved_target)
+                    removed_worktrees.append(task_name)
+                except OSError as exc:
+                    logger.warning("删除隔离工作树目录失败 (%s): %s", target_dir, exc)
+
+        raw_repo_path = repo_cfg.get("path")
+        raw_main_br = repo_cfg.get("branch")
+        main_br = raw_main_br.strip() if isinstance(raw_main_br, str) else ""
+        if not isinstance(raw_repo_path, str) or not raw_repo_path.strip():
+            logger.warning("跳过仓库工作树修剪与分支清理：仓库路径为空")
+            return _done()
+
+        reg_repo = Path(raw_repo_path)
+        if not os.path.lexists(reg_repo):
+            logger.warning(
+                "跳过仓库工作树修剪与分支清理：仓库路径不存在 (%s)", reg_repo
+            )
+            return _done()
+        repo_st = reg_repo.lstat()
+        if stat.S_ISLNK(repo_st.st_mode) or not stat.S_ISDIR(repo_st.st_mode):
+            logger.warning(
+                "跳过仓库工作树修剪与分支清理：仓库路径不是真实目录 (%s)", reg_repo
+            )
+            return _done()
+        r_path = reg_repo.resolve(strict=True)
+        git_dir = r_path / ".git"
+        if not os.path.lexists(git_dir):
+            logger.warning("跳过仓库工作树修剪与分支清理：缺少 .git 目录 (%s)", r_path)
+            return _done()
+        git_st = git_dir.lstat()
+        if stat.S_ISLNK(git_st.st_mode) or not stat.S_ISDIR(git_st.st_mode):
+            logger.warning(
+                "跳过仓库工作树修剪与分支清理：.git 不是真实目录 (%s)", r_path
+            )
+            return _done()
+
+        with tempfile.TemporaryDirectory(prefix="bugpilot-merge-clean-") as tmp_git:
+            git_home = Path(tmp_git).resolve()
+            try:
+                _git(r_path, git_home, "worktree", "prune")
+            except RepairError as exc:
+                logger.warning(
+                    "执行 git worktree prune 失败 (%s): %s", r_path.name, exc
+                )
+
+            if (
+                not main_br
+                or main_br.startswith("-")
+                or main_br.startswith("refs/heads/")
+            ):
+                return _done()
+
+            for br in requested_branches:
+                if br not in safe_branches:
+                    continue
+                task_name = br.removeprefix(BRANCH_PREFIX)
+                m_task = _TASK_DIR_RE.fullmatch(task_name)
+                if m_task is not None and m_task.group(1) != project_id:
+                    continue
+                if resolved_root is not None:
+                    wt_dir = resolved_root / task_name
+                    if wt_dir.exists() or wt_dir.is_symlink():
+                        continue
+                try:
+                    ref_exists = subprocess.run(
+                        [
+                            _GIT,
+                            "-c",
+                            "core.hooksPath=/dev/null",
+                            "-C",
+                            str(r_path),
+                            "show-ref",
+                            "--verify",
+                            "--quiet",
+                            f"refs/heads/{br}",
+                        ],
+                        env=_git_env(git_home),
+                        stdin=subprocess.DEVNULL,
+                        capture_output=True,
+                        timeout=10,
+                        check=False,
+                    )
+                    if ref_exists.returncode != 0:
+                        continue
+                    anc = subprocess.run(
+                        [
+                            _GIT,
+                            "-c",
+                            "core.hooksPath=/dev/null",
+                            "-C",
+                            str(r_path),
+                            "merge-base",
+                            "--is-ancestor",
+                            f"refs/heads/{br}",
+                            f"refs/heads/{main_br}",
+                        ],
+                        env=_git_env(git_home),
+                        stdin=subprocess.DEVNULL,
+                        capture_output=True,
+                        timeout=10,
+                        check=False,
+                    )
+                    if anc.returncode != 0:
+                        continue
+                    _git(r_path, git_home, "branch", "-d", "--", br)
+                    deleted_branches.append(br)
+                except (OSError, RepairError, subprocess.SubprocessError) as exc:
+                    logger.warning("删除已合入分支 %s 失败: %s", br, exc)
+
+        return _done()
+    except Exception as exc:
+        logger.warning("合入后自动清理异常（%s #%s）: %s", project_id, number, exc)
+        return _done(ok=False, skipped=True)

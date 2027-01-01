@@ -1,5 +1,6 @@
 import fcntl
 import json
+import logging
 import os
 import re
 import sqlite3
@@ -15,6 +16,7 @@ from typing import Literal
 from pydantic import BaseModel, ConfigDict, model_validator
 
 from . import agents, db, domain, guides, mergeback, notify, preview, schedule
+from . import repair as _repair
 from .isolation import BRANCH_PREFIX
 from .models import MergeConflict, RepairRisk, RiskMatch
 from .previews import android, ios, static, wechat
@@ -923,6 +925,8 @@ def _execute_merge(job: dict) -> dict:
     failure = "other"
     refresh = None
     pid, number = job["project_id"], job["number"]
+    item: dict | None = None
+    state: dict | None = None
     try:
         with db.connect() as conn:
             item, fix = _authorized_target(conn, job)
@@ -1038,6 +1042,20 @@ def _execute_merge(job: dict) -> dict:
                 merge_notify = 0
         else:
             merge_notify = 0
+    if updated and result == "merged" and item is not None:
+        branches = [job["branch"]]
+        orig_branch = state.get("original_branch") if state else ""
+        if orig_branch and orig_branch not in branches:
+            branches.append(orig_branch)
+        try:
+            _repair.cleanup_merged_repair(pid, number, branches, [item])
+        except Exception:
+            logging.getLogger(__name__).warning(
+                "合入后自动清理隔离工作树或分支失败（%s #%s）",
+                pid,
+                number,
+                exc_info=True,
+            )
     if merge_notify:
         notify.wake()
     return {

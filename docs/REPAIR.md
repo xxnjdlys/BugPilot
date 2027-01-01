@@ -14,7 +14,7 @@ Worker 在选择模型前检查提单和最近 15 条评论、重新排队说明
 
 ## 工作树与本地提交
 
-- **基线与目录**：原仓库使用登记的主分支（本地基线）：默认依次取 `develop`、`master`、`main`，否则取 `git branch` 顺序首个本地分支（`bugpilot` 与 `bugpilot/*` 不参与，不看检出分支；若存在同名 `bugpilot` 分支则预检阻塞并提示重命名）；管理员可在「项目设置」改选（`projects.main_branch`，空串表示默认），多仓库项目的每个仓库都必须有该分支。工作树位于 `~/.bugpilot/worktrees/<task>/<repo>`（测试可设 `BUGPILOT_WORKTREES`），`~/.bugpilot` 与 `worktrees` 须为当前用户独占真实目录（0700、拒绝符号链接）。多仓库须在同级物理父目录下且目录名不冲突，保留 `../<repo>` 相对访问。每次新建 `bugpilot/...` 分支与任务目录，不复用或删除既有工作树（仅当 `worktree add` 尚未检出任何内容且任务目录为空时回收空壳目录）；早期 `codex/bug-*` 分支保持原样，不迁移、不删除，合入回写亦不识别。
+- **基线与目录**：原仓库使用登记的主分支（本地基线）：默认依次取 `develop`、`master`、`main`，否则取 `git branch` 顺序首个本地分支（`bugpilot` 与 `bugpilot/*` 不参与，不看检出分支；若存在同名 `bugpilot` 分支则预检阻塞并提示重命名）；管理员可在「项目设置」改选（`projects.main_branch`，空串表示默认），多仓库项目的每个仓库都必须有该分支。工作树位于 `~/.bugpilot/worktrees/<task>/<repo>`（测试可设 `BUGPILOT_WORKTREES`），`~/.bugpilot` 与 `worktrees` 须为当前用户独占真实目录（0700、拒绝符号链接）。多仓库须在同级物理父目录下且目录名不冲突，保留 `../<repo>` 相对访问。修复阶段每次新建 `bugpilot/...` 分支与任务目录，不复用或删除既有工作树（仅当 `worktree add` 尚未检出任何内容且任务目录为空时回收空壳目录；受控合入成功后的自动回收见下文[单仓库合并规则与 Worker 恢复](#单仓库合并规则与-worker-恢复)）；早期 `codex/bug-*` 分支保持原样，不迁移、不删除，合入回写亦不识别。
 - **Git 安全限制**：拒绝符号链接、子模块、共享对象路径、禁止的 Git 本机配置及 macOS 路径折叠冲突。原 checkout、index 和现有分支不变（Git 仅在原 `.git` 中写入工作树、专用引用与必要对象）；禁用 hooks、外部传输、自动维护和签名，不执行推送、合并、部署或发布。
 - **统一 Agent 路径与依赖写时复制预热**：所有仓库走同一条 Agent 路径，登记里的 `checks`（含旧版 `verify="checks"`）不再执行也不传给 Agent，提示词指导 Agent 在前 1–2 轮合并并行只读检索（`grep`/`find`/`read`）、按改动范围匹配最小充分验证命令。工作树检出后，`repair._preseed_worktree_dependencies()` 在 macOS APFS 上对基线与原工作区 `package.json` 及锁文件字节完全一致且无越界符号链接的根目录与常见子目录 `node_modules`，执行写时复制（`cp -cR`）并在提示词载荷 `preseeded_node_modules` 中标记，让 Agent 直接复用而跳过耗时的全量 `npm ci`；同时按 `pubspec.lock` SHA-256 校验克隆宿主 `~/.pub-cache/hosted` 包、按 `gradle-wrapper.properties` 克隆已就绪的 Gradle Wrapper 分发包至 `~/.bugpilot/cache`。
 - **规范来源**。`bugpilot guide show` 与隔离修复按仓库根到 `guide_dir` 的顺序检查主分支跟踪的 `AGENTS.override.md`、`AGENTS.md`、`CLAUDE.md`、`.github/copilot-instructions.md` 及已登记的规范。跳过空白、超过 32 KiB、二进制、非 UTF-8 和含疑似凭据的文件。没有可用仓库规范时才回退到本机托管规范，托管内容也须有效且不超过 6,000 字符。仅工作区里有的文件无法参与修复。
@@ -126,9 +126,10 @@ retest ──提报人二次弹窗确认 close──▶ 项目开关已开且已
 2. 基线已包含修复则幂等返回当前 tip；未漂移时等价 fast-forward。
 3. 已漂移时要求当前基线为领取基线后代，以 `git merge-tree --write-tree -z <tip> <fix>` 预检。冲突、历史倒退或异常转 `manual`。无冲突则用 `commit-tree` 生成双父提交（依次为当前 tip 与原修复 OID），保留原修复提交在基线历史中。
 4. 基线在原仓库检出时先做 `read-tree --dry-run` 只读预检：仅未暂存普通文本草稿阻塞且临时三方合并无冲突时记 `waiting`（不触碰工作区/暂存区/stash）；其他不安全情形转 `manual`。实际应用使用 `merge --ff-only --no-overwrite-ignore`；未检出时以带旧值的 `update-ref` 原子更新；在其他 worktree 检出则转人工。
-5. Git 使用 `_git_env`（忽略用户/系统配置，禁用 hooks/签名/维护/外部传输）；提交消息为 `Merge <修复分支> into <基线> (<项目> #<Bug>)`。只更新本地基线，不推送、不部署、不删除修复分支或原 worktree。
+5. Git 使用 `_git_env`（忽略用户/系统配置，禁用 hooks/签名/维护/外部传输）；提交消息为 `Merge <修复分支> into <基线> (<项目> #<Bug>)`。合入写入本身只更新本地基线，不推送、不部署（落库成功后的受管工作树与已合入分支自动回收见第 8 条）。
 6. **执行与恢复**：本地基线合并走独立 `merge.lock` 与 `runs.serial_merge`（与 AI 修复的 `worker.lock` / `runs.serial_worker` 解耦，关闭确认后由 `bugpilot run --drain-merges` 立即执行，定时扫描也在 `worker.lock` 之前无阻塞消费合并队列），合入任务之间仍严格全局串行。新排队任务先执行，`waiting` 任务每次唤醒最多重试一次，持续阻塞不重复写时间线。每次执行及最终写入 Git 前重新核对授权、问题关闭状态、修复和验收记录、仓库目录身份及目标分支。收回提报人的项目权限会使其确认的合入授权失效，重新授权不恢复。已经过最后核对并开始执行的 Git 写入无法撤回。证据不足、心跳过期或目标变化时转人工。升级时缺少授权的历史排队和等待任务也转人工，不解析展示文案。
 7. **停止等待**。等待期间不得变更目标仓库和主分支。管理员可在问题详情按合入运行编号取消等待，保留修复分支、草稿和关闭状态。停用自动合入会撤销尚在排队或等待的成员授权，重新开启不恢复，管理员逐单明确授权不受影响。成员合入已开始执行时，须待该次结束再停用。
+8. **合入后自动清理与保留边界**。单仓受控合入本地主分支成功（`stage='merge'`、`result='merged'`）的写事务提交后、数据库锁外，Worker 调用 `repair.cleanup_merged_repair` 自动回收该已关闭问题的受管隔离工作树（含本次合入分支、冲突修复涉及的原修复分支与候选分支，以及该问题无活跃运行的其他旧轮次受管工作树；严格核验 `worktrees` 根与目标目录归当前用户所有、非符号链接且解析路径严格位于根下）并在隔离 `HOME` 下执行 `git worktree prune`；随后实时查库复核问题仍为 `closed`、无任何活跃或 `waiting` 运行及未决人工冲突修复、对应工作树已移除且 `git merge-base --is-ancestor` 通过后，仅对本次已合入的 `bugpilot/*` 分支以 `git branch -d` 安全删除（绝不用 `-D`；任何清理异常仅记录日志，绝不回滚合入结果或影响 `merge.done` 事件与通知）；`runs.commits` 仍完整保留提交哈希供追溯与回退。未合入主分支（含同一问题多轮重修中未合入的旧轮次 `bugpilot/*` 分支）、等待中（`waiting`）、转人工（`manual`）、多仓库项目、未关闭问题以及预览副本（`BUGPILOT_PREVIEW_ID`）的工作树与分支均保留不自动清理；历史残留工作树与手工合并后的 `bugpilot/*` 分支继续由 `bugpilot clean [--branches]`（`repair.clean_worktrees`）兜底清理。
 
 问题列表和详情页会核对已关闭问题的合入状态，项目暂停时也会检查。对单仓库的唯一修复提交，若本地登记的基线历史已包含该提交，且没有成功、排队中或执行中的自动合入记录，页面显示「已手动合入」。运行记录和工作台「最近运行」同步标记最新一次待人工确认的合入，展开运行记录仍可查看原冲突原因。识别只读 Git，不改变运行记录、等待队列或原授权。压缩合并或挑选提交后若不保留原提交，页面不会根据相似的文件内容推断已合入。
 
@@ -139,7 +140,7 @@ retest ──提报人二次弹窗确认 close──▶ 项目开关已开且已
 3. **隔离执行。** Worker 领取时重做预检，在新的受管工作树中展开 Git 的合并结果。冲突任务的 Agent 可以编辑文件和自测，Git 元数据只读。先解决冲突，只有自测发现关联问题时才可补改原修复范围内的必要文件。补改时验证记录前两项以「首次失败：」「补改原因：」开头，最后一项以「自测通过：」开头。依赖缺失、超时或复验失败转人工。Worker 分别核对 Agent 相对预合并结果的改动和最终相对基线的改动，复用原有敏感文件和凭据检查。自测仍标明「未经独立验证」。
 4. **重新验收。** Worker 在临时修复分支创建唯一候选，父提交依次为本轮基线和原修复（后续同步时为上一轮候选）。网页、微信、Android、iOS 沿用各自授权和监听路径，按第一父提交计算差异。新预览就绪或管理员发布绑定候选的测试版本后，原提报人才能确认或打回。打回保留反馈、停止各端预览，重新排队。关闭时仍按项目自动合入设置执行，提报人是管理员时需显式选择合入。
 5. **基线变化。** 确认及合入时核对实际提交历史。原修复、冲突和关联文件中任一路径有新改动，即使后来还原，也须重新复测。能干净合并时排队生成新候选，无需再次调用模型。再有冲突时停止，符合条件的可由管理员重新发起。只有无关文件变化且预检通过时可以沿用本次验收。
-6. **两次写入。** 在合入队列内先快进原修复分支，再将验收结果按上节规则合入本地基线。若原分支已检出，只能更新归属可验证、干净且未进行其他 Git 操作的受管工作树。分别记录原分支实际更新和预期基线提交。中断后仅在两者都与记录一致时补记成功。部分完成时保留原分支进度，保护待核查工作树，不强行回退或重复写入。
+6. **两次写入。** 在合入队列内先快进原修复分支，再将验收结果按上节规则合入本地基线。若原分支已检出，只能更新归属可验证、干净且未进行其他 Git 操作的受管工作树。分别记录原分支实际更新和预期基线提交。中断后仅在两者都与记录一致时补记成功。部分完成时保留原分支进度，保护待核查工作树，不强行回退或重复写入；两者均完成并落库 `merged` 后，按上节第 8 条一并回收候选分支与原修复分支的受管工作树及已合入分支。
 
 ## 可重复检查
 
@@ -151,8 +152,8 @@ PYTHONDONTWRITEBYTECODE=1 PYTHONPATH=src .venv/bin/python -m unittest discover -
 
 - `tests/test_pi_agent.py`：用真实 Pi、随包守卫扩展和模拟 OpenAI 兼容服务验证工具报告、无全局 AGENTS.md、简体中文与提交主题约束、路径越界及链接拦截、活动日志最小化、Seatbelt 沙箱与环境白名单、4 种浏览器启动拦截、`NODE_PATH`/`PLAYWRIGHT_BROWSERS_PATH`、自定义 agent 目录隔离、超时与进程组清理、401 与无报告分类。
 - `tests/pi_stub.py`：提供 Pi 替身，供 `test_agents_api.py`、`test_worker.py`、`test_cli.py` 与浏览器验收隔离运行，不触碰真实 `~/.pi/agent`。
-- `tests/test_agent_isolation.py` 与 `tests/test_repair.py`：验证 `bash_profile`/`bash_env` 边界、本机保留端口、受保护清单、凭据扫描与多仓规范预算、沙箱内自提交折叠与提交主题清洗回退。
+- `tests/test_agent_isolation.py` 与 `tests/test_repair.py`：验证 `bash_profile`/`bash_env` 边界、本机保留端口、受保护清单、凭据扫描与多仓规范预算、沙箱内自提交折叠与提交主题清洗回退，以及合入后受管工作树与已合入分支自动回收边界。
 - `tests/test_apk.py`：发布复测附安装包——上传校验（替身工具带探针，证明沙箱内读不到被拒目录）、随发布入库、被拒、替换与移除、关闭打回的清理、下载鉴权与 Range、二维码内容、删除项目、校验期间不阻塞其他请求，以及 `bugpilot android set/show/remove`。
 - `tests/test_android_preview.py`：Android 隔离构建的执行器。构建命令是替身脚本，在真实 Seatbelt 沙箱里产出替身安装包（不真的执行 npm ci、Gradle 或联网）——就绪、下载与通知，依赖、Flutter `pubspec.lock` SHA-256/包源与 Gradle 控制面拒绝，按工程声明选择 JDK，产物与登记不符或不是恰好一个，挂回被忽略路径（真实临时 Git 仓库），步骤标记，依赖安装三次重试与超时，构建中停止、替换与关闭打回的清理，单轮超时，崩溃恢复与目录清理，执行器锁与唤醒，三种网络规则，命令行配方登记，安装脚本的忙碌检测与停服等待，以及修复完成后的自动入队钩子。
 - `tests/test_ipa.py` 与 `tests/test_ios_preview.py`：iOS 安装包断网校验与无线 OTA 分发（ZIP 穿越与越界符号链接拒绝、替身探针证明断网沙箱读不到数据库与业务仓库、App Store 与过期描述文件拒绝、单次发布同时附 APK + IPA 并按端独立撤回、5 分钟局域网 HTTPS OTA 令牌签发、`manifest.plist` 与 `Range` 拉取、回环 HTTP 与外网 `409` 拦截、`bugpilot ios set/show/remove`），以及 `ios-worker` 隔离构建执行器（就绪、控制面改动拒绝、构建中停止与清理、三端微信 + Android + iOS 并存互不干扰）。
-- `tests/test_mergeback.py`、`tests/test_preview.py`、`tests/test_preview_flow.py`、`tests/test_static_preview.py`、`tests/test_wechat_preview.py`、`tests/test_build_preview.py` 与 `tests/test_release_merge.py`：覆盖 fast-forward、无冲突漂移合并、冲突、草稿 `waiting` 自动重试、多仓库/无绑定转人工、主分支改选与旧库迁移、Web/静态/微信预览隔离与生命周期、微信与 Android 按端并存（任一端就绪即可关闭、停掉一端不影响另一端、只登记微信的界面不变）、预览副本禁合入与禁 hooks。真实模型与真实构建闭环属独立验收项。
+- `tests/test_mergeback.py`、`tests/test_preview.py`、`tests/test_preview_flow.py`、`tests/test_static_preview.py`、`tests/test_wechat_preview.py`、`tests/test_build_preview.py` 与 `tests/test_release_merge.py`：覆盖 fast-forward、无冲突漂移合并、冲突、草稿 `waiting` 自动重试、多仓库/无绑定转人工、合入成功后工作树与已合入分支自动清理及未合入旧分支保留、主分支改选与旧库迁移、Web/静态/微信预览隔离与生命周期、微信与 Android 按端并存（任一端就绪即可关闭、停掉一端不影响另一端、只登记微信的界面不变）、预览副本禁合入与禁 hooks。真实模型与真实构建闭环属独立验收项。

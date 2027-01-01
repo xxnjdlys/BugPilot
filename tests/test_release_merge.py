@@ -122,6 +122,96 @@ class ReleaseMergeTest(unittest.TestCase):
             if event["kind"] == "merge"
         ]
 
+    def use_fresh_bug(self, description="合入后自动清理测试"):
+        submitted = self.member.post(
+            "/api/projects/P0001/bugs", json={"description": description}
+        )
+        self.assertEqual(submitted.status_code, 200, submitted.text)
+        self.number = submitted.json()["number"]
+        self.transition = f"/api/projects/P0001/bugs/{self.number}/transition"
+        self.detail = f"/api/projects/P0001/bugs/{self.number}"
+        return self.number
+
+    def managed_repair(self, path, content, *, round, base="main"):
+        """Leave one repair commit inside the managed BUGPILOT_WORKTREES directory."""
+        branch = f"bugpilot/bug-P0001-{round}"
+        task_dir = self.root / "worktrees" / f"bug-P0001-{round}"
+        work = task_dir / self.repo.name
+        task_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+        self.git(self.repo, "worktree", "add", "-q", "-b", branch, str(work), base)
+        (work / path).write_text(content)
+        self.git(work, "add", path)
+        self.git(work, "commit", "-qm", "Fix BugPilot ticket")
+        fix = self.git(work, "rev-parse", "HEAD")
+        with db.connect(write=True) as conn:
+            conn.execute(
+                "UPDATE projects SET round=max(round, ?) WHERE id='P0001'", (round,)
+            )
+        self.record(branch, [f"{self.repo.name}: {fix}"])
+        return fix, branch, task_dir
+
+    def branch_exists(self, branch):
+        return (
+            self.git(
+                self.repo,
+                "for-each-ref",
+                "--format=%(refname:short)",
+                f"refs/heads/{branch}",
+            )
+            == branch
+        )
+
+    def worktree_paths(self):
+        return [
+            line.removeprefix("worktree ")
+            for line in self.git(
+                self.repo, "worktree", "list", "--porcelain"
+            ).splitlines()
+            if line.startswith("worktree ")
+        ]
+
+    def recorded_commits(self):
+        with db.connect() as conn:
+            rows = conn.execute(
+                "SELECT commits FROM runs WHERE project_id='P0001' AND number=? "
+                "AND commits!='[]' ORDER BY id",
+                (self.number,),
+            ).fetchall()
+        return [json.loads(row["commits"]) for row in rows]
+
+    def written_repair_oid(self):
+        with db.connect() as conn:
+            row = conn.execute(
+                "SELECT written FROM merge_repairs WHERE project_id='P0001' AND number=?",
+                (self.number,),
+            ).fetchone()
+        return row["written"] if row else ""
+
+    def assert_cleaned(self, *, branches, tasks):
+        listed = self.worktree_paths()
+        for task in tasks:
+            task_dir = self.root / "worktrees" / task
+            self.assertFalse(task_dir.exists(), f"{task_dir} should be removed")
+            self.assertFalse(
+                any(
+                    path == str(task_dir / self.repo.name)
+                    or path.startswith(f"{task_dir}/")
+                    for path in listed
+                ),
+                f"{task} still registered in git worktree list: {listed}",
+            )
+        for branch in branches:
+            self.assertFalse(
+                self.branch_exists(branch), f"{branch} should be deleted after merge"
+            )
+
+    def assert_preserved(self, *, branch, fix, task_dir):
+        work = (task_dir / self.repo.name).resolve()
+        self.assertTrue(work.is_dir(), f"{work} should be preserved")
+        self.assertIn(str(work), self.worktree_paths())
+        self.assertTrue(self.branch_exists(branch), f"{branch} should be preserved")
+        self.assertEqual(self.git(self.repo, "rev-parse", branch), fix)
+
     original = "bugpilot/bug-P0001-2"
     combined = "先合入的功能 + 满 2000 字禁止翻页\n\n中间行\n\n页尾\n"
 
@@ -361,6 +451,7 @@ class ReleaseMergeTest(unittest.TestCase):
 
     def test_conflict_repair_retests_then_advances_original_and_baseline(self):
         oid = self.candidate()
+        candidate_branch = self.member.get(self.detail).json()["preview"]["branch"]
         self.assertEqual(
             self.client.post(self.transition, json=self.decision()).status_code, 403
         )
@@ -370,8 +461,16 @@ class ReleaseMergeTest(unittest.TestCase):
         self.confirm()
         [result] = worker.drain_merges()
         self.assertEqual(result["result"], "merged", result)
-        for branch in ("main", self.original):
-            self.assertEqual(self.git(self.repo, "rev-parse", branch), oid)
+        self.assertEqual(self.git(self.repo, "rev-parse", "main"), oid)
+        self.git(self.repo, "merge-base", "--is-ancestor", self.fix, "main")
+        self.assertEqual(self.written_repair_oid(), oid)
+        commits = self.recorded_commits()
+        self.assertIn([f"client: {self.fix}"], commits)
+        self.assertIn([f"client: {oid}"], commits)
+        self.assert_cleaned(
+            branches=[self.original, candidate_branch],
+            tasks=["bug-P0001-2", "bug-P0001-3"],
+        )
         self.assertEqual((self.repo / "letter.txt").read_text(), self.combined)
         self.assertEqual((self.repo / "pagination.py").read_text(), self.draft)
         self.assertTrue(
@@ -476,11 +575,22 @@ class ReleaseMergeTest(unittest.TestCase):
         )
         self.assertEqual(self.git(self.repo, "rev-parse", self.original), self.fix)
         self.release("已同步")
+        candidate_branch = self.member.get(self.detail).json()["preview"]["branch"]
         self.assertEqual(self.member.post(self.transition, json=old).status_code, 409)
         self.confirm()
         [merged] = worker.drain_merges()
         self.assertEqual(merged["result"], "merged", merged)
-        self.assertEqual(self.git(self.repo, "rev-parse", self.original), new_oid)
+        self.assertEqual(self.git(self.repo, "rev-parse", "main"), new_oid)
+        self.git(self.repo, "merge-base", "--is-ancestor", self.fix, "main")
+        self.assertEqual(self.written_repair_oid(), new_oid)
+        commits = self.recorded_commits()
+        self.assertIn([f"client: {self.fix}"], commits)
+        self.assertIn([f"client: {oid}"], commits)
+        self.assertIn([f"client: {new_oid}"], commits)
+        self.assert_cleaned(
+            branches=[self.original, candidate_branch],
+            tasks=["bug-P0001-2", "bug-P0001-3", "bug-P0001-4"],
+        )
         self.assertEqual(
             (self.repo / "letter.txt").read_text(),
             self.combined.replace("页尾", "更新页尾"),
@@ -502,6 +612,7 @@ class ReleaseMergeTest(unittest.TestCase):
 
     def test_conflict_repair_unrelated_drift_keeps_acceptance(self):
         oid = self.candidate()
+        candidate_branch = self.member.get(self.detail).json()["preview"]["branch"]
         tip = self.advance("elsewhere.txt", "无关更新")
         self.confirm()
         [result] = worker.drain_merges()
@@ -509,7 +620,15 @@ class ReleaseMergeTest(unittest.TestCase):
         self.assertEqual(
             self.git(self.repo, "show", "-s", "--format=%P", "main"), f"{tip} {oid}"
         )
-        self.assertEqual(self.git(self.repo, "rev-parse", self.original), oid)
+        self.git(self.repo, "merge-base", "--is-ancestor", self.fix, "main")
+        self.assertEqual(self.written_repair_oid(), oid)
+        commits = self.recorded_commits()
+        self.assertIn([f"client: {self.fix}"], commits)
+        self.assertIn([f"client: {oid}"], commits)
+        self.assert_cleaned(
+            branches=[self.original, candidate_branch],
+            tasks=["bug-P0001-2", "bug-P0001-3"],
+        )
 
     def test_conflict_repair_new_conflict_requires_most_recent_admin_decision(self):
         self.candidate()
@@ -542,15 +661,22 @@ class ReleaseMergeTest(unittest.TestCase):
         self.combined = "又有新变动 + " + self.combined
         new = self.resolve()
         self.assertEqual(new["result"], "modified", new)
+        new_oid = new["commits"][0].split(": ")[1]
         self.release("再次解决冲突")
+        candidate_branch = self.member.get(self.detail).json()["preview"]["branch"]
         self.confirm()
         [merged] = worker.drain_merges()
         self.assertEqual(merged["result"], "merged", merged)
-        self.assertEqual(
-            self.git(self.repo, "rev-parse", self.original),
-            self.git(self.repo, "rev-parse", "main"),
+        self.assertEqual(self.git(self.repo, "rev-parse", "main"), new_oid)
+        self.git(self.repo, "merge-base", "--is-ancestor", self.fix, "main")
+        self.assertEqual(self.written_repair_oid(), new_oid)
+        commits = self.recorded_commits()
+        self.assertIn([f"client: {self.fix}"], commits)
+        self.assertIn([f"client: {new_oid}"], commits)
+        self.assert_cleaned(
+            branches=[self.original, candidate_branch],
+            tasks=["bug-P0001-2", "bug-P0001-3", "bug-P0001-4"],
         )
-        self.git(self.repo, "merge-base", "--is-ancestor", self.fix, self.original)
 
     def test_conflict_repair_moved_candidate_cannot_close(self):
         self.candidate()
@@ -1464,6 +1590,260 @@ class ReleaseMergeTest(unittest.TestCase):
         claimed = worker.claim()
         self.assertIsNotNone(claimed)
         self.assertEqual(claimed["ticket"]["number"], other)
+
+    def test_merged_fast_forward_cleans_managed_worktree_and_branch_keeping_commits(
+        self,
+    ):
+        self.use_fresh_bug("单仓快进合入后自动清理受管工作树与分支")
+        fix, branch, task_dir = self.managed_repair(
+            "ff_clean.txt", "fast-forward fix\n", round=2
+        )
+        self.assert_preserved(branch=branch, fix=fix, task_dir=task_dir)
+        self.enable()
+        self.release()
+        self.close().assert_called_once()
+        [result] = worker.drain_merges(wait=False)
+        self.assertEqual(result["result"], "merged", result)
+        self.assertEqual(self.git(self.repo, "rev-parse", "main"), fix)
+        self.assertEqual((self.repo / "ff_clean.txt").read_text(), "fast-forward fix\n")
+        self.assert_cleaned(branches=[branch], tasks=["bug-P0001-2"])
+        commits = self.recorded_commits()
+        self.assertIn([f"{self.repo.name}: {fix}"], commits)
+        self.assertIn([fix], commits)
+        self.assertEqual(self.git(self.repo, "cat-file", "-t", fix), "commit")
+
+    def test_merged_three_way_drift_cleans_managed_worktree_and_branch_keeping_commits(
+        self,
+    ):
+        self.use_fresh_bug("单仓主分支漂移三方合并后自动清理受管工作树与分支")
+        fix, branch, task_dir = self.managed_repair(
+            "drift_clean.txt", "three-way fix\n", round=2
+        )
+        self.assert_preserved(branch=branch, fix=fix, task_dir=task_dir)
+        self.enable()
+        self.release()
+        moved = self.advance("other_module.txt", "concurrent baseline commit\n")
+        self.close().assert_called_once()
+        [result] = worker.drain_merges(wait=False)
+        self.assertEqual(result["result"], "merged", result)
+        tip = self.git(self.repo, "rev-parse", "main")
+        self.assertNotEqual(tip, fix)
+        self.assertEqual(
+            self.git(self.repo, "show", "-s", "--format=%P", tip).split(),
+            [moved, fix],
+        )
+        self.git(self.repo, "merge-base", "--is-ancestor", fix, "main")
+        self.assert_cleaned(branches=[branch], tasks=["bug-P0001-2"])
+        commits = self.recorded_commits()
+        self.assertIn([f"{self.repo.name}: {fix}"], commits)
+        self.assertIn([fix], commits)
+
+    def test_waiting_draft_preserves_managed_worktree_and_branch_until_merged(self):
+        path = self.repo / "draft_wait.txt"
+        base = "第一段修复前\n\n第二段\n\n第三段\n\n第四段草稿前\n"
+        path.write_text(base)
+        self.git(self.repo, "add", "draft_wait.txt")
+        self.git(self.repo, "commit", "-qm", "Seed draft_wait")
+        tip = self.git(self.repo, "rev-parse", "main")
+        self.use_fresh_bug("本地未暂存草稿等待合入期间保留工作树与分支")
+        fix, branch, task_dir = self.managed_repair(
+            "draft_wait.txt", base.replace("第一段修复前", "第一段已修复"), round=2
+        )
+        draft = base.replace("第四段草稿前", "第四段开发者草稿")
+        path.write_text(draft)
+        self.enable()
+        self.release()
+        self.close().assert_called_once()
+        [waiting] = worker.drain_merges(wait=False)
+        self.assertEqual(waiting["result"], "waiting", waiting)
+        self.assertEqual(self.git(self.repo, "rev-parse", "main"), tip)
+        self.assert_preserved(branch=branch, fix=fix, task_dir=task_dir)
+
+        self.git(self.repo, "add", "draft_wait.txt")
+        self.git(self.repo, "commit", "-qm", "Commit local draft")
+        [merged] = worker.drain_merges(wait=False)
+        self.assertEqual(merged["result"], "merged", merged)
+        self.git(self.repo, "merge-base", "--is-ancestor", fix, "main")
+        self.assert_cleaned(branches=[branch], tasks=["bug-P0001-2"])
+
+    def test_manual_merges_preserve_managed_worktree_and_branch(self):
+        self.enable()
+
+        # 1. 内容冲突导致 manual：保留受管工作树与修复分支
+        conflict_file = self.repo / "conflict_keep.txt"
+        conflict_file.write_text("原始行\n")
+        self.git(self.repo, "add", "conflict_keep.txt")
+        self.git(self.repo, "commit", "-qm", "Seed conflict_keep")
+        self.use_fresh_bug("内容冲突转人工保留受管工作树与分支")
+        fix_conflict, br_conflict, dir_conflict = self.managed_repair(
+            "conflict_keep.txt", "修复改动行\n", round=2
+        )
+        self.advance("conflict_keep.txt", "基线冲突改动行\n")
+        self.release("1.5.0-rc.1")
+        self.close().assert_called_once()
+        [res_conflict] = worker.drain_merges(wait=False)
+        self.assertEqual(res_conflict["result"], "manual", res_conflict)
+        self.assert_preserved(
+            branch=br_conflict, fix=fix_conflict, task_dir=dir_conflict
+        )
+
+        # 2. _apply 异常导致 manual：保留受管工作树与修复分支
+        self.use_fresh_bug("底层写入异常转人工保留受管工作树与分支")
+        fix_err, br_err, dir_err = self.managed_repair(
+            "apply_err.txt", "apply failure fix\n", round=3
+        )
+        self.release("1.5.0-rc.2")
+        self.close().assert_called_once()
+        with patch("bugpilot.mergeback._apply", side_effect=OSError("disk blocked")):
+            [res_err] = worker.drain_merges(wait=False)
+        self.assertEqual(res_err["result"], "manual", res_err)
+        self.assert_preserved(branch=br_err, fix=fix_err, task_dir=dir_err)
+
+        # 3. 提报人撤权导致 manual：保留受管工作树与修复分支
+        self.use_fresh_bug("成员撤权转人工保留受管工作树与分支")
+        fix_rev, br_rev, dir_rev = self.managed_repair(
+            "revoked_keep.txt", "revoked fix\n", round=4
+        )
+        self.release("1.5.0-rc.3")
+        self.close().assert_called_once()
+        uid = self.member.get("/api/me").json()["id"]
+        self.assertEqual(
+            self.client.delete(f"/api/team/members/{uid}").status_code, 200
+        )
+        [res_rev] = worker.drain_merges(wait=False)
+        self.assertEqual(res_rev["result"], "manual", res_rev)
+        self.assertIn("授权", res_rev["error"])
+        self.assert_preserved(branch=br_rev, fix=fix_rev, task_dir=dir_rev)
+
+    def test_multi_round_repairs_clean_old_worktrees_and_merged_branch_but_keep_unmerged_branch(
+        self,
+    ):
+        self.use_fresh_bug(
+            "多轮重修后清理最新已合入分支与该单旧工作树但保留未合入旧分支"
+        )
+        fix_old, br_old, dir_old = self.managed_repair(
+            "abandoned_round.txt", "unmerged first attempt\n", round=2
+        )
+        fix_final, br_final, dir_final = self.managed_repair(
+            "accepted_round.txt", "accepted second attempt\n", round=3
+        )
+        self.assert_preserved(branch=br_old, fix=fix_old, task_dir=dir_old)
+        self.assert_preserved(branch=br_final, fix=fix_final, task_dir=dir_final)
+
+        self.enable()
+        self.release("2.0.0-beta.1")
+        self.close().assert_called_once()
+        [result] = worker.drain_merges(wait=False)
+        self.assertEqual(result["result"], "merged", result)
+        self.assertEqual(self.git(self.repo, "rev-parse", "main"), fix_final)
+        self.assertFalse((self.repo / "abandoned_round.txt").exists())
+
+        # 最新已合入分支与该已关闭问题的全部受管工作树均被清理，但未合入的旧轮次分支完整保留
+        self.assert_cleaned(branches=[br_final], tasks=["bug-P0001-2", "bug-P0001-3"])
+        self.assertTrue(self.branch_exists(br_old))
+        self.assertEqual(self.git(self.repo, "rev-parse", br_old), fix_old)
+        commits = self.recorded_commits()
+        self.assertIn([f"{self.repo.name}: {fix_old}"], commits)
+        self.assertIn([f"{self.repo.name}: {fix_final}"], commits)
+
+    def test_symlink_worktree_and_cleanup_errors_never_escape_or_rollback_merge_done(
+        self,
+    ):
+        from bugpilot import notify
+
+        self.enterContext(patch.object(notify, "drain"))
+        self.enterContext(patch.object(notify, "wake"))
+        with db.connect(write=True) as conn:
+            notify.set_enabled(conn, True)
+            admin_id = conn.execute("SELECT id FROM users WHERE admin=1").fetchone()[0]
+            conn.execute(
+                "INSERT OR REPLACE INTO user_wecom(user_id, wecom_userid, wecom_name) "
+                "VALUES(?,?,?)",
+                (admin_id, "woar_admin_001", "管理员"),
+            )
+            conn.execute("DELETE FROM notifications")
+        self.enable()
+
+        # 1. 符号链接指向越界目录：拒绝越界删除，且不影响合入成功与 merge.done
+        outside = self.root / "outside-protected"
+        outside.mkdir()
+        sentinel = outside / "keep.txt"
+        sentinel.write_text("precious data\n")
+        outside_old = self.root / "outside-old-round"
+        outside_old.mkdir()
+        old_sentinel = outside_old / "keep_old.txt"
+        old_sentinel.write_text("precious old data\n")
+
+        self.use_fresh_bug("符号链接越界工作树拒绝删除且不回滚合入")
+        self.record("bugpilot/bug-P0001-2", [f"{self.repo.name}: {'0' * 40}"])
+        tmp_wt = self.root / "tmp-detached-wt"
+        br_sym = "bugpilot/bug-P0001-3"
+        self.git(self.repo, "worktree", "add", "-q", "-b", br_sym, str(tmp_wt), "main")
+        (tmp_wt / "sym_ok.txt").write_text("merged safely\n")
+        self.git(tmp_wt, "add", "sym_ok.txt")
+        self.git(tmp_wt, "commit", "-qm", "Fix with symlinked task dir")
+        fix_sym = self.git(tmp_wt, "rev-parse", "HEAD")
+        self.git(self.repo, "worktree", "remove", "--force", str(tmp_wt))
+        self.record(br_sym, [f"{self.repo.name}: {fix_sym}"])
+
+        wt_root = self.root / "worktrees"
+        wt_root.mkdir(mode=0o700, parents=True, exist_ok=True)
+        (wt_root / "bug-P0001-2").symlink_to(outside_old)
+        (wt_root / "bug-P0001-3").symlink_to(outside)
+
+        self.release("1.6.0-rc.1")
+        self.close().assert_called_once()
+        with patch.object(notify, "drain"), patch.object(notify, "wake") as wake:
+            [res_sym] = worker.drain_merges(wait=False)
+        self.assertEqual(res_sym["result"], "merged", res_sym)
+        self.assertEqual(self.git(self.repo, "rev-parse", "main"), fix_sym)
+        self.assertTrue(outside.is_dir())
+        self.assertEqual(sentinel.read_text(), "precious data\n")
+        self.assertTrue(outside_old.is_dir())
+        self.assertEqual(old_sentinel.read_text(), "precious old data\n")
+        self.assertEqual(self.merges()[-1]["result"], "merged")
+        self.assertTrue(any("修复已合入" in text for text in self.events()))
+        wake.assert_called_once()
+
+        # 2. 清理阶段抛出 OSError：容错记录日志，绝不回滚 merged 结果或丢失 merge.done
+        import shutil as _shutil
+
+        orig_rmtree = _shutil.rmtree
+        self.use_fresh_bug("清理异常不回滚已合入结果与通知事件")
+        fix_err, br_err, dir_err = self.managed_repair(
+            "cleanup_err_ok.txt", "merged despite cleanup failure\n", round=4
+        )
+        blocked_target = dir_err.resolve()
+
+        def fail_on_worktree(target, *args, **kwargs):
+            if os.path.abspath(target) == str(blocked_target):
+                raise OSError("rmtree denied")
+            return orig_rmtree(target, *args, **kwargs)
+
+        self.release("1.6.0-rc.2")
+        self.close().assert_called_once()
+        with (
+            patch("bugpilot.repair.shutil.rmtree", side_effect=fail_on_worktree),
+            patch.object(notify, "drain"),
+            patch.object(notify, "wake") as wake_err,
+        ):
+            [res_err] = worker.drain_merges(wait=False)
+        self.assertEqual(res_err["result"], "merged", res_err)
+        self.assertEqual(self.git(self.repo, "rev-parse", "main"), fix_err)
+        self.assertEqual(self.merges()[-1]["result"], "merged")
+        self.assertTrue(any("修复已合入" in text for text in self.events()))
+        wake_err.assert_called_once()
+        self.assertTrue((dir_err / self.repo.name).is_dir())
+        self.assertTrue(self.branch_exists(br_err))
+
+        with db.connect() as conn:
+            done_events = [
+                row["event"]
+                for row in conn.execute(
+                    "SELECT event FROM notifications WHERE event='merge.done' ORDER BY id"
+                ).fetchall()
+            ]
+        self.assertEqual(done_events, ["merge.done", "merge.done"])
 
 
 class AutoMergeMigrationTest(unittest.TestCase):
