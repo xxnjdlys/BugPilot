@@ -76,6 +76,49 @@ describe('问题列表', () => {
     expect(view.findAll('.issue-row')).toHaveLength(3)
   })
 
+  it('仅在已修改问题的提报人后显示预览与构建提示，保留主状态徽章', async () => {
+    const modified = { ...bug, status: 'modified' as const }
+    vi.spyOn(api, 'GET').mockResolvedValue({
+      response: new Response(),
+      data: page([
+        { ...modified, number: 21, preview_hint: { state: 'failed', channel: 'wechat', count: 1 } },
+        {
+          ...modified,
+          number: 22,
+          preview_hint: { state: 'building', channel: 'android', count: 1 },
+        },
+        { ...modified, number: 23, preview_hint: { state: 'queued', channel: 'ios', count: 1 } },
+        {
+          ...modified,
+          number: 24,
+          preview_hint: { state: 'failed', channel: 'multi', count: 2 },
+        },
+        { ...modified, number: 25 },
+        {
+          ...bug,
+          status: 'retest',
+          number: 26,
+          preview_hint: { state: 'failed', channel: 'preview', count: 1 },
+        },
+      ]),
+    })
+    const { mountList } = await listContext(`/p/${project.id}`)
+    const view = mountList(project)
+    await flushPromises()
+    expect(view.findAll('.issue-meta').map((meta) => meta.text())).toEqual([
+      reporter.name + '微信预览失败',
+      reporter.name + 'Android 构建中',
+      reporter.name + 'iOS 排队构建',
+      reporter.name + '2 端预览失败',
+      reporter.name,
+      reporter.name,
+    ])
+    expect(view.findAll('.issue-reporter + .issue-preview-hint svg')).toHaveLength(4)
+    expect(view.findAll('.issue-preview-hint.is-building')).toHaveLength(1)
+    expect(view.findAll('.issue-preview-hint.is-queued')).toHaveLength(1)
+    expect(view.findAll('.badge-modified')).toHaveLength(5)
+  })
+
   it('同时按编号、状态、优先级与成员筛选，并能重置', async () => {
     vi.spyOn(api, 'GET').mockResolvedValue({
       response: new Response(),

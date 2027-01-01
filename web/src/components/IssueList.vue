@@ -1,10 +1,10 @@
 <script setup lang="ts">
 import { shallowRef, watch } from 'vue'
-import { AlertTriangle, ChevronRight, Clock, GitMerge } from 'lucide-vue-next'
+import { AlertTriangle, ChevronRight, Clock, GitMerge, Hammer } from 'lucide-vue-next'
 import { RouterLink } from 'vue-router'
 import type { LocationQueryRaw } from 'vue-router'
 import type { BugListItem } from '../api'
-import { dateText, issueTitle, priorityLabels } from '../presentation'
+import { dateText, issueTitle, previewHintLabel, priorityLabels } from '../presentation'
 import StatusBadge from './StatusBadge.vue'
 
 const props = defineProps<{
@@ -78,6 +78,31 @@ watch(
                 class="issue-merge is-waiting"
               >
                 <Clock :size="13" aria-hidden="true" />等待合入
+              </span>
+              <span
+                v-else-if="issue.status === 'modified' && issue.preview_hint"
+                class="issue-preview-hint"
+                :class="{
+                  'is-queued': issue.preview_hint.state === 'queued',
+                  'is-building':
+                    issue.preview_hint.state === 'starting' ||
+                    issue.preview_hint.state === 'building' ||
+                    issue.preview_hint.state === 'uploading',
+                }"
+              >
+                <AlertTriangle
+                  v-if="issue.preview_hint.state === 'failed'"
+                  :size="13"
+                  aria-hidden="true"
+                />
+                <Clock
+                  v-else-if="issue.preview_hint.state === 'queued'"
+                  :size="13"
+                  aria-hidden="true"
+                />
+                <Hammer v-else :size="13" aria-hidden="true" />{{
+                  previewHintLabel(issue.preview_hint)
+                }}
               </span>
               <b v-if="projectNames" class="issue-project">{{
                 projectNames.get(issue.project_id)
@@ -162,30 +187,37 @@ watch(
   color: var(--dim);
   font-weight: 400;
 }
-.issue-merge {
+.issue-merge,
+.issue-preview-hint {
   display: inline-flex;
   align-items: center;
   flex: none;
   color: var(--red-ink);
   font-weight: 700;
 }
-.issue-merge svg {
+.issue-merge svg,
+.issue-preview-hint svg {
   margin-right: 3px;
 }
-.issue-merge.is-waiting {
+.issue-merge.is-waiting,
+.issue-preview-hint.is-queued {
   color: var(--amber-ink);
 }
 .issue-merge.is-merged {
   color: var(--good);
+}
+.issue-preview-hint.is-building {
+  color: var(--blue-ink);
 }
 .issue-project {
   flex-shrink: 3;
   min-width: 3.5em;
   color: var(--ink);
 }
-/* 留不下项目名时，避免在合入提示后只露出分隔点。 */
+/* 留不下项目名时，避免在状态提示后只露出分隔点。 */
 @container (width < 13em) {
-  .issue-merge + .issue-project {
+  .issue-merge + .issue-project,
+  .issue-preview-hint + .issue-project {
     display: none;
   }
 }

@@ -1415,6 +1415,7 @@ export interface components {
             module: string;
             /** Number */
             number: number;
+            preview_hint?: components["schemas"]["PreviewHint"] | null;
             /**
              * Priority
              * @enum {integer}
@@ -2258,6 +2259,24 @@ export interface components {
              * @default
              */
             url?: string;
+        };
+        /** PreviewHint */
+        PreviewHint: {
+            /**
+             * Channel
+             * @enum {string}
+             */
+            channel: "preview" | "wechat" | "android" | "ios" | "multi";
+            /**
+             * Count
+             * @default 1
+             */
+            count?: number;
+            /**
+             * State
+             * @enum {string}
+             */
+            state: "failed" | "queued" | "starting" | "building" | "uploading";
         };
         /** ProfileUpdate */
         ProfileUpdate: {

@@ -14,7 +14,16 @@ from fastapi import HTTPException
 from pydantic import Field, TypeAdapter
 
 from . import db, mergeback, preview, repair
-from .models import Bug, BugListItem, BugPage, MergeHint, Run, RunPage, StatusFilter
+from .models import (
+    Bug,
+    BugListItem,
+    BugPage,
+    MergeHint,
+    PreviewHint,
+    Run,
+    RunPage,
+    StatusFilter,
+)
 from .previews import shared
 
 if TYPE_CHECKING:
@@ -139,6 +148,105 @@ def _merge_hints(
     return hints
 
 
+def preview_hints(
+    conn: sqlite3.Connection, visible: Sequence[Bug]
+) -> dict[tuple[str, int], PreviewHint]:
+    """Derive current-round preview/build display state for visible modified bugs."""
+    modified = [
+        (bug.project_id, bug.number) for bug in visible if bug.status == "modified"
+    ]
+    if not modified:
+        return {}
+    # 先定位本轮最新修复提交，再按各预览端取该轮之后的最新一次运行，最后按结果筛选，
+    # 避免旧轮次修复或重试前的历史失败在列表中重新冒出。
+    rows = conn.execute(
+        f"""
+        WITH requested(project_id, number) AS (
+            VALUES {",".join("(?,?)" for _ in modified)}
+        ), latest_fix AS (
+            SELECT project_id, number,
+                   max(id) FILTER (WHERE result='modified') AS fix_id
+            FROM runs
+            WHERE (project_id, number) IN (SELECT project_id, number FROM requested)
+              AND result='modified'
+            GROUP BY project_id, number
+        ), valid_fix AS (
+            SELECT l.project_id, l.number, l.fix_id, f.commits,
+                   c.source_id AS conflict_source_id, c.run_id AS conflict_run_id,
+                   c.candidate
+            FROM latest_fix l
+            JOIN runs f ON f.id=l.fix_id
+            LEFT JOIN merge_repairs c USING (project_id, number)
+        ), latest_channel AS (
+            SELECT r.project_id, r.number,
+                   CASE
+                       WHEN r.stage='build' THEN b.platform
+                       ELSE r.stage
+                   END AS channel,
+                   max(r.id) AS run_id
+            FROM valid_fix vf
+            JOIN runs r ON r.project_id=vf.project_id AND r.number=vf.number
+            LEFT JOIN build_runs b ON b.run_id=r.id
+            WHERE r.id > vf.fix_id
+              AND (
+                  r.stage IN ('preview', 'wechat')
+                  OR (r.stage='build' AND b.platform IN ('android', 'ios'))
+              )
+            GROUP BY r.project_id, r.number, channel
+        )
+        SELECT lc.project_id, lc.number, lc.channel, r.result,
+               vf.fix_id, vf.commits, vf.conflict_source_id, vf.conflict_run_id, vf.candidate
+        FROM latest_channel lc
+        JOIN valid_fix vf USING (project_id, number)
+        JOIN runs r ON r.id=lc.run_id
+        WHERE r.result IN ('failed', 'queued', 'starting', 'building', 'uploading')
+        ORDER BY lc.project_id, lc.number, lc.run_id DESC
+        """,
+        [value for key in modified for value in key],
+    )
+    hints: dict[tuple[str, int], PreviewHint] = {}
+    for key, group in groupby(rows, key=lambda r: (r["project_id"], r["number"])):
+        entries = []
+        for row in group:
+            if row["conflict_source_id"] is not None and (
+                row["fix_id"] != row["conflict_run_id"]
+                or not row["candidate"]
+                or shared.repair_fix(row) != row["candidate"]
+            ):
+                continue
+            entries.append((row["channel"], row["result"]))
+        if not entries:
+            continue
+        failed = [channel for channel, state in entries if state == "failed"]
+        if failed:
+            hints[key] = (
+                PreviewHint(state="failed", channel=failed[0])
+                if len(failed) == 1
+                else PreviewHint(state="failed", channel="multi", count=len(failed))
+            )
+            continue
+        active = [
+            (channel, state)
+            for channel, state in entries
+            if state in ("uploading", "building", "starting")
+        ]
+        if active:
+            hints[key] = (
+                PreviewHint(state=active[0][1], channel=active[0][0])
+                if len(active) == 1
+                else PreviewHint(state="building", channel="multi", count=len(active))
+            )
+            continue
+        queued = [channel for channel, state in entries if state == "queued"]
+        if queued:
+            hints[key] = (
+                PreviewHint(state="queued", channel=queued[0])
+                if len(queued) == 1
+                else PreviewHint(state="queued", channel="multi", count=len(queued))
+            )
+    return hints
+
+
 def bugs(
     ctx: Context,
     *,
@@ -194,8 +302,11 @@ def bugs(
     ).fetchall()
     items = [BugListItem.model_validate(dict(row)) for row in rows[:limit]]
     hints = merge_hints(ctx.conn, items)
+    p_hints = preview_hints(ctx.conn, items)
     for item in items:
-        item.merge_hint = hints.get((item.project_id, item.number))
+        key = (item.project_id, item.number)
+        item.merge_hint = hints.get(key)
+        item.preview_hint = p_hints.get(key)
     next_cursor = ""
     if len(rows) > limit:
         last = items[-1]

@@ -427,10 +427,21 @@ class Bug(Submission):
 
 
 MergeHint = Literal["manual", "waiting", "manually_merged"]
+PreviewHintState = Literal["failed", "queued", "starting", "building", "uploading"]
+PreviewHintChannel = Literal["preview", "wechat", "android", "ios", "multi"]
+
+
+class PreviewHint(BaseModel):
+    state: PreviewHintState
+    channel: PreviewHintChannel
+    count: int = Field(default=1, ge=1)
 
 
 class BugListItem(Bug):
     merge_hint: MergeHint | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
+    preview_hint: PreviewHint | None = Field(
         default=None, exclude_if=lambda value: value is None
     )
 

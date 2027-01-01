@@ -1,4 +1,14 @@
-import type { Bug, BuildPreview, Preview, Project, RepairRisk, Run, Transition, User } from './api'
+import type {
+  Bug,
+  BuildPreview,
+  Preview,
+  PreviewHint,
+  Project,
+  RepairRisk,
+  Run,
+  Transition,
+  User,
+} from './api'
 import {
   isBuilding,
   isLegacyWechat,
@@ -145,6 +155,35 @@ export const stageLabels: Record<string, string> = {
 export function runStatus(run: Run) {
   if (run.merge_hint === 'manually_merged') return '已手动合入'
   return resultLabels[run.result] ?? (run.result || '无结果')
+}
+
+export function previewHintLabel(hint: PreviewHint): string {
+  const count = hint.count && hint.count > 1 ? hint.count : 2
+  if (hint.state === 'failed') {
+    if (hint.channel === 'wechat') return '微信预览失败'
+    if (hint.channel === 'android') return 'Android 构建失败'
+    if (hint.channel === 'ios') return 'iOS 构建失败'
+    if (hint.channel === 'preview') return '预览启动失败'
+    return `${count} 端预览失败`
+  }
+  if (hint.state === 'queued') {
+    if (hint.channel === 'wechat') return '微信排队出码'
+    if (hint.channel === 'android') return 'Android 排队构建'
+    if (hint.channel === 'ios') return 'iOS 排队构建'
+    if (hint.channel === 'preview') return '排队启动预览'
+    return `${count} 端排队构建`
+  }
+  if (hint.state === 'uploading') {
+    return hint.channel === 'wechat' ? '微信出码中' : '预览出码中'
+  }
+  if (hint.state === 'starting') {
+    return hint.channel === 'preview' ? '预览启动中' : '正在启动预览'
+  }
+  if (hint.channel === 'wechat') return '微信构建中'
+  if (hint.channel === 'android') return 'Android 构建中'
+  if (hint.channel === 'ios') return 'iOS 构建中'
+  if (hint.channel === 'preview') return '预览构建中'
+  return `${count} 端构建中`
 }
 // 构建运行按端命名：Android 与 iOS 各有自己的预览，看不出端时退回通用叫法。
 export function runStageLabel(run: Run) {

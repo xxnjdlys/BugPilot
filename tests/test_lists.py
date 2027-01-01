@@ -168,6 +168,109 @@ class ListTest(unittest.TestCase):
                 self.assertEqual((page["total"], page["available"]), (1, 2))
                 self.assertEqual(page["bugs"][0].get("merge_hint"), hint)
 
+    def test_preview_hint_tracks_latest_current_round_runs_per_channel(self):
+        with db.connect(write=True) as conn:
+            conn.execute("UPDATE bugs SET status='modified' WHERE number=2")
+            conn.execute(
+                "UPDATE bugs SET status='modified' WHERE project_id='B' AND number=1"
+            )
+            conn.executemany(
+                "INSERT INTO runs(project_id,number,stage,result,started_at,heartbeat,branch)"
+                " VALUES(?,?,'finished','modified','2026-01-02',0,'bugpilot/bug-1-1')",
+                [("A", 2), ("B", 2), ("B", 1), ("A", 1)],
+            )
+        # 尚未触发预览运行的已修改问题不返回 preview_hint
+        self.assertNotIn(
+            "preview_hint",
+            self.page(self.admin, project_id="A", status="modified")["bugs"][0],
+        )
+        with db.connect(write=True) as conn:
+            # A#2: 微信预览失败；A#1 已关闭，即使有失败预览也不应返回
+            conn.executemany(
+                "INSERT INTO runs(project_id,number,stage,result,started_at,heartbeat,branch)"
+                " VALUES(?,?,?,?, '2026-01-02',0,'bugpilot/bug-1-1')",
+                [
+                    ("A", 2, "wechat", "failed"),
+                    ("A", 1, "wechat", "failed"),
+                    # B#2: Android 失败 + iOS 构建中 → 失败优先
+                    ("B", 2, "build", "failed"),
+                    ("B", 2, "build", "building"),
+                    # B#1: 隔离/静态预览启动中 + 微信排队中 → 进行中优先于排队
+                    ("B", 1, "preview", "starting"),
+                    ("B", 1, "wechat", "queued"),
+                ],
+            )
+            b2_builds = [
+                row["id"]
+                for row in conn.execute(
+                    "SELECT id FROM runs WHERE project_id='B' AND number=2 AND stage='build' ORDER BY id"
+                )
+            ]
+            conn.executemany(
+                "INSERT INTO build_runs(run_id,platform,origin) VALUES(?,?,'auto')",
+                [(b2_builds[0], "android"), (b2_builds[1], "ios")],
+            )
+        page = self.page(self.admin)
+        self.assertEqual(
+            [
+                (b["project_id"], b["number"], b.get("preview_hint"))
+                for b in page["bugs"]
+            ],
+            [
+                ("A", 2, {"state": "failed", "channel": "wechat", "count": 1}),
+                ("B", 2, {"state": "failed", "channel": "android", "count": 1}),
+                ("A", 1, None),
+                ("B", 1, {"state": "starting", "channel": "preview", "count": 1}),
+            ],
+        )
+        # 成员只看到项目 A 的结果
+        self.assertEqual(self.page(self.member)["bugs"], page["bugs"][::2])
+        # B#2 的 iOS 也失败后，聚合为多端失败
+        with db.connect(write=True) as conn:
+            conn.execute("UPDATE runs SET result='failed' WHERE id=?", (b2_builds[1],))
+        b2 = self.page(self.admin, project_id="B", q="#2")["bugs"][0]
+        self.assertEqual(
+            b2.get("preview_hint"),
+            {"state": "failed", "channel": "multi", "count": 2},
+        )
+
+    def test_preview_hint_ignores_previous_repair_round_and_superseded_failure(self):
+        with db.connect(write=True) as conn:
+            conn.execute(
+                "UPDATE bugs SET status='modified' WHERE project_id='A' AND number=2"
+            )
+            conn.executemany(
+                "INSERT INTO runs(project_id,number,stage,result,started_at,heartbeat,branch)"
+                " VALUES('A',2,?,?,'2026-01-02',0,'bugpilot/bug-2-1')",
+                [("finished", "modified"), ("wechat", "failed"), ("wechat", "queued")],
+            )
+        for result, expected in (
+            ("queued", {"state": "queued", "channel": "wechat", "count": 1}),
+            ("building", {"state": "building", "channel": "wechat", "count": 1}),
+            ("uploading", {"state": "uploading", "channel": "wechat", "count": 1}),
+            ("stopped", None),
+            ("ready", None),
+            ("failed", {"state": "failed", "channel": "wechat", "count": 1}),
+        ):
+            with self.subTest(result=result):
+                with db.connect(write=True) as conn:
+                    conn.execute(
+                        "UPDATE runs SET result=? WHERE id=(SELECT max(id) FROM runs)",
+                        (result,),
+                    )
+                bug = self.page(self.member, project_id="A", status="modified")["bugs"][
+                    0
+                ]
+                self.assertEqual(bug.get("preview_hint"), expected)
+        # 新一轮修复产出提交后，上一轮的微信失败不应再污染当前已修改状态
+        with db.connect(write=True) as conn:
+            conn.execute(
+                "INSERT INTO runs(project_id,number,stage,result,started_at,heartbeat,branch)"
+                " VALUES('A',2,'finished','modified','2026-01-03',0,'bugpilot/bug-2-2')"
+            )
+        bug = self.page(self.member, project_id="A", status="modified")["bugs"][0]
+        self.assertNotIn("preview_hint", bug)
+
     def test_manual_merge_check_only_reads_visible_page_once_per_project(self):
         first, second = "a" * 40, "b" * 40
         with db.connect(write=True) as conn:
