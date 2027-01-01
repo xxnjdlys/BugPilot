@@ -25,7 +25,11 @@ if TYPE_CHECKING:
 
 
 def project(
-    conn: sqlite3.Connection, row: sqlite3.Row, *, admin: bool = True
+    conn: sqlite3.Connection,
+    row: sqlite3.Row,
+    *,
+    admin: bool = True,
+    prefetched: dict | None = None,
 ) -> Project:
     repos = [Repo.model_validate(r) for r in json.loads(row["repos"])]
     agent_mode = any(r.verify == "agent" for r in repos)
@@ -39,14 +43,20 @@ def project(
         unverified = (
             ["此项目由 Agent 自行验证，BugPilot 不做独立验证"] if agent_mode else []
         )
-    counts = dict(
-        conn.execute(
-            "SELECT status,count(*) FROM bugs WHERE project_id=? GROUP BY status",
-            (row["id"],),
+    if prefetched is not None:
+        counts = dict(prefetched["counts"].get(row["id"], {}))
+        cf = prefetched["cloud"] if row["access"] == "both" else None
+        lan_base = prefetched["lan_url"]
+    else:
+        counts = dict(
+            conn.execute(
+                "SELECT status,count(*) FROM bugs WHERE project_id=? GROUP BY status",
+                (row["id"],),
+            )
         )
-    )
-    cf = db.cloud(conn) if row["access"] == "both" else None
-    local = f"{db.lan_url()}/p/{row['id']}" if admin or not cf else ""
+        cf = db.cloud(conn) if row["access"] == "both" else None
+        lan_base = db.lan_url() if (admin or not cf) else ""
+    local = f"{lan_base}/p/{row['id']}" if (admin or not cf) else ""
     wechat = None
     android = None
     ios = None
@@ -67,10 +77,13 @@ def project(
     wecom_chat_name = ""
     notify_events: list[str] | None = None
     if admin:
-        pn = conn.execute(
-            "SELECT wecom_chatid, wecom_chat_name, notify_events FROM project_notify WHERE project_id=?",
-            (row["id"],),
-        ).fetchone()
+        if prefetched is not None:
+            pn = prefetched["notify"].get(row["id"])
+        else:
+            pn = conn.execute(
+                "SELECT wecom_chatid, wecom_chat_name, notify_events FROM project_notify WHERE project_id=?",
+                (row["id"],),
+            ).fetchone()
         if pn:
             wecom_chatid = pn["wecom_chatid"]
             wecom_chat_name = pn["wecom_chat_name"]
@@ -106,7 +119,38 @@ def project(
 
 
 def list_projects(ctx: Context) -> list[Project]:
-    return [project(ctx.conn, r, admin=ctx.user.admin) for r in ctx.visible()]
+    rows = list(ctx.visible())
+    if not rows:
+        return []
+    ids = [r["id"] for r in rows]
+    marks = ",".join("?" for _ in ids)
+    counts_by_pid: dict[str, dict[str, int]] = {}
+    for pid, status, cnt in ctx.conn.execute(
+        f"SELECT project_id, status, count(*) FROM bugs WHERE project_id IN ({marks}) "
+        "GROUP BY project_id, status",
+        ids,
+    ):
+        counts_by_pid.setdefault(pid, {})[status] = cnt
+    notify_by_pid: dict[str, sqlite3.Row] = {}
+    if ctx.user.admin:
+        for pn in ctx.conn.execute(
+            f"SELECT project_id, wecom_chatid, wecom_chat_name, notify_events "
+            f"FROM project_notify WHERE project_id IN ({marks})",
+            ids,
+        ):
+            notify_by_pid[pn["project_id"]] = pn
+    need_cloud = any(r["access"] == "both" for r in rows)
+    cf = db.cloud(ctx.conn) if need_cloud else None
+    need_lan = ctx.user.admin or cf is None
+    prefetched = {
+        "counts": counts_by_pid,
+        "notify": notify_by_pid,
+        "cloud": cf,
+        "lan_url": db.lan_url() if need_lan else "",
+    }
+    return [
+        project(ctx.conn, r, admin=ctx.user.admin, prefetched=prefetched) for r in rows
+    ]
 
 
 def scan_schedule(ctx: Context) -> ScanSchedule:

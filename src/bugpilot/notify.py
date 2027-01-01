@@ -14,6 +14,7 @@ import os
 import re
 import secrets
 import sqlite3
+import stat
 import subprocess
 import sys
 import tempfile
@@ -1429,15 +1430,16 @@ def _drain_table(
                 if not media_id:
                     media_id = _upload_image(img)
                     media_cache[row["image_path"]] = media_id
-                with db.connect(write=True) as conn:
+                with db.connect() as conn:
                     row = _delivery_row(conn, table, row_id, "sending")
-                    if not row:
-                        continue
-                    if _expired_24h(row["created_at"], datetime.now(UTC)):
+                if not row:
+                    continue
+                if _expired_24h(row["created_at"], datetime.now(UTC)):
+                    with db.connect(write=True) as conn:
                         failed += _stop_pending(
                             conn, table, _EXPIRED, "id=?", (row_id,)
                         )
-                        continue
+                    continue
                 _send_image(row["chat_id"], media_id)
             elif table == "notifications":
                 _send_markdown(row["chat_id"], row["content"])
@@ -1467,6 +1469,91 @@ def _drain_table(
     return sent, failed, not ids
 
 
+_RETENTION_INTERVAL_SECONDS = 3600
+_RETENTION_DAYS = 30
+_BIND_RETENTION_HOURS = 24
+_LOG_CHANNELS = ("agent", "wechat", "android", "ios", "static")
+
+
+def prune_history(
+    conn: sqlite3.Connection,
+    *,
+    days: int = _RETENTION_DAYS,
+    bind_hours: int = _BIND_RETENTION_HOURS,
+    now: datetime | None = None,
+) -> dict[str, int]:
+    """Prune terminal notifications, expired bind sessions, and old inactive run logs."""
+    current = now or datetime.now(UTC)
+    cutoff = (current - timedelta(days=days)).isoformat(timespec="milliseconds")
+    bind_cutoff = (current - timedelta(hours=bind_hours)).isoformat(
+        timespec="milliseconds"
+    )
+    removed_notify = conn.execute(
+        "DELETE FROM notifications WHERE status IN ('sent','failed') AND created_at < ?",
+        (cutoff,),
+    ).rowcount
+    removed_mail = conn.execute(
+        "DELETE FROM mail_notifications WHERE status IN ('sent','failed') AND created_at < ?",
+        (cutoff,),
+    ).rowcount
+    removed_binds = conn.execute(
+        "DELETE FROM wecom_binds WHERE expires_at < ?",
+        (bind_cutoff,),
+    ).rowcount
+    active_ids = {
+        row[0]
+        for row in conn.execute(
+            "SELECT id FROM runs WHERE result IN ('running','queued','starting','building','uploading','waiting')"
+        )
+    }
+    removed_logs = 0
+    logs_root = db.home() / "logs"
+    mtime_cutoff = current.timestamp() - days * 86400
+    for channel in _LOG_CHANNELS:
+        folder = logs_root / channel
+        if folder.is_symlink() or not folder.is_dir():
+            continue
+        try:
+            entries = list(os.scandir(folder))
+        except OSError:
+            continue
+        for entry in entries:
+            if not entry.name.startswith("run-") or not entry.name.endswith(".log"):
+                continue
+            stem = entry.name[4:-4]
+            if not stem.isdecimal() or int(stem) in active_ids:
+                continue
+            try:
+                st = entry.stat(follow_symlinks=False)
+                if not stat.S_ISREG(st.st_mode) or st.st_mtime >= mtime_cutoff:
+                    continue
+                Path(entry.path).unlink()
+                removed_logs += 1
+            except OSError:
+                continue
+    return {
+        "notifications": removed_notify,
+        "mail_notifications": removed_mail,
+        "wecom_binds": removed_binds,
+        "logs": removed_logs,
+    }
+
+
+def _maybe_prune_history() -> None:
+    now_ts = int(time.time())
+    try:
+        with db.connect() as conn:
+            last_raw = db.setting(conn, "history_pruned_at")
+        last_ts = int(last_raw) if last_raw.isdecimal() else 0
+        if now_ts - last_ts < _RETENTION_INTERVAL_SECONDS:
+            return
+        with db.connect(write=True) as conn:
+            prune_history(conn)
+            db.save_setting(conn, "history_pruned_at", str(now_ts))
+    except Exception:
+        return
+
+
 def drain(*, limit: int = 50) -> dict[str, int]:
     """Deliver queued notifications of both channels under notify.lock; never raises on delivery failure."""
     if os.getenv("BUGPILOT_PREVIEW_ID"):
@@ -1493,6 +1580,7 @@ def drain(*, limit: int = 50) -> dict[str, int]:
                 failed += failed_now
                 if stop:
                     break
+        _maybe_prune_history()
         return {"sent": sent, "failed": failed}
 
 

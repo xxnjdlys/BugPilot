@@ -197,7 +197,8 @@ _INERT = re.compile(r"\.(?:d\.ts|css|scss|sass|less)\Z", re.I)
 _SECRET_TOKEN = re.compile(
     r"-----BEGIN [^-\r\n]*PRIVATE KEY-----|\b(?:sk-(?:proj-|live-|test-)?[\w-]{12,}|"
     r"gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|xox[a-z]-[\w-]{10,}|"
-    r"AKIA[A-Z0-9]{16}|AIza[\w-]{25,}|eyJ[\w-]{5,}\.[\w-]{5,}\.[\w-]{5,})\b|"
+    r"AKIA[A-Z0-9]{16}|AIza[\w-]{25,}|eyJ[\w-]{5,}\.[\w-]{5,}\.[\w-]{5,}|"
+    r"bp_[au]_[A-Za-z0-9_-]{16,})\b|"
     r"\bbearer\s+[\w.+/-]{12,}|\b\w+://[^\s/:]+:[^\s/@]+@",
     re.I,
 )

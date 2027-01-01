@@ -693,7 +693,7 @@ def _identity(conn: sqlite3.Connection, data: Invite) -> tuple[int, str]:
         if not projects.grants(conn, uid):
             return uid, _rotate_code(conn, uid)
         return uid, saved["code"]
-    code = secrets.token_urlsafe(20)
+    code = db.member_code()
     return (
         conn.execute(
             "INSERT INTO users(name,email,code_hash,code) VALUES(?,?,?,?)",
@@ -772,7 +772,7 @@ def revoke(pid: str, uid: int, ctx: Ctx) -> None:
 
 
 def _rotate_code(conn: sqlite3.Connection, uid: int) -> str:
-    code = secrets.token_urlsafe(20)
+    code = db.member_code()
     conn.execute(
         "UPDATE users SET code_hash=?, code=? WHERE id=?", (db.digest(code), code, uid)
     )
@@ -869,7 +869,7 @@ def team_invite(data: TeamInvite, request: Request) -> InviteResult:
             ).fetchone()
         ):
             raise HTTPException(409, "该邮箱已是团队成员，请用「添加授权」分配项目")
-        code = secrets.token_urlsafe(20)
+        code = db.member_code()
         if saved:
             # 被移除的成员再次受邀：沿用原身份，历史提报仍记在同一个人名下。
             uid = saved["id"]

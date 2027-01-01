@@ -17,7 +17,7 @@ from pathlib import Path
 from . import __version__
 from .models import Cloudflare, Project, Run
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 SCHEMA_MIN_VERSION = "0.1.1"
 RELEASE = Path(__file__).resolve().parents[2]
 PRIVATE_LAN = tuple(
@@ -448,8 +448,32 @@ CREATE TABLE IF NOT EXISTS repo_guides (
     updated_at TEXT NOT NULL,
     PRIMARY KEY(project_id, repo_path)
 );
+CREATE INDEX IF NOT EXISTS bug_runs ON runs(project_id, number, id DESC);
+CREATE INDEX IF NOT EXISTS bug_attachments ON attachments(project_id, number);
+CREATE INDEX IF NOT EXISTS sessions_expires ON sessions(expires);
+CREATE INDEX IF NOT EXISTS sessions_user ON sessions(user_id);
+CREATE INDEX IF NOT EXISTS bugs_reporter ON bugs(reporter_id);
 """
 )
+
+
+def _ensure_secondary_indexes(conn: sqlite3.Connection) -> None:
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS project_bugs ON bugs(project_id,updated_at DESC,number DESC)"
+    )
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS recent_bugs ON bugs(updated_at DESC,number DESC,project_id)"
+    )
+    conn.execute("CREATE INDEX IF NOT EXISTS project_runs ON runs(project_id,id DESC)")
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS bug_runs ON runs(project_id,number,id DESC)"
+    )
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS bug_attachments ON attachments(project_id,number)"
+    )
+    conn.execute("CREATE INDEX IF NOT EXISTS sessions_expires ON sessions(expires)")
+    conn.execute("CREATE INDEX IF NOT EXISTS sessions_user ON sessions(user_id)")
+    conn.execute("CREATE INDEX IF NOT EXISTS bugs_reporter ON bugs(reporter_id)")
 
 
 def _rebuild_table(
@@ -591,6 +615,9 @@ def connect(*, write: bool = False) -> Iterator[sqlite3.Connection]:
     conn.row_factory = sqlite3.Row
     try:
         conn.execute("PRAGMA foreign_keys=ON")
+        if not readonly:
+            conn.execute("PRAGMA synchronous=NORMAL")
+            conn.execute("PRAGMA temp_store=MEMORY")
         conn.execute("BEGIN IMMEDIATE" if write else "BEGIN")
         _check_version(conn)
         try:
@@ -650,6 +677,231 @@ def validate_data_root(*, upgrading: bool = False) -> Path:
     return root
 
 
+def _migrate_legacy_schema(conn: sqlite3.Connection, version: int) -> None:
+    if not any(
+        row[1] == "failure"
+        for row in conn.execute("PRAGMA table_info(merge_authorizations)")
+    ):
+        conn.execute(
+            "ALTER TABLE merge_authorizations ADD COLUMN failure TEXT NOT NULL DEFAULT ''"
+        )
+    # 旧队列只有地址，无法证明入队时的身份或群聊。保留已完成记录，取消其余派发。
+    for table in ("notifications", "mail_notifications"):
+        columns = {row[1] for row in conn.execute(f"PRAGMA table_info({table})")}
+        if "target_users" not in columns:
+            conn.execute(
+                f"ALTER TABLE {table} ADD COLUMN target_users TEXT NOT NULL DEFAULT ''"
+            )
+            conn.execute(f"DELETE FROM {table} WHERE status IN ('queued','sending')")
+        # 旧 attempts 混有权限与频控退避，不能据此扣减普通重试次数。
+        if "normal_failures" not in columns:
+            conn.execute(
+                f"ALTER TABLE {table} ADD COLUMN normal_failures INTEGER "
+                "NOT NULL DEFAULT 0 CHECK(normal_failures >= 0)"
+            )
+        if "failed_at" not in columns:
+            conn.execute(
+                f"ALTER TABLE {table} ADD COLUMN failed_at TEXT NOT NULL DEFAULT ''"
+            )
+    if "group_rejected" not in {
+        row[1] for row in conn.execute("PRAGMA table_info(project_notify)")
+    }:
+        conn.execute(
+            "ALTER TABLE project_notify ADD COLUMN group_rejected INTEGER "
+            "NOT NULL DEFAULT 0 CHECK(group_rejected IN (0,1))"
+        )
+    # 旧库升级：users.code 存明文邀请码以便管理员随时查看；旧数据无法恢复，留空待重置。
+    columns = {row[1] for row in conn.execute("PRAGMA table_info(users)")}
+    if "code" not in columns:
+        conn.execute("ALTER TABLE users ADD COLUMN code TEXT NOT NULL DEFAULT ''")
+    # 旧库升级：早期每次邀请都新建身份，同一位成员按多个项目邀请后会留下多份同邮箱身份。
+    # 并到最早的一份上，项目授权、企业微信绑定与提报历史一并归过去，其余邀请码作废。
+    if conn.execute(
+        "SELECT 1 FROM users WHERE admin=0 AND email!='' "
+        "GROUP BY email HAVING count(*)>1 LIMIT 1"
+    ).fetchone():
+        merge_identities(conn)
+    # 旧库升级：projects.auto_merge 表示确认后自动合入本地基线；新增时
+    # BugPilot 自身项目设为 1，保持它原有的“预览确认后合入”行为，其余默认关闭。
+    columns = {row[1] for row in conn.execute("PRAGMA table_info(projects)")}
+    if "auto_merge" not in columns:
+        from .preview import is_bugpilot_source
+
+        conn.execute(
+            "ALTER TABLE projects ADD COLUMN auto_merge INTEGER NOT NULL DEFAULT 0"
+        )
+        for pid, raw in conn.execute("SELECT id, repos FROM projects").fetchall():
+            try:
+                repos = json.loads(raw)
+            except ValueError:
+                continue
+            if len(repos) == 1 and is_bugpilot_source(Path(repos[0].get("path", ""))):
+                conn.execute("UPDATE projects SET auto_merge=1 WHERE id=?", (pid,))
+    # 旧库升级：projects.main_branch 记录管理员选择的主分支；已有项目一律视为未选择，
+    # 登记的主分支按新的默认顺序重算，任一仓库读不到的项目保持原登记。
+    columns = {row[1] for row in conn.execute("PRAGMA table_info(projects)")}
+    if "main_branch" not in columns:
+        from . import projects
+
+        conn.execute(
+            "ALTER TABLE projects ADD COLUMN main_branch TEXT NOT NULL DEFAULT ''"
+        )
+        for pid, raw in conn.execute("SELECT id, repos FROM projects").fetchall():
+            try:
+                repos = json.loads(raw)
+                for repo in repos:
+                    repo.update(projects.apply_main_branch([repo], "")[0])
+            except (OSError, ValueError, KeyError, TypeError, AttributeError):
+                continue
+            conn.execute(
+                "UPDATE projects SET repos=? WHERE id=?",
+                (json.dumps(repos, ensure_ascii=False), pid),
+            )
+    # 旧库升级：构建配方三列与监听路径（登记命令之前登记的行一律视为尚未登记构建命令）。
+    build_columns = {row[1] for row in conn.execute("PRAGMA table_info(build_configs)")}
+    for name, default in (
+        ("command", "''"),
+        ("restore", "'[]'"),
+        ("apk", "'[]'"),
+        ("watch", "'[]'"),
+    ):
+        if name not in build_columns:
+            conn.execute(
+                f"ALTER TABLE build_configs ADD COLUMN {name} TEXT NOT NULL DEFAULT {default}"
+            )
+    # 旧库升级：微信预览补充工程子目录、挂回路径、编译网络策略与监听路径列。
+    wechat_cols = {row[1] for row in conn.execute("PRAGMA table_info(wechat_configs)")}
+    for name, spec in (
+        ("project_dir", "TEXT NOT NULL DEFAULT ''"),
+        ("restore", "TEXT NOT NULL DEFAULT '[]'"),
+        (
+            "build_network",
+            "TEXT NOT NULL DEFAULT 'none' CHECK(build_network IN ('none','https'))",
+        ),
+        ("watch", "TEXT NOT NULL DEFAULT '[]'"),
+    ):
+        if name not in wechat_cols:
+            conn.execute(f"ALTER TABLE wechat_configs ADD COLUMN {name} {spec}")
+    # 旧库升级：移除微信预览同 AppID 单就绪槽位唯一索引，补齐 robot 池与运行级 robot 字段。
+    has_slot_index = bool(
+        conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='index' AND name='wechat_ready_slot'"
+        ).fetchone()
+    )
+    has_slot_rows = bool(
+        conn.execute("SELECT 1 FROM wechat_runs WHERE ready_slot=1 LIMIT 1").fetchone()
+    )
+    cfg_cols = {row[1] for row in conn.execute("PRAGMA table_info(wechat_configs)")}
+    run_cols = {row[1] for row in conn.execute("PRAGMA table_info(wechat_runs)")}
+    if "qr_refresh_member_id" not in run_cols:
+        conn.execute("ALTER TABLE wechat_runs ADD COLUMN qr_refresh_member_id INTEGER")
+    if (
+        has_slot_index
+        or has_slot_rows
+        or "robots" not in cfg_cols
+        or "robot" not in run_cols
+    ):
+        conn.execute("DROP INDEX IF EXISTS wechat_ready_slot")
+        conn.execute("UPDATE wechat_runs SET ready_slot=0 WHERE ready_slot=1")
+        if "robots" not in cfg_cols:
+            conn.execute(
+                "ALTER TABLE wechat_configs ADD COLUMN robots TEXT NOT NULL DEFAULT ''"
+            )
+            conn.execute(
+                "UPDATE wechat_configs SET robots="
+                "CASE WHEN robot=30 THEN '1-30' ELSE CAST(robot AS TEXT) END "
+                "WHERE robots=''"
+            )
+        if "robot" not in run_cols:
+            conn.execute(
+                "ALTER TABLE wechat_runs ADD COLUMN robot INTEGER NOT NULL DEFAULT 0 "
+                "CHECK(robot BETWEEN 0 AND 30)"
+            )
+    # 旧库升级：runs.number 允许为空表示项目主分支预览（wechat/build/preview），
+    # install_tokens.number 同步允许为空。原地事务重建并保留编号、全部数据、
+    # 原有索引与外键引用；重复启动不重复迁移。
+    runs_ddl = (
+        conn.execute(
+            "SELECT sql FROM sqlite_master WHERE type='table' AND name='runs'"
+        ).fetchone()
+        or ("",)
+    )[0] or ""
+    rebuild = [
+        (table, schema)
+        for table, schema in (
+            ("runs", _runs_table),
+            ("install_tokens", _install_tokens_table),
+        )
+        if any(
+            col[1] == "number" and col[3]
+            for col in conn.execute(f"PRAGMA table_info({table})")
+        )
+        or (table == "runs" and "stage IN ('wechat','build','preview')" not in runs_ddl)
+    ]
+    for table, schema in rebuild:
+        temp = f"{table}_new"
+        _rebuild_table(conn, table, temp, schema(temp, if_not_exists=False))
+    for table, _ in rebuild:
+        issues = conn.execute(f"PRAGMA foreign_key_check({table})").fetchall()
+        if issues:
+            raise sqlite3.IntegrityError(
+                f"{table} 有 {len(issues)} 处无效关联，请检查旧库；项目预览升级已回滚"
+            )
+    # 旧库升级：将 runs 唯一运行槽拆分为修复（serial_worker）与合入（serial_merge），
+    # 使本地基线合入不再被耗时 AI 修复阻塞，同时各自保持全局串行。
+    serial_sql = (
+        conn.execute(
+            "SELECT sql FROM sqlite_master WHERE type='index' AND name='serial_worker'"
+        ).fetchone()
+        or ("",)
+    )[0] or ""
+    if "stage!='merge'" not in serial_sql:
+        conn.execute("DROP INDEX IF EXISTS serial_worker")
+        conn.execute(
+            "CREATE UNIQUE INDEX IF NOT EXISTS serial_worker ON runs(result) "
+            "WHERE result='running' AND stage!='merge'"
+        )
+        conn.execute(
+            "CREATE UNIQUE INDEX IF NOT EXISTS serial_merge ON runs(result) "
+            "WHERE result='running' AND stage='merge'"
+        )
+    columns = {row[1] for row in conn.execute("PRAGMA table_info(bugs)")}
+    if "updated_at" not in columns:
+        conn.execute("ALTER TABLE bugs ADD COLUMN updated_at TEXT NOT NULL DEFAULT ''")
+        if "created_at" in columns:
+            conn.execute("UPDATE bugs SET updated_at=coalesce(created_at,'')")
+    # Rebuilds of legacy runs tables remove their secondary indexes.
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS project_bugs ON bugs(project_id,updated_at DESC,number DESC)"
+    )
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS recent_bugs ON bugs(updated_at DESC,number DESC,project_id)"
+    )
+    conn.execute("CREATE INDEX IF NOT EXISTS project_runs ON runs(project_id,id DESC)")
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS bug_runs ON runs(project_id,number,id DESC)"
+    )
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS bug_attachments ON attachments(project_id,number)"
+    )
+    conn.execute("CREATE INDEX IF NOT EXISTS sessions_expires ON sessions(expires)")
+    conn.execute("CREATE INDEX IF NOT EXISTS sessions_user ON sessions(user_id)")
+    conn.execute("CREATE INDEX IF NOT EXISTS bugs_reporter ON bugs(reporter_id)")
+    if version == 0:
+        # 旧进程可能已经在等待合入锁。升级提交时先摘掉缺少授权的旧任务，
+        # 避免进程恢复后根据旧文案或当时的项目设置执行。
+        reason = "升级前的合入缺少可核对的授权，已停止自动重试，请人工核对修复分支"
+        stopped = conn.execute(
+            "UPDATE runs SET result='manual',error=?,finished_at=? WHERE stage='merge' "
+            "AND result IN ('queued','waiting') AND NOT EXISTS "
+            "(SELECT 1 FROM merge_authorizations a WHERE a.run_id=runs.id) "
+            "RETURNING project_id,number,branch",
+            (reason, now()),
+        ).fetchall()
+        for pid, number, branch in stopped:
+            event(conn, pid, number, "merge", "BugPilot", f"{reason} {branch}")
+
+
 def setup(*, upgrade: Callable[[], None] | None = None) -> None:
     if _read_only.get():
         raise ValueError("只读检查不能初始化数据库")
@@ -691,254 +943,9 @@ def setup(*, upgrade: Callable[[], None] | None = None) -> None:
             elif maintenance():
                 raise ValueError("BugPilot 正在升级维护，请稍后重试")
             conn.executescript(SCHEMA)
-            if not any(
-                row[1] == "failure"
-                for row in conn.execute("PRAGMA table_info(merge_authorizations)")
-            ):
-                conn.execute(
-                    "ALTER TABLE merge_authorizations ADD COLUMN failure TEXT NOT NULL DEFAULT ''"
-                )
-            # 旧队列只有地址，无法证明入队时的身份或群聊。保留已完成记录，取消其余派发。
-            for table in ("notifications", "mail_notifications"):
-                columns = {
-                    row[1] for row in conn.execute(f"PRAGMA table_info({table})")
-                }
-                if "target_users" not in columns:
-                    conn.execute(
-                        f"ALTER TABLE {table} ADD COLUMN target_users TEXT NOT NULL DEFAULT ''"
-                    )
-                    conn.execute(
-                        f"DELETE FROM {table} WHERE status IN ('queued','sending')"
-                    )
-                # 旧 attempts 混有权限与频控退避，不能据此扣减普通重试次数。
-                if "normal_failures" not in columns:
-                    conn.execute(
-                        f"ALTER TABLE {table} ADD COLUMN normal_failures INTEGER "
-                        "NOT NULL DEFAULT 0 CHECK(normal_failures >= 0)"
-                    )
-                if "failed_at" not in columns:
-                    conn.execute(
-                        f"ALTER TABLE {table} ADD COLUMN failed_at TEXT NOT NULL DEFAULT ''"
-                    )
-            if "group_rejected" not in {
-                row[1] for row in conn.execute("PRAGMA table_info(project_notify)")
-            }:
-                conn.execute(
-                    "ALTER TABLE project_notify ADD COLUMN group_rejected INTEGER "
-                    "NOT NULL DEFAULT 0 CHECK(group_rejected IN (0,1))"
-                )
-            # 旧库升级：users.code 存明文邀请码以便管理员随时查看；旧数据无法恢复，留空待重置。
-            columns = {row[1] for row in conn.execute("PRAGMA table_info(users)")}
-            if "code" not in columns:
-                conn.execute(
-                    "ALTER TABLE users ADD COLUMN code TEXT NOT NULL DEFAULT ''"
-                )
-            # 旧库升级：早期每次邀请都新建身份，同一位成员按多个项目邀请后会留下多份同邮箱身份。
-            # 并到最早的一份上，项目授权、企业微信绑定与提报历史一并归过去，其余邀请码作废。
-            if conn.execute(
-                "SELECT 1 FROM users WHERE admin=0 AND email!='' "
-                "GROUP BY email HAVING count(*)>1 LIMIT 1"
-            ).fetchone():
-                merge_identities(conn)
-            # 旧库升级：projects.auto_merge 表示确认后自动合入本地基线；新增时
-            # BugPilot 自身项目设为 1，保持它原有的“预览确认后合入”行为，其余默认关闭。
-            columns = {row[1] for row in conn.execute("PRAGMA table_info(projects)")}
-            if "auto_merge" not in columns:
-                from .preview import is_bugpilot_source
-
-                conn.execute(
-                    "ALTER TABLE projects ADD COLUMN auto_merge INTEGER NOT NULL DEFAULT 0"
-                )
-                for pid, raw in conn.execute(
-                    "SELECT id, repos FROM projects"
-                ).fetchall():
-                    try:
-                        repos = json.loads(raw)
-                    except ValueError:
-                        continue
-                    if len(repos) == 1 and is_bugpilot_source(
-                        Path(repos[0].get("path", ""))
-                    ):
-                        conn.execute(
-                            "UPDATE projects SET auto_merge=1 WHERE id=?", (pid,)
-                        )
-            # 旧库升级：projects.main_branch 记录管理员选择的主分支；已有项目一律视为未选择，
-            # 登记的主分支按新的默认顺序重算，任一仓库读不到的项目保持原登记。
-            columns = {row[1] for row in conn.execute("PRAGMA table_info(projects)")}
-            if "main_branch" not in columns:
-                from . import projects
-
-                conn.execute(
-                    "ALTER TABLE projects ADD COLUMN main_branch TEXT NOT NULL DEFAULT ''"
-                )
-                for pid, raw in conn.execute(
-                    "SELECT id, repos FROM projects"
-                ).fetchall():
-                    try:
-                        repos = json.loads(raw)
-                        for repo in repos:
-                            repo.update(projects.apply_main_branch([repo], "")[0])
-                    except (OSError, ValueError, KeyError, TypeError, AttributeError):
-                        continue
-                    conn.execute(
-                        "UPDATE projects SET repos=? WHERE id=?",
-                        (json.dumps(repos, ensure_ascii=False), pid),
-                    )
-            # 旧库升级：构建配方三列与监听路径（登记命令之前登记的行一律视为尚未登记构建命令）。
-            build_columns = {
-                row[1] for row in conn.execute("PRAGMA table_info(build_configs)")
-            }
-            for name, default in (
-                ("command", "''"),
-                ("restore", "'[]'"),
-                ("apk", "'[]'"),
-                ("watch", "'[]'"),
-            ):
-                if name not in build_columns:
-                    conn.execute(
-                        f"ALTER TABLE build_configs ADD COLUMN {name} TEXT NOT NULL DEFAULT {default}"
-                    )
-            # 旧库升级：微信预览补充工程子目录、挂回路径、编译网络策略与监听路径列。
-            wechat_cols = {
-                row[1] for row in conn.execute("PRAGMA table_info(wechat_configs)")
-            }
-            for name, spec in (
-                ("project_dir", "TEXT NOT NULL DEFAULT ''"),
-                ("restore", "TEXT NOT NULL DEFAULT '[]'"),
-                (
-                    "build_network",
-                    "TEXT NOT NULL DEFAULT 'none' CHECK(build_network IN ('none','https'))",
-                ),
-                ("watch", "TEXT NOT NULL DEFAULT '[]'"),
-            ):
-                if name not in wechat_cols:
-                    conn.execute(f"ALTER TABLE wechat_configs ADD COLUMN {name} {spec}")
-            # 旧库升级：移除微信预览同 AppID 单就绪槽位唯一索引，补齐 robot 池与运行级 robot 字段。
-            has_slot_index = bool(
-                conn.execute(
-                    "SELECT 1 FROM sqlite_master WHERE type='index' AND name='wechat_ready_slot'"
-                ).fetchone()
-            )
-            has_slot_rows = bool(
-                conn.execute(
-                    "SELECT 1 FROM wechat_runs WHERE ready_slot=1 LIMIT 1"
-                ).fetchone()
-            )
-            cfg_cols = {
-                row[1] for row in conn.execute("PRAGMA table_info(wechat_configs)")
-            }
-            run_cols = {
-                row[1] for row in conn.execute("PRAGMA table_info(wechat_runs)")
-            }
-            if "qr_refresh_member_id" not in run_cols:
-                conn.execute(
-                    "ALTER TABLE wechat_runs ADD COLUMN qr_refresh_member_id INTEGER"
-                )
-            if (
-                has_slot_index
-                or has_slot_rows
-                or "robots" not in cfg_cols
-                or "robot" not in run_cols
-            ):
-                conn.execute("DROP INDEX IF EXISTS wechat_ready_slot")
-                conn.execute("UPDATE wechat_runs SET ready_slot=0 WHERE ready_slot=1")
-                if "robots" not in cfg_cols:
-                    conn.execute(
-                        "ALTER TABLE wechat_configs ADD COLUMN robots TEXT NOT NULL DEFAULT ''"
-                    )
-                    conn.execute(
-                        "UPDATE wechat_configs SET robots="
-                        "CASE WHEN robot=30 THEN '1-30' ELSE CAST(robot AS TEXT) END "
-                        "WHERE robots=''"
-                    )
-                if "robot" not in run_cols:
-                    conn.execute(
-                        "ALTER TABLE wechat_runs ADD COLUMN robot INTEGER NOT NULL DEFAULT 0 "
-                        "CHECK(robot BETWEEN 0 AND 30)"
-                    )
-            # 旧库升级：runs.number 允许为空表示项目主分支预览（wechat/build/preview），
-            # install_tokens.number 同步允许为空。原地事务重建并保留编号、全部数据、
-            # 原有索引与外键引用；重复启动不重复迁移。
-            runs_ddl = (
-                conn.execute(
-                    "SELECT sql FROM sqlite_master WHERE type='table' AND name='runs'"
-                ).fetchone()
-                or ("",)
-            )[0] or ""
-            rebuild = [
-                (table, schema)
-                for table, schema in (
-                    ("runs", _runs_table),
-                    ("install_tokens", _install_tokens_table),
-                )
-                if any(
-                    col[1] == "number" and col[3]
-                    for col in conn.execute(f"PRAGMA table_info({table})")
-                )
-                or (
-                    table == "runs"
-                    and "stage IN ('wechat','build','preview')" not in runs_ddl
-                )
-            ]
-            for table, schema in rebuild:
-                temp = f"{table}_new"
-                _rebuild_table(conn, table, temp, schema(temp, if_not_exists=False))
-            for table, _ in rebuild:
-                issues = conn.execute(f"PRAGMA foreign_key_check({table})").fetchall()
-                if issues:
-                    raise sqlite3.IntegrityError(
-                        f"{table} 有 {len(issues)} 处无效关联，请检查旧库；项目预览升级已回滚"
-                    )
-            # 旧库升级：将 runs 唯一运行槽拆分为修复（serial_worker）与合入（serial_merge），
-            # 使本地基线合入不再被耗时 AI 修复阻塞，同时各自保持全局串行。
-            serial_sql = (
-                conn.execute(
-                    "SELECT sql FROM sqlite_master WHERE type='index' AND name='serial_worker'"
-                ).fetchone()
-                or ("",)
-            )[0] or ""
-            if "stage!='merge'" not in serial_sql:
-                conn.execute("DROP INDEX IF EXISTS serial_worker")
-                conn.execute(
-                    "CREATE UNIQUE INDEX IF NOT EXISTS serial_worker ON runs(result) "
-                    "WHERE result='running' AND stage!='merge'"
-                )
-                conn.execute(
-                    "CREATE UNIQUE INDEX IF NOT EXISTS serial_merge ON runs(result) "
-                    "WHERE result='running' AND stage='merge'"
-                )
-            columns = {row[1] for row in conn.execute("PRAGMA table_info(bugs)")}
-            if "updated_at" not in columns:
-                conn.execute(
-                    "ALTER TABLE bugs ADD COLUMN updated_at TEXT NOT NULL DEFAULT ''"
-                )
-                if "created_at" in columns:
-                    conn.execute("UPDATE bugs SET updated_at=coalesce(created_at,'')")
-            # Rebuilds of legacy runs tables remove their secondary indexes.
-            conn.execute(
-                "CREATE INDEX IF NOT EXISTS project_bugs ON bugs(project_id,updated_at DESC,number DESC)"
-            )
-            conn.execute(
-                "CREATE INDEX IF NOT EXISTS recent_bugs ON bugs(updated_at DESC,number DESC,project_id)"
-            )
-            conn.execute(
-                "CREATE INDEX IF NOT EXISTS project_runs ON runs(project_id,id DESC)"
-            )
-            if version == 0:
-                # 旧进程可能已经在等待合入锁。升级提交时先摘掉缺少授权的旧任务，
-                # 避免进程恢复后根据旧文案或当时的项目设置执行。
-                reason = (
-                    "升级前的合入缺少可核对的授权，已停止自动重试，请人工核对修复分支"
-                )
-                stopped = conn.execute(
-                    "UPDATE runs SET result='manual',error=?,finished_at=? WHERE stage='merge' "
-                    "AND result IN ('queued','waiting') AND NOT EXISTS "
-                    "(SELECT 1 FROM merge_authorizations a WHERE a.run_id=runs.id) "
-                    "RETURNING project_id,number,branch",
-                    (reason, now()),
-                ).fetchall()
-                for pid, number, branch in stopped:
-                    event(conn, pid, number, "merge", "BugPilot", f"{reason} {branch}")
+            if not fresh:
+                _migrate_legacy_schema(conn, version)
+            _ensure_secondary_indexes(conn)
             if version != SCHEMA_VERSION:
                 conn.execute(f"PRAGMA user_version={SCHEMA_VERSION}")
             if (fresh or upgrade) and RELEASE.parent == root / "versions":
@@ -1027,8 +1034,12 @@ def has_admin() -> bool:
         )
 
 
+def member_code() -> str:
+    return f"bp_u_{secrets.token_urlsafe(20)}"
+
+
 def admin_code(*, rotate: bool = False) -> str:
-    code = secrets.token_urlsafe(24)
+    code = f"bp_a_{secrets.token_urlsafe(24)}"
     with connect(write=True) as conn:
         row = conn.execute("SELECT id FROM users WHERE admin=1").fetchone()
         if row:

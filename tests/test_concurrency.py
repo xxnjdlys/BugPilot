@@ -233,3 +233,70 @@ class ReplayTest(unittest.TestCase):
                 [r[0] for r in conn.execute("SELECT result FROM runs ORDER BY id")],
                 ["running", "interrupted", "interrupted"],
             )
+
+    def test_stale_lease_rejects_old_callbacks_and_signals_cancel(self):
+        import os
+        import tempfile
+        import threading
+        from pathlib import Path
+        from unittest.mock import patch
+
+        from bugpilot import db, worker
+
+        with tempfile.TemporaryDirectory() as tmp:
+            with patch.dict(os.environ, BUGPILOT_HOME=tmp, BUGPILOT_NOTIFY_NO_WAKE="1"):
+                db.setup()
+                with db.connect(write=True) as conn:
+                    conn.execute(
+                        "INSERT INTO users(id,name,code_hash,admin) VALUES(1,'admin','h',1)"
+                    )
+                    conn.execute(
+                        "INSERT INTO projects(id,name,root,access,repos) "
+                        "VALUES('P1','Demo','/tmp','lan','[]')"
+                    )
+                    conn.execute(
+                        "INSERT INTO bugs(project_id,number,reporter_id,reporter,description,"
+                        "priority,module,device,version,steps,expected,status,created_at,updated_at) "
+                        "VALUES('P1',1,1,'admin','desc',2,'','','','','','fixing',?,?)",
+                        (db.now(), db.now()),
+                    )
+                    rid = conn.execute(
+                        "INSERT INTO runs(project_id,number,stage,result,started_at,heartbeat,branch) "
+                        "VALUES('P1',1,'agent','running',?,0,'bugpilot/bug-P1-1')",
+                        (db.now(),),
+                    ).lastrowid
+                    assert rid is not None
+                    worker.recover(conn, scope="repair")
+
+                # 旧租约回调均应被拒绝
+                with self.assertRaises(RuntimeError):
+                    worker.pulse(rid)
+                with self.assertRaises(RuntimeError):
+                    worker.record_commit(rid, "app: abcdef1")
+                with self.assertRaises(RuntimeError):
+                    worker.finish(
+                        rid,
+                        worker.Outcome(result="manual", error="stale"),
+                    )
+
+                # 心跳线程遇到瞬态锁竞争应重试，遇到租约失效则触发 on_lease_lost
+                lost = threading.Event()
+                stop = threading.Event()
+                calls = 0
+
+                def fake_pulse(_rid):
+                    nonlocal calls
+                    calls += 1
+                    if calls == 1:
+                        raise sqlite3.OperationalError("database is locked")
+                    raise RuntimeError("任务租约失效")
+
+                with (
+                    patch.object(worker, "HEARTBEAT_SECONDS", 0.01),
+                    patch.object(worker, "pulse", side_effect=fake_pulse),
+                    patch.object(stop, "wait", side_effect=[False, False, False, True]),
+                ):
+                    worker.heartbeats(rid, stop, lost.set)
+                self.assertEqual(calls, 2)
+                self.assertTrue(lost.is_set())
+                self.assertTrue(Path(tmp, "bugpilot.sqlite3").is_file())

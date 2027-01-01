@@ -277,7 +277,7 @@ def _escape(text: str) -> str:
 _CREDENTIAL = re.compile(
     r"""(?:\b|(?<=_))(?:token|authorization|cookie|password|passwd|secret|api[_-]?key|invite[_-]?code|bugpilot[_-]code)["']?\s*[:=]\s*\S"""
     r"|(?<![\w-])(?>[\w-]*?--)(?:[\w-]*-)?(?:token|password|passwd|secret|api-key)\s+\S"
-    r"""|--code(?:=|\s+)["']?[\w-]{6,}|\bbearer\s+\S""",
+    r"""|--code(?:=|\s+)["']?[\w-]{6,}|\bbearer\s+\S|\bbp_[au]_[A-Za-z0-9_-]{16,}\b""",
     re.I,
 )
 
