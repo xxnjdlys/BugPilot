@@ -12,7 +12,6 @@ const { pending, error, run } = useMutation()
 const { message: toastMessage, tone: toastTone, show: showToast } = useToast()
 const unavailable = computed(() => {
   if (props.project.blockers.length) return '处理预检阻塞项后才能运行。'
-  if (!props.project.enabled) return '请先在项目设置中启用自动修复。'
   return ''
 })
 

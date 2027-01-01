@@ -6495,12 +6495,14 @@ def main(argv: list[str] | None = None) -> int:
                         conn, args.project, ui, prompt_title="选择要立即运行的项目"
                     )
                     info = db.project(conn, projects.find(conn, chosen_pid))
-                if not info.enabled:
+                if info.blockers:
                     show(info, ui=ui)
                     if ui.styled:
-                        ui.end("项目已暂停，未领取任务", tone="yellow")
+                        ui.end("项目存在预检阻塞项，未领取任务", tone="yellow")
                     return 1
                 pid = info.id
+                if not info.enabled:
+                    ui.note(f"{pid} 的自动修复已暂停，本次按手动指定执行一轮。")
                 ui.note(f"仅处理 {pid} 的修复队列，同时检查全部项目的待合入任务。")
             elif args.project:
                 raise ValueError("--project 不能与全局调度选项一起使用")

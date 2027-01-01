@@ -178,7 +178,15 @@ class WorkerTest(unittest.TestCase):
         self.assertIn(str(backend), self.cli("status").stdout)
         self.cli("pause")
         self.assertIn("暂停", self.cli("init").stdout)
+        paused_run = self.cli("run")
+        self.assertIn("自动修复已暂停", paused_run.stdout)
+        self.assertIn("未领取任务", paused_run.stdout)
+        self.assertIn("暂停", self.cli("status").stdout)
+        with db.connect(write=True) as conn:
+            conn.execute("UPDATE projects SET fault='测试阻塞项' WHERE id='P0001'")
         self.assertEqual(self.cli("run", check=False).returncode, 1)
+        with db.connect(write=True) as conn:
+            conn.execute("UPDATE projects SET fault='' WHERE id='P0001'")
         self.assertIn("已启用", self.cli("resume").stdout)
         self.assertIn("未领取任务", self.cli("run").stdout)
         self.assertEqual(self.cli("access", "both", check=False).returncode, 1)

@@ -518,6 +518,62 @@ class McpServerTests(unittest.TestCase):
                 "manual",
             )
 
+    def test_paused_project_allows_admin_manual_trigger_and_run_now(self):
+        woke = self.enterContext(patch("bugpilot.worker.wake_requests"))
+        with db.connect(write=True) as conn:
+            conn.execute("UPDATE projects SET enabled=0 WHERE id='P0001'")
+
+        # 管理员在自动修复暂停且无阻塞项的项目上，通过 run_now=True 与 bugpilot_trigger_run 均可显式触发。
+        res_sub, _, paused_sub = self.call_tool(
+            self.admin_code,
+            "bugpilot_submit_bug",
+            {
+                "project_id": "P0001",
+                "description": "暂停自动修复时通过 MCP 显式触发修复",
+                "run_now": True,
+            },
+        )
+        self.assertFalse(res_sub["isError"])
+        self.assertTrue(paused_sub["run_queued"])
+        self.assertEqual(paused_sub["run_note"], "修复请求已排队，请等待执行。")
+        self.assertTrue(woke.called)
+
+        with db.connect(write=True) as conn:
+            conn.execute("DELETE FROM run_requests WHERE project_id='P0001'")
+        woke.reset_mock()
+        res_trig, _, trig = self.call_tool(
+            self.admin_code, "bugpilot_trigger_run", {"project_id": "P0001"}
+        )
+        self.assertFalse(res_trig["isError"])
+        self.assertTrue(trig["queued"])
+        self.assertTrue(woke.called)
+
+        # 存在预检阻塞项或处于隔离预览副本时仍禁止入队。
+        with db.connect(write=True) as conn:
+            conn.execute("DELETE FROM run_requests WHERE project_id='P0001'")
+            conn.execute("UPDATE projects SET fault='测试阻塞项' WHERE id='P0001'")
+        woke.reset_mock()
+        res_blocked, _, blocked_sub = self.call_tool(
+            self.admin_code,
+            "bugpilot_submit_bug",
+            {
+                "project_id": "P0001",
+                "description": "阻塞项目不应触发修复",
+                "run_now": True,
+            },
+        )
+        self.assertFalse(res_blocked["isError"])
+        self.assertFalse(blocked_sub["run_queued"])
+        self.assertIn("预检阻塞项", blocked_sub["run_note"])
+        self.assertFalse(woke.called)
+        res_trig_blocked, err_text, _ = self.call_tool(
+            self.admin_code, "bugpilot_trigger_run", {"project_id": "P0001"}
+        )
+        self.assertTrue(res_trig_blocked["isError"])
+        self.assertIn("409", err_text)
+        self.assertIn("测试阻塞项", err_text)
+        self.assertFalse(woke.called)
+
     def test_stdio_only_uses_saved_admin_code_at_managed_endpoint(self):
         message = json.dumps(
             {

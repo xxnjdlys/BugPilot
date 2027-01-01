@@ -614,7 +614,7 @@ class AgentsApiWorkerTest(unittest.TestCase):
             ("manual", 1, "manual"),
         )
 
-    def test_manual_request_is_admin_only_queued_once_and_respects_pause_and_blockers(
+    def test_manual_request_is_admin_only_allows_paused_and_respects_blockers(
         self,
     ):
         url = "/api/projects/A/run"
@@ -636,13 +636,44 @@ class AgentsApiWorkerTest(unittest.TestCase):
             self.assertEqual(self.admin.get(self.url).json()["next_scan_at"], before)
             self.assertEqual(self.admin.post("/api/projects/NOPE/run").status_code, 404)
 
+        with db.connect(write=True) as conn:
+            conn.execute("DELETE FROM run_requests")
         paused = self.admin.patch("/api/projects/A", json={"enabled": False})
         self.assertEqual(paused.status_code, 200, paused.text)
+        # 暂停自动修复后，定时扫描与全局 --all 仍跳过该项目，但管理员手动请求可以按需执行。
+        with patch.object(worker, "repair") as repair_mock:
+            self.assertEqual(worker.run(scheduled=True), [])
+            self.assertEqual(worker.run(), [])
+            repair_mock.assert_not_called()
+        with self.assertRaises(ValueError):
+            worker.claim(None, allow_paused=True)
+        with patch.dict(os.environ, {"BUGPILOT_PREVIEW_ID": "preview-1"}):
+            preview_denied = self.admin.post(url)
+            self.assertEqual(preview_denied.status_code, 409, preview_denied.text)
+            self.assertIn("隔离预览副本", preview_denied.json()["detail"])
         with patch.object(worker, "wake_requests") as wake:
-            denied = self.admin.post(url)
-            self.assertEqual(denied.status_code, 409, denied.text)
-            self.assertIn("自动修复已暂停", denied.json()["detail"])
-            wake.assert_not_called()
+            manual_paused = self.admin.post(url)
+            self.assertEqual(manual_paused.status_code, 202, manual_paused.text)
+            self.assertEqual(manual_paused.json(), {"queued": True})
+            wake.assert_called_once_with()
+        with patch.object(
+            worker, "repair", return_value={"result": "manual", "summary": "stub"}
+        ):
+            drained = worker.drain_requests()
+        self.assertEqual(
+            [(item["number"], item["result"]) for item in drained],
+            [(number, "manual")],
+        )
+        # 手动执行后项目仍保持暂停状态，新增待处理问题不会被定时扫描自动领取。
+        second = self.submit()
+        with db.connect() as conn:
+            self.assertEqual(
+                conn.execute("SELECT enabled FROM projects WHERE id='A'").fetchone()[0],
+                0,
+            )
+        with patch.object(worker, "repair") as repair_mock:
+            self.assertEqual(worker.run(scheduled=True), [])
+            repair_mock.assert_not_called()
 
         with db.connect(write=True) as conn:
             repos = json.loads(
@@ -661,9 +692,10 @@ class AgentsApiWorkerTest(unittest.TestCase):
         with db.connect() as conn:
             self.assertEqual(
                 conn.execute(
-                    "SELECT number,status FROM bugs WHERE project_id='A'"
+                    "SELECT number,status FROM bugs WHERE project_id='A' AND number=?",
+                    (second,),
                 ).fetchone()[:],
-                (number, "pending"),
+                (second, "pending"),
             )
 
     def test_scheduled_worker_drains_a_manual_request_before_its_due_turn(self):

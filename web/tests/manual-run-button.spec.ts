@@ -15,20 +15,27 @@ function toast() {
 }
 
 describe('立即请求修复', () => {
-  it('项目暂停或有阻塞项时置灰，点击用错误色 toast 说明原因且不占文档流', async () => {
-    const post = vi.spyOn(api, 'POST')
+  it('项目存在阻塞项时置灰并用错误色 toast 说明原因，仅暂停自动修复时仍允许手动点击', async () => {
+    const post = vi.spyOn(api, 'POST').mockResolvedValue({
+      response: new Response(null, { status: 202 }),
+      data: { queued: true },
+    })
     const paused = mount(ManualRunButton, { props: { project: { ...project, enabled: false } } })
     const pausedButton = paused.get('button')
     expect(pausedButton.attributes('disabled')).toBeUndefined()
-    expect(pausedButton.attributes('aria-disabled')).toBe('true')
-    expect(pausedButton.attributes('title')).toBe('请先在项目设置中启用自动修复。')
-    expect(paused.text()).not.toContain('请先在项目设置中启用自动修复')
+    expect(pausedButton.attributes('aria-disabled')).toBeUndefined()
+    expect(pausedButton.attributes('title')).toBeUndefined()
     await pausedButton.trigger('click')
-    expect(post).not.toHaveBeenCalled()
-    expect(toast()?.textContent).toBe('请先在项目设置中启用自动修复。')
-    expect(toast()?.classList).toContain('toast-error')
+    await flushPromises()
+    expect(post).toHaveBeenCalledTimes(1)
+    expect(post).toHaveBeenCalledWith('/api/projects/{pid}/run', {
+      params: { path: { pid: project.id } },
+    })
+    expect(toast()?.textContent).toBe('修复请求已排队，请等待执行。')
+    expect(toast()?.classList).toContain('toast-info')
     paused.unmount()
 
+    post.mockClear()
     const blocked = mount(ManualRunButton, {
       props: { project: { ...project, enabled: false, blockers: ['依赖无法隔离'] } },
     })

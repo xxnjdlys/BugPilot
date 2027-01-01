@@ -81,13 +81,13 @@ class Context:
 
 def request_run(pid: str, background_tasks: BackgroundTasks, ctx: Context) -> ManualRun:
     ctx.require_admin()
+    if os.getenv("BUGPILOT_PREVIEW_ID"):
+        raise HTTPException(409, "隔离预览副本内不能运行修复")
     project = db.project(ctx.conn, ctx.require(pid), admin=True)
     if project.blockers:
         raise HTTPException(
             409, "存在预检阻塞项，暂不能手动运行：" + "；".join(project.blockers)
         )
-    if not project.enabled:
-        raise HTTPException(409, "自动修复已暂停，请先在项目设置启用自动修复")
     queued = ctx.conn.execute(
         "SELECT 1 FROM run_requests WHERE project_id=?", (pid,)
     ).fetchone()

@@ -252,7 +252,11 @@ def recover(
     return enqueued
 
 
-def claim(pid: str | None = None, scheduled: bool = False) -> dict | None:
+def claim(
+    pid: str | None = None, scheduled: bool = False, *, allow_paused: bool = False
+) -> dict | None:
+    if allow_paused and pid is None:
+        raise ValueError("allow_paused 仅适用于指定项目的手动运行")
     recovered_notify = False
     claimed: dict | None = None
     with db.connect(write=True) as conn:
@@ -267,11 +271,11 @@ def claim(pid: str | None = None, scheduled: bool = False) -> dict | None:
             cursor = db.setting(conn, "cursor")
             row = conn.execute(
                 "SELECT p.*, b.number FROM projects p JOIN bugs b ON p.id=b.project_id "
-                "WHERE p.enabled=1 AND p.fault='' AND b.status='pending' AND b.updated_at<=? "
+                "WHERE (p.enabled=1 OR ?=1) AND p.fault='' AND b.status='pending' AND b.updated_at<=? "
                 "AND (? IS NULL OR p.id=?) AND NOT EXISTS (SELECT 1 FROM json_each(p.repos) r "
                 "WHERE json_array_length(r.value,'$.blockers')>0) "
                 "ORDER BY (p.id<=?),p.id,b.priority,b.number LIMIT 1",
-                (before, pid, pid, cursor),
+                (int(allow_paused), before, pid, pid, cursor),
             ).fetchone()
             if row:
                 pid, number = row["id"], row["number"]
@@ -666,10 +670,12 @@ def _start_preview(
         )
 
 
-def _jobs(pid: str | None, scheduled: bool) -> list[dict]:
+def _jobs(
+    pid: str | None, scheduled: bool, *, allow_paused: bool = False
+) -> list[dict]:
     results = []
     for _ in range(3):
-        job = claim(pid, scheduled)
+        job = claim(pid, scheduled, allow_paused=allow_paused)
         if not job:
             break
         outcome = execute(job)
@@ -1092,7 +1098,7 @@ def _drain_requests() -> list[dict]:
     # cannot add a duplicate batch while the worker is still busy.
     results = []
     for pid in _queued_projects():
-        results.extend(_jobs(pid, False))
+        results.extend(_jobs(pid, False, allow_paused=True))
         with db.connect(write=True) as conn:
             conn.execute("DELETE FROM run_requests WHERE project_id=?", (pid,))
     return results
@@ -1177,5 +1183,5 @@ def run(pid: str | None = None, scheduled: bool = False) -> list[dict]:
                     return results
             results.extend(_jobs(None, True))
         else:
-            results.extend(_jobs(pid, scheduled))
+            results.extend(_jobs(pid, scheduled, allow_paused=pid is not None))
     return results
