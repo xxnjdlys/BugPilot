@@ -1,12 +1,13 @@
 <script setup lang="ts">
 import { ChevronLeft, ChevronRight } from 'lucide-vue-next'
 import { useTemplateRef } from 'vue'
+import { scrollPanelIfOutOfView } from '../pagination'
 
 defineProps<{ page: number; hasNext: boolean; pending: boolean }>()
 const emit = defineEmits<{ previous: []; next: [] }>()
 const controls = useTemplateRef('controls')
 function turn(forward: boolean) {
-  controls.value?.closest('.panel')?.scrollIntoView?.({ block: 'start' })
+  scrollPanelIfOutOfView(controls.value)
   if (forward) emit('next')
   else emit('previous')
 }

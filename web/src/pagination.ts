@@ -65,3 +65,19 @@ export function buildPageItems(current: number, totalPages: number): PageItem[] 
   }
   return [1, 'ellipsis-start', page - 1, page, page + 1, 'ellipsis-end', safeTotal]
 }
+
+/**
+ * 仅当列表首项已滚出吸顶栏上方时才回滚到面板顶部；
+ * 若当前视口内已能看到首项，保持滚动位置不动，避免翻页时页面上下跳动。
+ */
+export function scrollPanelIfOutOfView(control: HTMLElement | null | undefined): void {
+  const panel = control?.closest<HTMLElement>('.panel')
+  if (!panel) return
+  const topbar = control?.ownerDocument.querySelector<HTMLElement>('.topbar')
+  const ceiling = topbar ? Math.max(0, topbar.getBoundingClientRect().bottom) : 0
+  const firstRow = panel.querySelector<HTMLElement>('.issue-row, .run-record')
+  const anchor = firstRow ?? panel
+  if (anchor.getBoundingClientRect().bottom <= ceiling) {
+    panel.scrollIntoView?.({ block: 'start' })
+  }
+}

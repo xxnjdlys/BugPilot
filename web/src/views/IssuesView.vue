@@ -215,18 +215,24 @@ const requestKey = computed<IssueRequestKey>((previous) => {
   return next
 })
 
-const issues = useQuery(requestKey, async (request, signal) => {
-  if (!request.ids) return
-  const params = {
-    query: {
-      limit: request.limit,
-      ...(request.pid && { project_id: request.pid }),
-      ...request.filters,
-      ...(request.page > 1 && { page: request.page }),
-    },
-  }
-  return checked(api.GET('/api/bugs', { params, signal }))
-})
+const issues = useQuery(
+  requestKey,
+  async (request, signal) => {
+    if (!request.ids) return
+    const params = {
+      query: {
+        limit: request.limit,
+        ...(request.pid && { project_id: request.pid }),
+        ...request.filters,
+        ...(request.page > 1 && { page: request.page }),
+      },
+    }
+    return checked(api.GET('/api/bugs', { params, signal }))
+  },
+  {
+    keepPreviousData: (next, prev) => Boolean(next.ids && prev.ids && next.pid === prev.pid),
+  },
+)
 watch(issues.data, (result) => {
   if (!result) return
   reporters.value = result.reporters
@@ -374,55 +380,60 @@ function reset() {
         @retry="refresh"
       />
       <template v-if="issues.data.value && !error">
-        <IssueList
-          v-if="filtered.length"
-          :issues="filtered"
-          :project-names="projectNames"
-          :detail-query="detailQuery"
-        />
-        <div v-else class="empty-state">
-          <span class="icon-tile"
-            ><SearchX v-if="active" :size="22" /><Inbox v-else :size="22"
-          /></span>
-          <h3>{{ emptyTitle }}</h3>
-          <p v-if="emptyStatus" class="quiet">
-            {{
-              status === OPEN_STATUS_FILTER
-                ? '当前可见项目里没有未关闭的问题。'
-                : '当前可见项目里没有处于这个状态的问题。'
-            }}
-          </p>
-          <p v-else-if="active" class="quiet">试试其他关键词，或清除筛选查看全部问题。</p>
-          <p v-else-if="previewEmpty" class="quiet">可以先预览主分支，发现问题后再提交。</p>
-          <p v-else-if="project" class="quiet">发现问题时，描述发生了什么，并按需附上截图。</p>
-          <p v-else class="quiet">当前可见项目还没有提交的问题。</p>
-          <button
-            v-if="active && project"
-            class="button button-secondary"
-            type="button"
-            @click="reset"
-          >
-            清空筛选
-          </button>
-          <div v-else-if="project" class="inline-actions">
-            <RouterLink
-              v-if="previewEmpty"
-              class="button button-primary"
-              :to="{ name: 'project-preview', params: { pid: project.id } }"
-              ><Eye :size="15" /> 预览项目</RouterLink
-            >
-            <RouterLink
+        <div
+          class="issue-results"
+          :class="{ 'is-stale': issues.stale.value }"
+          :aria-busy="reloading || undefined"
+        >
+          <IssueList
+            v-if="filtered.length"
+            :issues="filtered"
+            :project-names="projectNames"
+            :detail-query="detailQuery"
+          />
+          <div v-else class="empty-state">
+            <span class="icon-tile"
+              ><SearchX v-if="active" :size="22" /><Inbox v-else :size="22"
+            /></span>
+            <h3>{{ emptyTitle }}</h3>
+            <p v-if="emptyStatus" class="quiet">
+              {{
+                status === OPEN_STATUS_FILTER
+                  ? '当前可见项目里没有未关闭的问题。'
+                  : '当前可见项目里没有处于这个状态的问题。'
+              }}
+            </p>
+            <p v-else-if="active" class="quiet">试试其他关键词，或清除筛选查看全部问题。</p>
+            <p v-else-if="previewEmpty" class="quiet">可以先预览主分支，发现问题后再提交。</p>
+            <p v-else-if="project" class="quiet">发现问题时，描述发生了什么，并按需附上截图。</p>
+            <p v-else class="quiet">当前可见项目还没有提交的问题。</p>
+            <button
+              v-if="active && project"
               class="button button-secondary"
-              :to="{ name: 'report', params: { pid: project.id } }"
-              ><Plus :size="15" /> 提交问题</RouterLink
+              type="button"
+              @click="reset"
             >
+              清空筛选
+            </button>
+            <div v-else-if="project" class="inline-actions">
+              <RouterLink
+                v-if="previewEmpty"
+                class="button button-primary"
+                :to="{ name: 'project-preview', params: { pid: project.id } }"
+                ><Eye :size="15" /> 预览项目</RouterLink
+              >
+              <RouterLink
+                class="button button-secondary"
+                :to="{ name: 'report', params: { pid: project.id } }"
+                ><Plus :size="15" /> 提交问题</RouterLink
+              >
+            </div>
           </div>
         </div>
         <IssuePager
           :page="currentPage"
           :page-size="currentPageSize"
           :total="total"
-          :pending="pending"
           @update:page="setPage"
           @update:page-size="setPageSize"
         />
@@ -432,6 +443,11 @@ function reset() {
 </template>
 
 <style scoped>
+.issue-results.is-stale {
+  pointer-events: none;
+  opacity: 0.6;
+  transition: opacity 120ms linear 80ms;
+}
 .empty-state > .inline-actions {
   margin-top: 6px;
 }

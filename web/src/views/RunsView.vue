@@ -25,6 +25,7 @@ const runs = useQuery(
     ...(cursor.value && { before: cursor.value }),
   })),
   (query, signal) => checked(api.GET('/api/runs/page', { params: { query }, signal })),
+  { keepPreviousData: true },
 )
 const visible = computed(() => runs.data.value?.runs ?? [])
 const hasManualMerge = computed(() =>
@@ -89,27 +90,38 @@ function projectName(id: string) {
         label="正在加载运行记录…"
         @retry="runs.reload"
       >
-        <template v-if="visible.length"
-          ><RunRecord
-            v-for="item in visible"
-            :key="item.id"
-            :run="item"
-            :manually-merged="item.merge_hint === 'manually_merged'"
-            :project-name="projectName(item.project_id)"
-            issue-link
-        /></template>
-        <div v-else class="empty-state">
-          <span class="icon-tile"><History :size="23" /></span>
-          <h3>{{ selected ? '该项目还没有运行记录' : '还没有运行记录' }}</h3>
-          <p class="quiet">当 Agent 接手问题，处理阶段和结果会显示在这里。</p>
-          <button v-if="filter" class="button button-secondary" type="button" @click="filter = ''">
-            查看所有项目
-          </button>
+        <div
+          class="run-results"
+          :class="{ 'is-stale': runs.stale.value }"
+          :aria-busy="runs.reloading.value || undefined"
+        >
+          <template v-if="visible.length"
+            ><RunRecord
+              v-for="item in visible"
+              :key="item.id"
+              :run="item"
+              :manually-merged="item.merge_hint === 'manually_merged'"
+              :project-name="projectName(item.project_id)"
+              issue-link
+          /></template>
+          <div v-else class="empty-state">
+            <span class="icon-tile"><History :size="23" /></span>
+            <h3>{{ selected ? '该项目还没有运行记录' : '还没有运行记录' }}</h3>
+            <p class="quiet">当 Agent 接手问题，处理阶段和结果会显示在这里。</p>
+            <button
+              v-if="filter"
+              class="button button-secondary"
+              type="button"
+              @click="filter = ''"
+            >
+              查看所有项目
+            </button>
+          </div>
         </div>
         <ListPager
           :page="page"
           :has-next="Boolean(runs.data.value?.next_before)"
-          :pending="runs.pending.value"
+          :pending="runs.reloading.value"
           @previous="previous"
           @next="next(runs.data.value?.next_before)"
         />
@@ -122,5 +134,10 @@ function projectName(id: string) {
 .project-filter {
   width: auto;
   max-width: min(45vw, 220px);
+}
+.run-results.is-stale {
+  pointer-events: none;
+  opacity: 0.6;
+  transition: opacity 120ms linear 80ms;
 }
 </style>

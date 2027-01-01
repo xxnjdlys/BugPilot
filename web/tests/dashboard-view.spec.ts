@@ -360,3 +360,47 @@ it('运行记录以 ID 翻页，切换项目清空上一项目游标，查看项
     expect.objectContaining({ params: { query: { project_id: project.id } } }),
   )
 })
+
+it('运行记录翻页请求期间保留当前列表不闪回加载框，后台静默刷新不禁用分页按钮', async () => {
+  vi.useFakeTimers()
+  const context = await dashboardContext()
+  const manualMergeRun = { ...run, id: 90, stage: 'merge' as const, result: 'manual' as const }
+  const firstPage = {
+    ...historyPage([manualMergeRun]),
+    total: 51,
+    next_before: 90 as number | null,
+  }
+  const silentPending = deferred<ReturnType<typeof response<typeof firstPage>>>()
+  const pageTwoPending = deferred<ReturnType<typeof response<typeof firstPage>>>()
+  vi.spyOn(api, 'GET')
+    .mockResolvedValueOnce(response(firstPage))
+    .mockReturnValueOnce(silentPending.promise)
+    .mockReturnValueOnce(pageTwoPending.promise)
+
+  const view = mount(RunsView, {
+    global: { plugins: [context.pinia, context.router], stubs: { RouterLink: RouterLinkStub } },
+  })
+  await flushPromises()
+  expect(view.findAll('.run-record')).toHaveLength(1)
+
+  // 后台 15 秒静默轮询进行中：分页「下一页」按钮不被禁用闪烁
+  await vi.advanceTimersByTimeAsync(15_000)
+  await flushPromises()
+  expect(view.get('.pager button:last-child').attributes('disabled')).toBeUndefined()
+  silentPending.resolve(response(firstPage))
+  await flushPromises()
+
+  // 点击下一页等待响应期间：保留上一页记录与总条数，不退回「正在加载运行记录…」
+  await view.get('.pager button:last-child').trigger('click')
+  await flushPromises()
+  expect(view.text()).not.toContain('正在加载运行记录')
+  expect(view.text()).toContain('51 条记录')
+  expect(view.findAll('.run-record')).toHaveLength(1)
+  expect(view.get('.run-results').classes()).toContain('is-stale')
+  expect(view.get('.pager button:last-child').attributes('disabled')).toBeDefined()
+
+  pageTwoPending.resolve(response({ ...historyPage([run]), total: 51 }))
+  await flushPromises()
+  expect(view.get('.run-results').classes()).not.toContain('is-stale')
+  expect(view.text()).toContain('运行 #8')
+})

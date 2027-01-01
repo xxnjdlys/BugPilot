@@ -888,4 +888,121 @@ describe('分页查询', () => {
     expect(view.get('.issue-pager button[aria-current="page"]').text()).toBe('2')
     expect(view.get('.issue-pager').text()).toContain('第 11–15 条，共 15 条')
   })
+
+  it('切换分页与手动刷新期间保留当前列表、计数与分页栏，不闪回加载占位框', async () => {
+    const { mountList } = await listContext(`/p/${project.id}`)
+    let finishSecond!: (result: { response: Response; data: typeof second }) => void
+    const pendingSecond = new Promise<{ response: Response; data: typeof second }>((resolve) => {
+      finishSecond = resolve
+    })
+    let finishRefresh!: (result: { response: Response; data: typeof second }) => void
+    const pendingRefresh = new Promise<{ response: Response; data: typeof second }>((resolve) => {
+      finishRefresh = resolve
+    })
+    vi.spyOn(api, 'GET')
+      .mockResolvedValueOnce({ response: new Response(), data: first })
+      .mockReturnValueOnce(pendingSecond)
+      .mockReturnValueOnce(pendingRefresh)
+
+    const view = mountList(project)
+    await flushPromises()
+    expect(view.findAll('.issue-row')).toHaveLength(10)
+    expect(view.text()).toContain('共 53 条')
+
+    // 切换到第 2 页：请求未完成期间列表行、标题计数与分页栏均保持挂载，高度不塌缩
+    await view.get('.issue-pager button[aria-label="第 2 页"]').trigger('click')
+    await flushPromises()
+    expect(view.text()).not.toContain('正在加载问题')
+    expect(view.text()).toContain('共 53 条')
+    expect(view.findAll('.issue-row')).toHaveLength(10)
+    expect(view.get('.issue-results').classes()).toContain('is-stale')
+    expect(view.get('.issue-results').attributes('aria-busy')).toBe('true')
+    expect(view.get('.issue-pager button[aria-current="page"]').text()).toBe('2')
+    expect(
+      view.get('.issue-pager button[aria-label="第 3 页"]').attributes('disabled'),
+    ).toBeUndefined()
+
+    finishSecond({ response: new Response(), data: second })
+    await flushPromises()
+    expect(view.get('.issue-results').classes()).not.toContain('is-stale')
+    expect(view.get('.issue-results').attributes('aria-busy')).toBeUndefined()
+    expect(view.get('.issue-row').text()).toContain('次页问题 1')
+
+    // 同页点击「刷新」：保留当前第 2 页列表与分页栏，不标记跨页 stale
+    await view.get('.panel-head button').trigger('click')
+    await flushPromises()
+    expect(view.text()).not.toContain('正在加载问题')
+    expect(view.findAll('.issue-row')).toHaveLength(10)
+    expect(view.get('.issue-results').classes()).not.toContain('is-stale')
+    expect(view.get('.issue-results').attributes('aria-busy')).toBe('true')
+
+    finishRefresh({ response: new Response(), data: second })
+    await flushPromises()
+    expect(view.get('.issue-results').attributes('aria-busy')).toBeUndefined()
+  })
+
+  it('跨页请求失败后清除上一页过渡数据，重试等待期间不回显旧页', async () => {
+    const { mountList } = await listContext(`/p/${project.id}`)
+    let finishRetry!: (result: { response: Response; data: typeof second }) => void
+    const retry = new Promise<{ response: Response; data: typeof second }>((resolve) => {
+      finishRetry = resolve
+    })
+    vi.spyOn(api, 'GET')
+      .mockResolvedValueOnce({ response: new Response(), data: first })
+      .mockRejectedValueOnce(new Error('offline'))
+      .mockReturnValueOnce(retry)
+
+    const view = mountList(project)
+    await flushPromises()
+    await view.get('.issue-pager button[aria-label="第 2 页"]').trigger('click')
+    await flushPromises()
+    expect(view.get('[role=alert]').text()).toContain('无法连接')
+    expect(view.find('.issue-row').exists()).toBe(false)
+
+    await view.get('[role=alert] button').trigger('click')
+    await flushPromises()
+    expect(view.find('.issue-row').exists()).toBe(false)
+    expect(view.text()).toContain('正在加载问题')
+
+    finishRetry({ response: new Response(), data: second })
+    await flushPromises()
+    expect(view.get('.issue-row').text()).toContain('次页问题 1')
+  })
+
+  it('首条问题在吸顶栏下方可见时翻页不强制滚动，滚出吸顶栏上方后才回滚面板顶部', async () => {
+    const topbar = document.createElement('header')
+    topbar.className = 'topbar'
+    topbar.getBoundingClientRect = () => ({ bottom: 56 }) as DOMRect
+    document.body.appendChild(topbar)
+    try {
+      const { mountList } = await listContext(`/p/${project.id}`)
+      vi.spyOn(api, 'GET')
+        .mockResolvedValueOnce({ response: new Response(), data: first })
+        .mockResolvedValueOnce({ response: new Response(), data: second })
+        .mockResolvedValueOnce({ response: new Response(), data: first })
+
+      const view = mountList(project)
+      await flushPromises()
+      const panel = view.get('.panel').element as HTMLElement
+      const scrollSpy = vi.fn()
+      panel.scrollIntoView = scrollSpy
+
+      let firstRowBottom = 120
+      const firstRow = () => view.get('.issue-row').element as HTMLElement
+      firstRow().getBoundingClientRect = () => ({ bottom: firstRowBottom }) as DOMRect
+
+      await view.get('.issue-pager button[aria-label="第 2 页"]').trigger('click')
+      await flushPromises()
+      expect(scrollSpy).not.toHaveBeenCalled()
+
+      firstRowBottom = 40
+      firstRow().getBoundingClientRect = () => ({ bottom: firstRowBottom }) as DOMRect
+      await view.get('.issue-pager button[aria-label="第 1 页"]').trigger('click')
+      await flushPromises()
+      expect(scrollSpy).toHaveBeenCalledTimes(1)
+      expect(scrollSpy).toHaveBeenCalledWith({ block: 'start' })
+    } finally {
+      topbar.remove()
+    }
+  })
 })

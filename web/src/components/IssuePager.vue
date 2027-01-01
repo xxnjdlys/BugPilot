@@ -1,13 +1,18 @@
 <script setup lang="ts">
 import { ChevronLeft, ChevronRight } from 'lucide-vue-next'
 import { computed, useTemplateRef } from 'vue'
-import { PAGE_SIZES, type PageSize, buildPageItems, isPageSize } from '../pagination'
+import {
+  PAGE_SIZES,
+  type PageSize,
+  buildPageItems,
+  isPageSize,
+  scrollPanelIfOutOfView,
+} from '../pagination'
 
-const { page, pageSize, total, pending } = defineProps<{
+const { page, pageSize, total } = defineProps<{
   page: number
   pageSize: PageSize
   total: number
-  pending: boolean
 }>()
 const emit = defineEmits<{
   'update:page': [page: number]
@@ -21,13 +26,9 @@ const rangeStart = computed(() => (safePage.value - 1) * pageSize + 1)
 const rangeEnd = computed(() => Math.min(safePage.value * pageSize, total))
 const items = computed(() => buildPageItems(safePage.value, totalPages.value))
 
-function scrollPanelTop() {
-  controls.value?.closest('.panel')?.scrollIntoView?.({ block: 'start' })
-}
-
 function goTo(target: number) {
-  if (pending || target < 1 || target > totalPages.value || target === safePage.value) return
-  scrollPanelTop()
+  if (target < 1 || target > totalPages.value || target === safePage.value) return
+  scrollPanelIfOutOfView(controls.value)
   emit('update:page', target)
 }
 
@@ -36,7 +37,7 @@ function changeSize(event: Event) {
   if (!(target instanceof HTMLSelectElement)) return
   const nextSize = Number(target.value)
   if (!isPageSize(nextSize) || nextSize === pageSize) return
-  scrollPanelTop()
+  scrollPanelIfOutOfView(controls.value)
   emit('update:pageSize', nextSize)
 }
 </script>
@@ -52,7 +53,6 @@ function changeSize(event: Event) {
           class="input pager-size-select"
           aria-label="每页显示条数"
           :value="String(pageSize)"
-          :disabled="pending"
           @change="changeSize"
         >
           <option v-for="option in PAGE_SIZES" :key="option" :value="String(option)">
@@ -65,7 +65,7 @@ function changeSize(event: Event) {
       <button
         type="button"
         class="button button-secondary pager-step"
-        :disabled="pending || safePage <= 1"
+        :disabled="safePage <= 1"
         @click="goTo(safePage - 1)"
       >
         <ChevronLeft :size="15" /> 上一页
@@ -80,7 +80,6 @@ function changeSize(event: Event) {
             type="button"
             class="button button-secondary mono pager-page"
             :class="{ 'is-current': item === safePage }"
-            :disabled="pending && item !== safePage"
             :aria-label="`第 ${item} 页`"
             :aria-current="item === safePage ? 'page' : undefined"
             @click="goTo(item)"
@@ -95,7 +94,7 @@ function changeSize(event: Event) {
       <button
         type="button"
         class="button button-secondary pager-step"
-        :disabled="pending || safePage >= totalPages"
+        :disabled="safePage >= totalPages"
         @click="goTo(safePage + 1)"
       >
         下一页 <ChevronRight :size="15" />
