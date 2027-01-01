@@ -767,8 +767,8 @@ class CLIEnhancedFlowTest(unittest.TestCase):
             patch.object(domain, "status_summary", return_value={"configured": True}),
             patch.object(domain, "active_hostname", return_value="demo.example.org"),
             patch.object(domain, "diagnose_dns", return_value={"ok": True}),
-            patch("bugpilot.__main__.refresh_qr_codes"),
-            patch("bugpilot.__main__._prompt_secret") as prompt,
+            patch("bugpilot.cli.domain_cert.refresh_qr_codes"),
+            patch("bugpilot.cli.domain_cert._prompt_secret") as prompt,
         ):
             for flags in (["--json", "set"], ["set", "--json"]):
                 code, out, err = self.run_cli(
@@ -1355,7 +1355,9 @@ class CLIEnhancedFlowTest(unittest.TestCase):
                 android, "discover_signing_candidates", return_value=[]
             ) as apk,
             patch.object(ios, "discover_signing_candidates", return_value=[]) as ipa,
-            patch("bugpilot.__main__._recent_download_certs", return_value=[]) as certs,
+            patch(
+                "bugpilot.cli.preview_wizards._recent_download_certs", return_value=[]
+            ) as certs,
         ):
             self.assertEqual(
                 _pick_android_cert(self.repo, "org.test", "", None, None, ui),

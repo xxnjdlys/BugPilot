@@ -76,6 +76,8 @@ REQUIRED = (
     "src/bugpilot/cli/parser.py",
     "src/bugpilot/cli/onboarding.py",
     "src/bugpilot/cli/diagnostics.py",
+    "src/bugpilot/cli/domain_cert.py",
+    "src/bugpilot/cli/preview_wizards.py",
     "src/bugpilot/operations.py",
     "src/bugpilot/project_views.py",
     "src/bugpilot/attachments.py",

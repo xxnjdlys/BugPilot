@@ -48,7 +48,6 @@ from . import (
     operations,
     project_views,
     security,
-    worker,
 )
 from .models import (
     Comment,
@@ -463,13 +462,10 @@ def _maybe_queue_immediate_run(
             False,
             "当前身份为项目成员，已加入待处理队列，将由定时扫描或管理员触发运行",
         )
-    if os.getenv("BUGPILOT_PREVIEW_ID"):
-        return False, "隔离预览副本内不能请求修复，问题已入队保存"
-    project = db.project(ctx.conn, ctx.require(pid), admin=True)
-    if project.blockers:
-        return False, "项目存在预检阻塞项，暂未请求修复：" + "；".join(project.blockers)
-    if worker.queue_request(ctx.conn, pid):
-        background_tasks.add_task(worker.wake_requests)
+    try:
+        operations.request_run(pid, background_tasks, ctx)
+    except HTTPException as exc:
+        return False, str(exc.detail)
     return True, "修复请求已排队，请等待执行。"
 
 

@@ -1074,7 +1074,10 @@ class InitTest(unittest.TestCase):
             with (
                 chdir(self.repo),
                 patch.dict(os.environ, self.env),
-                patch("bugpilot.__main__._recent_download_keys", return_value=[]),
+                patch(
+                    "bugpilot.cli.preview_wizards._recent_download_keys",
+                    return_value=[],
+                ),
                 patch("sys.stdin", io.StringIO(replies)),
                 patch("sys.stdin.isatty", return_value=True),
                 redirect_stdout(output),
@@ -1139,7 +1142,10 @@ class InitTest(unittest.TestCase):
             with (
                 chdir(self.repo),
                 patch.dict(os.environ, self.env),
-                patch("bugpilot.__main__._recent_download_keys", return_value=[]),
+                patch(
+                    "bugpilot.cli.preview_wizards._recent_download_keys",
+                    return_value=[],
+                ),
                 patch("sys.stdin", io.StringIO(stop_replies)),
                 patch("sys.stdin.isatty", return_value=True),
                 redirect_stdout(stop_out),
@@ -1212,7 +1218,10 @@ class InitTest(unittest.TestCase):
             with (
                 chdir(self.repo),
                 patch.dict(os.environ, self.env),
-                patch("bugpilot.__main__._recent_download_certs", return_value=[]),
+                patch(
+                    "bugpilot.cli.preview_wizards._recent_download_certs",
+                    return_value=[],
+                ),
                 patch("sys.stdin", io.StringIO(replies)),
                 patch("sys.stdin.isatty", return_value=True),
                 redirect_stdout(output),

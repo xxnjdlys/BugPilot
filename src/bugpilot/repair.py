@@ -90,6 +90,8 @@ _PROTECTED = frozenset(
                 "cli/parser.py",
                 "cli/onboarding.py",
                 "cli/diagnostics.py",
+                "cli/domain_cert.py",
+                "cli/preview_wizards.py",
                 "operations.py",
                 "project_views.py",
                 "attachments.py",
