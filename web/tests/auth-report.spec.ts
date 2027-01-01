@@ -308,8 +308,10 @@ describe('提报表单', () => {
           params: { query: { project_id: project.id, status: 'open', limit: 20 } },
         }),
       )
-      expect(view.get('.report-wayfinding').text()).toContain('返回问题列表')
-      expect(view.get('.report-wayfinding').text()).toContain('正在提交新问题')
+      const back = view.get('.report-panel .panel-head').getComponent(RouterLinkStub)
+      expect(back.text()).toContain('返回问题列表')
+      expect(back.props('to')).toEqual({ name: 'project', params: { pid: project.id } })
+      expect(view.text()).not.toContain('正在提交新问题')
 
       const triage = view.get('[data-od-id="report-triage"]')
       expect(triage.get('h2').text()).toBe('近期未关闭问题')

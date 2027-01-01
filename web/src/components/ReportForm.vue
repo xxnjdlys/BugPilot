@@ -303,7 +303,7 @@ function submit() {
 .draft-notice span {
   gap: 6px;
 }
-@media (max-width: 600px) {
+@media (max-width: 600px), (min-width: 1061px) and (max-width: 1200px) {
   .description-heading {
     justify-content: space-between;
     column-gap: 4px;
@@ -320,9 +320,31 @@ function submit() {
   }
 }
 .report-description {
-  min-height: 125px;
-  field-sizing: content;
-  max-height: 22rem;
+  min-height: 100px;
+  height: clamp(125px, 19vh, 22rem);
+  overflow-y: auto;
+}
+@media (min-width: 1061px) {
+  .form-stack {
+    gap: 12px;
+  }
+  .form-stack :deep(.picker-top) {
+    flex-wrap: nowrap;
+  }
+}
+@media (min-width: 1061px) and ((max-height: 899px) or (max-width: 1399px)) {
+  .form-stack {
+    gap: 8px;
+  }
+  .inset {
+    padding: 10px 16px;
+  }
+  .report-description {
+    height: clamp(100px, 100vh - 650px, 171px);
+  }
+  .form-stack :deep(.picker) {
+    padding-block: 6px;
+  }
 }
 .location-hints {
   display: flex;

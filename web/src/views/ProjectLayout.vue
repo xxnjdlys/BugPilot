@@ -71,7 +71,6 @@ const hasHeaderActions = computed(() => Boolean(workspace.user?.admin) || !isRep
         <div class="project-identity">
           <span class="icon-tile"><Boxes :size="23" /></span>
           <div class="project-heading">
-            <p class="section-caption">项目</p>
             <h1>{{ project.name }}</h1>
             <div class="project-meta" aria-label="项目属性">
               <span class="project-meta-item">
@@ -164,31 +163,34 @@ const hasHeaderActions = computed(() => Boolean(workspace.user?.admin) || !isRep
 
 <style scoped>
 .project-header {
-  align-items: flex-end;
+  align-items: center;
   margin-bottom: 16px;
 }
 .project-identity {
   display: flex;
-  align-items: flex-start;
+  flex: 1 1 360px;
+  align-items: center;
   gap: 12px;
 }
 .project-heading {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 16px;
   min-width: 0;
+}
+.project-heading h1 {
+  font-size: 26px;
 }
 .project-identity .icon-tile {
   width: 46px;
   height: 46px;
-  margin-top: 2px;
-}
-.project-identity .section-caption {
-  margin-bottom: 2px;
 }
 .project-meta {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
   gap: 4px 0;
-  margin-top: 6px;
   font-size: 13px;
   line-height: 1.45;
   color: var(--ink-2);

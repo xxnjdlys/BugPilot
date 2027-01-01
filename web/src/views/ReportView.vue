@@ -143,228 +143,190 @@ function retry() {
 </script>
 
 <template>
-  <div class="stack report-workspace">
-    <div class="report-wayfinding">
-      <RouterLink
-        class="button button-minimal"
-        :to="{ name: 'project', params: { pid: project.id } }"
-      >
-        <ArrowLeft :size="16" /> 返回问题列表
-      </RouterLink>
-      <span class="wayfinding-crumb" aria-current="page">
-        <span class="wayfinding-lamp" aria-hidden="true"></span>
-        <span>正在提交新问题</span>
-      </span>
-    </div>
-    <div class="report-grid">
-      <section class="panel report-panel" aria-labelledby="report-title" data-od-id="report-form">
-        <div class="panel-head">
-          <div>
-            <h2 id="report-title">提交问题</h2>
-            <p class="quiet small">说个大概就行，其余信息可以稍后补充。</p>
-          </div>
+  <div class="report-grid">
+    <section class="panel report-panel" aria-labelledby="report-title" data-od-id="report-form">
+      <div class="panel-head">
+        <div>
+          <h2 id="report-title">提交问题</h2>
+          <p class="quiet small">说个大概就行，其余信息可以稍后补充。</p>
         </div>
-        <ReportForm
-          v-model="files"
-          :assistant="provider ? { pid: project.id, provider } : undefined"
-          :pending="pending"
-          :created="number !== undefined"
-          :error="error"
-          :progress="message"
-          :awaiting-images="awaitingImages"
-          @draft-change="onDraftChange"
-          @submit="submit"
-          @retry="retry"
-          @refresh-provider="refreshProvider"
+        <RouterLink
+          class="button button-minimal"
+          :to="{ name: 'project', params: { pid: project.id } }"
         >
-          <template #cancel>
-            <RouterLink
-              v-if="!pending && number !== undefined"
-              class="button button-secondary"
-              :to="{ name: 'issue', params: { pid: project.id, number } }"
-              >查看已创建的问题</RouterLink
-            >
-            <RouterLink
-              v-else-if="!pending"
-              class="button button-secondary"
-              :to="{ name: 'project', params: { pid: project.id } }"
-              >取消</RouterLink
-            >
-          </template>
-        </ReportForm>
-      </section>
+          <ArrowLeft :size="16" /> 返回问题列表
+        </RouterLink>
+      </div>
+      <ReportForm
+        v-model="files"
+        :assistant="provider ? { pid: project.id, provider } : undefined"
+        :pending="pending"
+        :created="number !== undefined"
+        :error="error"
+        :progress="message"
+        :awaiting-images="awaitingImages"
+        @draft-change="onDraftChange"
+        @submit="submit"
+        @retry="retry"
+        @refresh-provider="refreshProvider"
+      >
+        <template #cancel>
+          <RouterLink
+            v-if="!pending && number !== undefined"
+            class="button button-secondary"
+            :to="{ name: 'issue', params: { pid: project.id, number } }"
+            >查看已创建的问题</RouterLink
+          >
+          <RouterLink
+            v-else-if="!pending"
+            class="button button-secondary"
+            :to="{ name: 'project', params: { pid: project.id } }"
+            >取消</RouterLink
+          >
+        </template>
+      </ReportForm>
+    </section>
 
-      <aside class="report-aside" aria-label="提报参考信息">
-        <section
-          class="panel triage-panel triage-panel-issues"
-          :class="{ 'is-matching': similarMatches.length > 0 }"
-          aria-labelledby="recent-issues-title"
-          data-od-id="report-triage"
-        >
-          <div class="panel-head triage-head">
-            <div>
-              <h2 id="recent-issues-title">
-                {{ similarMatches.length ? '可能相关的问题' : '近期未关闭问题' }}
-              </h2>
-              <p class="quiet small" role="status">
-                {{
-                  similarMatches.length
-                    ? `找到 ${similarMatches.length} 条相似问题，提交前可先确认`
-                    : openIssuesTotal
-                      ? `本项目现有 ${openIssuesTotal} 条未关闭问题`
-                      : '当前没有未关闭问题'
-                }}
-              </p>
-            </div>
-            <span
-              v-if="similarMatches.length"
-              class="triage-count is-match mono"
-              aria-hidden="true"
-              >{{ similarMatches.length }}</span
-            >
-            <span v-else-if="openIssuesTotal" class="triage-count mono" aria-hidden="true">{{
-              openIssuesTotal
-            }}</span>
+    <aside class="report-aside" aria-label="提报参考信息">
+      <section
+        class="panel triage-panel triage-panel-issues"
+        :class="{ 'is-matching': similarMatches.length > 0 }"
+        aria-labelledby="recent-issues-title"
+        data-od-id="report-triage"
+      >
+        <div class="panel-head triage-head">
+          <div>
+            <h2 id="recent-issues-title">
+              {{ similarMatches.length ? '可能相关的问题' : '近期未关闭问题' }}
+            </h2>
+            <p class="quiet small" role="status">
+              {{
+                similarMatches.length
+                  ? `找到 ${similarMatches.length} 条相似问题，提交前可先确认`
+                  : openIssuesTotal
+                    ? `本项目现有 ${openIssuesTotal} 条未关闭问题`
+                    : '当前没有未关闭问题'
+              }}
+            </p>
           </div>
-          <AsyncState
-            v-if="(recentOpen.pending.value && !recentOpen.data.value) || recentOpen.error.value"
-            :pending="recentOpen.pending.value && !recentOpen.data.value"
-            :error="recentOpen.error.value"
-            label="正在加载近期问题…"
-            @retry="recentOpen.reload"
-          />
-          <template v-else-if="displayedIssues.length">
-            <ul class="triage-list">
-              <li v-for="item in displayedIssues" :key="item.number">
-                <RouterLink
-                  class="triage-item"
-                  :to="{ name: 'issue', params: { pid: project.id, number: item.number } }"
-                  target="_blank"
-                  rel="noopener"
-                >
-                  <div class="triage-item-top">
-                    <span class="mono triage-id">#{{ item.number }}</span>
-                    <StatusBadge :status="item.status" />
-                    <ArrowUpRight class="quiet triage-open" :size="14" aria-hidden="true" />
-                  </div>
-                  <strong class="triage-title">{{ issueTitle(item.description) }}</strong>
+          <span
+            v-if="similarMatches.length"
+            class="triage-count is-match mono"
+            aria-hidden="true"
+            >{{ similarMatches.length }}</span
+          >
+          <span v-else-if="openIssuesTotal" class="triage-count mono" aria-hidden="true">{{
+            openIssuesTotal
+          }}</span>
+        </div>
+        <AsyncState
+          v-if="(recentOpen.pending.value && !recentOpen.data.value) || recentOpen.error.value"
+          :pending="recentOpen.pending.value && !recentOpen.data.value"
+          :error="recentOpen.error.value"
+          label="正在加载近期问题…"
+          @retry="recentOpen.reload"
+        />
+        <template v-else-if="displayedIssues.length">
+          <ul class="triage-list">
+            <li v-for="item in displayedIssues" :key="item.number">
+              <RouterLink
+                class="triage-item"
+                :to="{ name: 'issue', params: { pid: project.id, number: item.number } }"
+                target="_blank"
+                rel="noopener"
+              >
+                <div class="triage-item-top">
+                  <span class="mono triage-id">#{{ item.number }}</span>
+                  <StatusBadge :status="item.status" />
                   <span class="quiet small triage-meta">
                     <span v-if="item.module">{{ item.module }}</span>
                     <time class="mono" :datetime="item.updated_at">{{
                       dateText(item.updated_at)
                     }}</time>
                   </span>
-                </RouterLink>
-              </li>
-            </ul>
-            <div class="triage-foot">
-              <RouterLink
-                class="button button-minimal"
-                :to="{ name: 'project', params: { pid: project.id } }"
-              >
-                查看全部问题 <ArrowRight :size="15" />
+                  <ArrowUpRight class="quiet triage-open" :size="14" aria-hidden="true" />
+                </div>
+                <strong class="triage-title">{{ issueTitle(item.description) }}</strong>
               </RouterLink>
-            </div>
-          </template>
-          <p v-else class="triage-empty quiet small">
-            当前没有待跟进的未关闭问题，可以直接提交新问题。
-          </p>
-        </section>
+            </li>
+          </ul>
+          <div class="triage-foot">
+            <RouterLink
+              class="button button-minimal"
+              :to="{ name: 'project', params: { pid: project.id } }"
+            >
+              查看全部问题 <ArrowRight :size="15" />
+            </RouterLink>
+          </div>
+        </template>
+        <p v-else class="triage-empty quiet small">
+          当前没有待跟进的未关闭问题，可以直接提交新问题。
+        </p>
+      </section>
 
-        <section
-          class="panel triage-panel triage-panel-expectation"
-          aria-labelledby="expectation-title"
-          data-od-id="report-expectation"
-        >
-          <div class="panel-head triage-head">
+      <section
+        class="panel triage-panel triage-panel-expectation"
+        aria-labelledby="expectation-title"
+        data-od-id="report-expectation"
+      >
+        <div class="panel-head triage-head">
+          <div>
+            <h2 id="expectation-title">处理预期</h2>
+            <p class="quiet small">当前队列与修复边界</p>
+          </div>
+        </div>
+        <div class="triage-summary">
+          <dl class="queue-strip" aria-label="当前队列概况">
             <div>
-              <h2 id="expectation-title">处理预期</h2>
-              <p class="quiet small">当前队列与修复边界</p>
+              <dt>待处理</dt>
+              <dd class="mono">{{ pendingCount }}</dd>
             </div>
-          </div>
-          <div class="triage-summary">
-            <dl class="queue-strip" aria-label="当前队列概况">
-              <div>
-                <dt>待处理</dt>
-                <dd class="mono">{{ pendingCount }}</dd>
-              </div>
-              <div>
-                <dt>修复中</dt>
-                <dd class="mono">{{ fixingCount }}</dd>
-              </div>
-              <div>
-                <dt>待复测</dt>
-                <dd class="mono">{{ retestCount }}</dd>
-              </div>
-            </dl>
-            <ul class="expectation-list small">
-              <li>
-                <span class="expectation-lamp" :class="repairMetaTone" aria-hidden="true"></span>
-                <span>{{ repairExpectation }}</span>
-              </li>
-              <li>
-                <ShieldAlert :size="15" class="expectation-icon" aria-hidden="true" />
-                <span
-                  >开启自动修复时，描述、评论与截图会发给所选模型服务商；请先对账号、密钥与隐私信息脱敏。</span
-                >
-              </li>
-            </ul>
-          </div>
-        </section>
-      </aside>
-    </div>
+            <div>
+              <dt>修复中</dt>
+              <dd class="mono">{{ fixingCount }}</dd>
+            </div>
+            <div>
+              <dt>待复测</dt>
+              <dd class="mono">{{ retestCount }}</dd>
+            </div>
+          </dl>
+          <ul class="expectation-list small">
+            <li>
+              <span class="expectation-lamp" :class="repairMetaTone" aria-hidden="true"></span>
+              <span>{{ repairExpectation }}</span>
+            </li>
+            <li>
+              <ShieldAlert :size="15" class="expectation-icon" aria-hidden="true" />
+              <span
+                >开启自动修复时，描述、评论与截图会发给所选模型服务商；请先对账号、密钥与隐私信息脱敏。</span
+              >
+            </li>
+          </ul>
+        </div>
+      </section>
+    </aside>
   </div>
 </template>
 
 <style scoped>
-.report-wayfinding {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px 16px;
-}
-.report-wayfinding .button-minimal {
-  background: transparent;
-  padding-inline: 2px;
-}
-.wayfinding-crumb {
-  display: inline-flex;
-  align-items: center;
-  gap: 7px;
-  font-size: 13px;
-  font-weight: 700;
-  color: var(--ink);
-}
-.wayfinding-lamp {
-  width: 9px;
-  height: 9px;
-  flex-shrink: 0;
-  border: 2px solid var(--ink);
-  border-radius: 2px;
-  background: var(--yellow);
-}
 .report-grid {
   display: grid;
-  grid-template-columns: minmax(0, 1fr) minmax(280px, 340px);
-  align-items: stretch;
+  grid-template-columns: minmax(0, 825px) minmax(364px, 1fr);
   gap: 16px;
-  max-width: 1180px;
 }
 .report-panel {
   display: flex;
   flex-direction: column;
-  max-width: 825px;
-  width: 100%;
-  min-height: 580px;
+}
+.report-panel .panel-head,
+.triage-head {
+  flex-wrap: nowrap;
+  padding-block: 10px;
 }
 .report-panel :deep(form) {
   flex: 1;
   display: flex;
   flex-direction: column;
-}
-.report-panel :deep(.report-description) {
-  min-height: 152px;
 }
 .report-panel :deep(.form-actions) {
   margin-top: auto;
@@ -391,6 +353,7 @@ function retry() {
   background: var(--yellow-soft);
 }
 .triage-count {
+  flex: none;
   display: inline-flex;
   align-items: center;
   justify-content: center;
@@ -407,6 +370,8 @@ function retry() {
   background: var(--yellow);
 }
 .triage-list {
+  display: grid;
+  flex: 1;
   margin: 0;
   padding: 0;
   list-style: none;
@@ -416,8 +381,10 @@ function retry() {
 }
 .triage-item {
   display: grid;
-  gap: 4px;
-  padding: 10px 17px;
+  align-content: center;
+  height: 100%;
+  gap: 6px;
+  padding: 6px 17px;
   transition: background-color var(--motion);
 }
 .triage-item:hover {
@@ -427,6 +394,7 @@ function retry() {
   display: flex;
   align-items: center;
   gap: 8px;
+  min-width: 0;
 }
 .triage-id {
   font-size: 13px;
@@ -447,9 +415,14 @@ function retry() {
 }
 .triage-meta {
   display: flex;
-  flex-wrap: wrap;
+  min-width: 0;
   align-items: center;
-  gap: 4px 10px;
+  gap: 10px;
+  white-space: nowrap;
+}
+.triage-meta span {
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 .triage-foot {
   margin-top: auto;
@@ -526,20 +499,60 @@ function retry() {
   margin-top: 3px;
   color: var(--amber-ink);
 }
+@media (min-width: 1061px) {
+  /* 由表单决定两栏高度，匹配结果增减时保持提交按钮的位置。 */
+  .triage-list {
+    contain: size;
+    overflow-y: auto;
+  }
+  .triage-item:focus-visible {
+    outline-offset: -3px;
+  }
+}
+@media (min-width: 1061px) and ((max-height: 899px) or (max-width: 1399px)) {
+  .report-grid .panel-head {
+    padding-block: 6px;
+    min-height: 48px;
+  }
+  .report-grid .panel-head > div {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 0 10px;
+  }
+  .triage-summary {
+    padding-block: 8px;
+    gap: 8px;
+  }
+  .queue-strip > div {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+  }
+  .triage-item {
+    padding-block: 3px;
+    gap: 4px;
+  }
+  .triage-foot {
+    padding-block: 0;
+  }
+}
 @media (max-width: 1060px) {
   .report-grid {
     grid-template-columns: minmax(0, 1fr);
     align-items: start;
   }
-  .report-panel {
-    max-width: none;
-    min-height: 0;
-  }
-  .report-panel :deep(.report-description) {
-    min-height: 125px;
-  }
   .triage-panel-issues {
     flex: none;
+  }
+}
+@media (max-width: 420px) {
+  .triage-item-top {
+    flex-wrap: wrap;
+  }
+  .triage-meta {
+    order: 1;
+    flex-basis: 100%;
   }
 }
 </style>

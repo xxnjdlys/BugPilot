@@ -118,9 +118,11 @@ describe('项目页提示', () => {
     agent.unmount()
   })
 
-  it('将只读项目属性归入左侧元数据副标题行，右侧操作簇仅保留交互触发器', async () => {
+  it('项目名与只读属性归入左侧，右侧仅保留操作按钮', async () => {
     const view = mountLayout({ ...project, access: 'both', unverified: [reason] })
     await flushPromises()
+    expect(view.get('.project-identity h1').text()).toBe(project.name)
+    expect(view.find('.project-identity .section-caption').exists()).toBe(false)
     const metaTexts = view
       .findAll('.project-identity .project-meta-item > span:last-child')
       .map((node) => node.text())
