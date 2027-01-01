@@ -60,7 +60,7 @@ const similarMatches = computed(() =>
   findSimilarIssues(openBugs.value, draftDescription.value, draftModule.value, 4),
 )
 const displayedIssues = computed(() =>
-  similarMatches.value.length ? similarMatches.value : openBugs.value.slice(0, 5),
+  similarMatches.value.length ? similarMatches.value : openBugs.value.slice(0, 3),
 )
 
 const agentMode = computed(
@@ -194,9 +194,9 @@ function retry() {
         </ReportForm>
       </section>
 
-      <aside class="report-aside stack" aria-label="提报参考信息">
+      <aside class="report-aside" aria-label="提报参考信息">
         <section
-          class="panel triage-panel"
+          class="panel triage-panel triage-panel-issues"
           :class="{ 'is-matching': similarMatches.length > 0 }"
           aria-labelledby="recent-issues-title"
           data-od-id="report-triage"
@@ -272,7 +272,7 @@ function retry() {
         </section>
 
         <section
-          class="panel triage-panel"
+          class="panel triage-panel triage-panel-expectation"
           aria-labelledby="expectation-title"
           data-od-id="report-expectation"
         >
@@ -347,13 +347,42 @@ function retry() {
 .report-grid {
   display: grid;
   grid-template-columns: minmax(0, 1fr) minmax(280px, 340px);
-  align-items: start;
+  align-items: stretch;
   gap: 16px;
   max-width: 1180px;
 }
 .report-panel {
+  display: flex;
+  flex-direction: column;
   max-width: 825px;
   width: 100%;
+  min-height: 580px;
+}
+.report-panel :deep(form) {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+}
+.report-panel :deep(.report-description) {
+  min-height: 152px;
+}
+.report-panel :deep(.form-actions) {
+  margin-top: auto;
+  padding-top: 4px;
+}
+.report-aside {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+  min-width: 0;
+}
+.triage-panel-issues {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+}
+.triage-panel-expectation {
+  flex: none;
 }
 .triage-head h2 {
   font-size: 16px;
@@ -387,8 +416,8 @@ function retry() {
 }
 .triage-item {
   display: grid;
-  gap: 5px;
-  padding: 12px 17px;
+  gap: 4px;
+  padding: 10px 17px;
   transition: background-color var(--motion);
 }
 .triage-item:hover {
@@ -412,9 +441,9 @@ function retry() {
   overflow: hidden;
   overflow-wrap: anywhere;
   font-size: 14px;
-  line-height: 1.45;
+  line-height: 1.4;
   -webkit-box-orient: vertical;
-  -webkit-line-clamp: 2;
+  -webkit-line-clamp: 1;
 }
 .triage-meta {
   display: flex;
@@ -423,16 +452,18 @@ function retry() {
   gap: 4px 10px;
 }
 .triage-foot {
+  margin-top: auto;
   padding: 4px 12px;
   border-top: 1px solid var(--border);
 }
 .triage-empty {
+  flex: 1;
   padding: 18px 17px;
 }
 .triage-summary {
   display: grid;
-  gap: 14px;
-  padding: 15px 17px 17px;
+  gap: 12px;
+  padding: 13px 17px 15px;
 }
 .queue-strip {
   display: grid;
@@ -445,7 +476,7 @@ function retry() {
 .queue-strip > div {
   display: grid;
   gap: 2px;
-  padding: 8px 10px;
+  padding: 7px 10px;
 }
 .queue-strip > div + div {
   border-left: 1.5px solid var(--ink);
@@ -464,7 +495,7 @@ function retry() {
 }
 .expectation-list {
   display: grid;
-  gap: 10px;
+  gap: 8px;
   color: var(--ink-2);
 }
 .expectation-list li {
@@ -498,9 +529,17 @@ function retry() {
 @media (max-width: 1060px) {
   .report-grid {
     grid-template-columns: minmax(0, 1fr);
+    align-items: start;
   }
   .report-panel {
     max-width: none;
+    min-height: 0;
+  }
+  .report-panel :deep(.report-description) {
+    min-height: 125px;
+  }
+  .triage-panel-issues {
+    flex: none;
   }
 }
 </style>
