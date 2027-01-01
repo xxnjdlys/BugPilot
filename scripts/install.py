@@ -25,6 +25,7 @@ import sys
 import tempfile
 import time
 from contextlib import ExitStack, closing, contextmanager
+from datetime import datetime
 
 
 SOURCE = Path(__file__).resolve().parents[1]
@@ -1955,7 +1956,133 @@ def prepare_upgrade(root, previous, release, snapshots, loaded, services, before
     atomic_write(folder / "manifest.json", record)
     atomic_write(root / UPGRADE, record)
     print(f"升级前数据库一致性备份已校验：{backup}")
-    return digest
+    return state
+
+
+def _backup_files(folder):
+    """Only private directories of single-link, user-owned regular files."""
+    info = folder.lstat()
+    if (
+        not stat.S_ISDIR(info.st_mode)
+        or info.st_uid != os.getuid()
+        or info.st_mode & 0o077
+    ):
+        raise InstallError("备份目录不安全")
+    files = {p.name: p.lstat() for p in folder.iterdir()}
+    if any(
+        not stat.S_ISREG(f.st_mode)
+        or f.st_nlink != 1
+        or f.st_uid != os.getuid()
+        or f.st_mode & 0o077
+        for f in files.values()
+    ):
+        raise InstallError("备份包含非受管文件")
+    return files
+
+
+def _check_snapshot(folder, files, required, digest):
+    wal = DATABASE + "-wal"
+    if (
+        set(files) - {wal, DATABASE + "-shm"} != required | {DATABASE}
+        or (wal in files and files[wal].st_size)
+        or checksum(folder / DATABASE) != digest
+    ):
+        raise InstallError("数据库快照不匹配")
+
+
+def _upgrade_backup(folder, latest):
+    """Verify a complete backup before returning the files it owns."""
+    files = _backup_files(folder)
+    state = json.loads(regular_bytes(folder / "manifest.json"))
+    if (
+        not isinstance(state, dict)
+        or state.keys() != latest.keys()
+        or state["candidate"] != folder.name
+        or not isinstance(state["previous"], str)
+        or not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+-[\w-]+", state["previous"])
+        or state["previous"] == folder.name
+    ):
+        raise InstallError("升级清单不匹配")
+    required = {"manifest.json"}
+    if state["caddy"] is not None:
+        required.add("Caddyfile")
+        if "Caddyfile" not in files or checksum(folder / "Caddyfile") != state["caddy"]:
+            raise InstallError("回滚配置不匹配")
+    current = folder.name == latest["candidate"]
+    if current and state != latest:
+        raise InstallError("本次升级清单已变化")
+    if current or set(files) != required:
+        _check_snapshot(folder, files, required, state["sha256"])
+        return [(folder, files)]
+
+    # A config-only rollback record may have a separate, dated full snapshot.
+    # Never prune standalone snapshots by name or age alone.
+    matches = list(folder.parent.glob(f"snapshot-????????-??????-{folder.name}"))
+    if len(matches) != 1:
+        raise InstallError("无法唯一匹配独立快照")
+    snapshot = matches[0]
+    saved = _backup_files(snapshot)
+    meta = json.loads(regular_bytes(snapshot / "snapshot.json"))
+    if (
+        not isinstance(meta, dict)
+        or meta.keys() != {"created_at", "db_release", "user_version", "sha256"}
+        or meta["db_release"] != folder.name
+        or meta["user_version"] != state["to_schema"]
+        or not isinstance(meta["created_at"], str)
+    ):
+        raise InstallError("独立快照与升级清单不匹配")
+    created = datetime.fromisoformat(meta["created_at"])
+    if snapshot.name != f"snapshot-{created:%Y%m%d-%H%M%S}-{folder.name}":
+        raise InstallError("独立快照时间不匹配")
+    _check_snapshot(snapshot, saved, {"snapshot.json"}, meta["sha256"])
+    return [(snapshot, saved), (folder, files)]
+
+
+def _remove_backup(folder, files):
+    # Recheck the whole set before unlinking anything. Never recurse or follow links.
+    fd = os.open(folder, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        if set(os.listdir(fd)) != files.keys():
+            raise InstallError("备份目录内容已变化")
+        for name, info in files.items():
+            now = os.stat(name, dir_fd=fd, follow_symlinks=False)
+            if not os.path.samestat(info, now) or info.st_ctime_ns != now.st_ctime_ns:
+                raise InstallError("备份文件已变化")
+        for name in files:
+            os.unlink(name, dir_fd=fd)
+    finally:
+        os.close(fd)
+    folder.rmdir()
+
+
+def prune_upgrade_backups(root, latest):
+    """Run under the installation lock, outside activation and its recovery path."""
+    backups = root / "backups"
+    current = backups / latest["candidate"]
+    try:
+        if (
+            present(root / UPGRADE)
+            or current_release(root) != root / "versions" / current.name
+            or backups.is_symlink()
+            or backups.stat().st_uid != os.getuid()
+            or backups.stat().st_mode & 0o077
+        ):
+            raise InstallError("无法确认本次升级状态")
+        _upgrade_backup(current, latest)
+        folders = list(backups.iterdir())
+    except (InstallError, OSError, ValueError, RecursionError) as exc:
+        print(f"升级已完成，未清理历史备份：{exc}", file=sys.stderr)
+        return
+    for folder in folders:
+        if folder == current or not re.fullmatch(
+            r"[0-9]+\.[0-9]+\.[0-9]+-[\w-]+", folder.name
+        ):
+            continue
+        try:
+            for path, files in _upgrade_backup(folder, latest):
+                _remove_backup(path, files)
+        except (InstallError, OSError, ValueError, RecursionError) as exc:
+            print(f"升级已完成，未能清理旧备份 {folder.name}：{exc}", file=sys.stderr)
 
 
 def recover_upgrade(root, targets, agents):
@@ -2091,6 +2218,7 @@ def recover_upgrade(root, targets, agents):
         if committed
         else "已恢复升级前的程序和服务，数据库未被覆盖。"
     )
+    return state if committed else None
 
 
 def sandbox_exec_usable():
@@ -2481,7 +2609,7 @@ def activate(
     try:
         if previous and database_present(root):
             guard = sqlite3.connect((root / DATABASE).as_uri() + "?mode=rw", uri=True)
-            digest = prepare_upgrade(
+            state = prepare_upgrade(
                 root,
                 previous,
                 release,
@@ -2491,6 +2619,7 @@ def activate(
                 before,
                 guard,
             )
+            digest = state["sha256"]
         for label in loaded:
             agents.stop(label)
             stopped.append(label)
@@ -2587,6 +2716,8 @@ def activate(
         if guard:
             guard.close()
     refresh_qr(targets["bugpilot"])
+    if guard:
+        prune_upgrade_backups(root, state)
 
 
 def main(argv=None):
@@ -2699,7 +2830,7 @@ def main(argv=None):
             )
         with installation_lock(root), idle_worker(root):
             try:
-                recover_upgrade(
+                recovered = recover_upgrade(
                     root, targets, None if args.no_services else LaunchAgents(plists)
                 )
             except (Exception, KeyboardInterrupt) as exc:
@@ -2707,6 +2838,8 @@ def main(argv=None):
                     f"自动恢复未完成，保留现场。{exc} 请检查 {root / UPGRADE}、"
                     "backups、current 和服务日志，勿覆盖数据库或手动切换版本。"
                 ) from exc
+            if recovered:
+                prune_upgrade_backups(root, recovered)
         print("本次仅处理上一次中断的升级，请核对当前版本和服务。")
         return
     if args.action == "rollback":

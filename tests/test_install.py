@@ -2694,6 +2694,173 @@ class InstallerTests(unittest.TestCase):
         (release / "Caddyfile").write_text(caddy_text)
         return release
 
+    def _next_upgrade(self, root, previous, args, suffix):
+        release = self._stage_release(root, previous, suffix)
+        targets = args[4]
+        return (
+            root,
+            previous,
+            release,
+            args[3],
+            targets,
+            install.owned_files(previous, targets),
+            None,
+            [],
+            None,
+        )
+
+    def test_upgrade_replaces_paired_snapshot_but_preserves_manual_backups(self):
+        root, _, first, conn, args = self.legacy_upgrade()
+        install.activate(*args)
+        backups = root / "backups"
+        # An earlier standalone full snapshot is paired with a config-only
+        # rollback directory. Only this pair should be superseded.
+        for path in (backups / first.name).glob("bugpilot.sqlite3*"):
+            path.unlink()
+        snapshot = backups / f"snapshot-20270101-123456-{first.name}"
+        snapshot.mkdir(mode=0o700)
+        digest = install.snapshot_database(root, snapshot / install.DATABASE)
+        install.atomic_write(
+            snapshot / "snapshot.json",
+            json.dumps(
+                {
+                    "created_at": "2027-01-01T12:34:56+08:00",
+                    "db_release": first.name,
+                    "user_version": conn.execute("PRAGMA user_version").fetchone()[0],
+                    "sha256": digest,
+                }
+            ).encode(),
+        )
+        manual = backups / "manual"
+        shutil.copytree(snapshot, manual)
+        (backups / "notes").write_text("keep")
+        next_args = self._next_upgrade(root, first, args, "next")
+        install.activate(*next_args)
+        self.assertEqual(
+            set(backups.iterdir()),
+            {backups / next_args[2].name, manual, backups / "notes"},
+        )
+        self.assertEqual(install.checksum(manual / install.DATABASE), digest)
+        self.assertEqual((backups / "notes").read_text(), "keep")
+
+    def test_upgrade_prunes_only_verified_managed_backup_files(self):
+        root, _, first, conn, args = self.legacy_upgrade()
+        install.activate(*args)
+        backups = root / "backups"
+        good = backups / first.name
+        outside = self.base / "outside"
+        shutil.copytree(good, outside)
+        (backups / "0.1.1-link").symlink_to(outside)
+        for kind in ("extra", "symlink", "hardlink", "damaged", "unknown"):
+            folder = backups / f"0.1.1-{kind}"
+            shutil.copytree(good, folder)
+            manifest = folder / "manifest.json"
+            state = json.loads(manifest.read_bytes())
+            state["candidate"] = folder.name
+            manifest.write_text(json.dumps(state))
+            db = folder / install.DATABASE
+            if kind == "extra":
+                (folder / "personal").write_text("keep")
+            elif kind == "symlink":
+                db.unlink()
+                db.symlink_to(outside / install.DATABASE)
+            elif kind == "hardlink":
+                db.unlink()
+                db.hardlink_to(outside / install.DATABASE)
+            elif kind == "damaged":
+                db.write_bytes(b"broken")
+            else:
+                manifest.write_text("not json")
+        protected = set(backups.iterdir()) - {good}
+        next_args = self._next_upgrade(root, first, args, "next")
+        with redirect_stderr(StringIO()):
+            install.activate(*next_args)
+        self.assertFalse(good.exists())
+        for folder in protected:
+            self.assertTrue((folder / install.DATABASE).is_file())
+            self.assertTrue((folder / "manifest.json").exists())
+        self.assertTrue((backups / "0.1.1-link").is_symlink())
+        self.assertEqual((backups / "0.1.1-extra/personal").read_text(), "keep")
+        self.assertTrue((outside / install.DATABASE).is_file())
+
+    def test_upgrade_prunes_only_after_committed_recovery(self):
+        root, _, first, conn, args = self.legacy_upgrade()
+        install.activate(*args)
+        backups = root / "backups"
+        old = backups / first.name / install.DATABASE
+        digest = install.checksum(old)
+        migrate = install.migrate
+
+        def interrupt(candidate, home, expected=""):
+            if not expected or candidate.name.endswith("-committed"):
+                migrate(candidate, home, expected)
+            if expected:
+                raise SystemExit(1)
+
+        for suffix in ("aborted", "committed"):
+            next_args = self._next_upgrade(root, first, args, suffix)
+            with (
+                patch.object(install, "migrate", side_effect=interrupt),
+                self.assertRaises(SystemExit),
+            ):
+                install.activate(*next_args)
+            self.assertTrue((root / install.UPGRADE).exists())
+            self.assertEqual(install.checksum(old), digest)
+            install.main(["upgrade", "--no-services"])
+            if suffix == "aborted":
+                self.assertEqual(install.current_release(root), first)
+                self.assertEqual(install.checksum(old), digest)
+        self.assertEqual(install.current_release(root), next_args[2])
+        self.assertEqual(list(backups.iterdir()), [backups / next_args[2].name])
+
+    def test_upgrade_rechecks_new_backup_before_deleting_old_one(self):
+        root, _, first, _, args = self.legacy_upgrade()
+        install.activate(*args)
+        old = root / "backups" / first.name / install.DATABASE
+        digest = install.checksum(old)
+        next_args = self._next_upgrade(root, first, args, "next")
+        latest = root / "backups" / next_args[2].name
+
+        def damage_after_cutover(wrapper):
+            self.assertFalse((root / install.UPGRADE).exists())
+            (latest / install.DATABASE).write_bytes(b"damaged")
+
+        with (
+            patch.object(install, "refresh_qr", side_effect=damage_after_cutover),
+            redirect_stderr(StringIO()) as warnings,
+        ):
+            install.activate(*next_args)
+        self.assertIn("未清理历史备份", warnings.getvalue())
+        self.assertEqual(install.checksum(old), digest)
+        self.assertEqual(install.current_release(root), next_args[2])
+
+    def test_cleanup_error_does_not_reverse_a_successful_upgrade(self):
+        root, _, first, _, args = self.legacy_upgrade()
+        install.activate(*args)
+        next_args = self._next_upgrade(root, first, args, "next")
+        unlink = os.unlink
+        old = (root / "backups" / first.name).stat()
+
+        def deny_old_files(path, **kwargs):
+            fd = kwargs.get("dir_fd")
+            if fd is not None and os.path.samestat(os.fstat(fd), old):
+                raise PermissionError("busy")
+            unlink(path, **kwargs)
+
+        with (
+            patch.object(os, "unlink", side_effect=deny_old_files),
+            redirect_stderr(StringIO()) as warnings,
+        ):
+            install.activate(*next_args)
+        self.assertIn("未能清理旧备份", warnings.getvalue())
+        self.assertEqual(install.current_release(root), next_args[2])
+        self.assertFalse((root / install.UPGRADE).exists())
+        self.assertTrue((root / "backups" / first.name / install.DATABASE).is_file())
+        self.assertTrue(
+            (root / "backups" / next_args[2].name / install.DATABASE).is_file()
+        )
+        self.assertEqual(install.rollback(root, args[4], None, dry_run=True), first)
+
     def test_rollback_switches_back_on_same_schema_and_updates_db_release(self):
         root, old, v1, conn, args = self.legacy_upgrade(services=True)
         wrapper = args[4]["bugpilot"]
@@ -2724,6 +2891,10 @@ class InstallerTests(unittest.TestCase):
                 None,
             )
         self.assertEqual(install.current_release(root), v2)
+        self.assertEqual(
+            list((root / "backups").iterdir()), [root / "backups" / v2.name]
+        )
+        self.assertTrue((root / "backups" / v2.name / install.DATABASE).is_file())
         with (
             patch.object(install, "wait_for_services") as wait,
             redirect_stdout(StringIO()),

@@ -383,6 +383,27 @@ assert not client.get("/api/projects/P0001").json()["enabled"]
             ("P0001", 0)
         ]
         assert conn.execute("PRAGMA integrity_check").fetchone()[0] == "ok"
+    # A second upgrade keeps exactly the new pre-upgrade backup and rollback data.
+    install("upgrade")
+    latest = (data / "current").resolve()
+    folder = data / "backups" / latest.name
+    assert list((data / "backups").iterdir()) == [folder]
+    record = json.loads((folder / "manifest.json").read_bytes())
+    assert record["previous"] == current and record["candidate"] == latest.name
+    with (folder / "bugpilot.sqlite3").open("rb") as stream:
+        assert hashlib.file_digest(stream, "sha256").hexdigest() == record["sha256"]
+    preview = run(
+        sys.executable,
+        "-I",
+        source / "scripts/install.py",
+        "rollback",
+        "--no-services",
+        "--dry-run",
+        cwd=directory,
+    )
+    assert f"from {latest.name} to {current}" in preview
+    api(secret, verify_data)
+    print("second upgrade retained one verified snapshot and a usable rollback record")
     print(
         "preserved: project, admin login, pause flag, bug, image, comment; Git checkout and config unchanged"
     )
