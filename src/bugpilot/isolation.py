@@ -366,6 +366,7 @@ def bash_env(session, *, repositories=(), toolchains=None):
         # No user or system Git configuration: no credentials, no identity to push with.
         "GIT_CONFIG_NOSYSTEM": "1",
         "GIT_CONFIG_GLOBAL": os.devnull,
+        "GIT_OPTIONAL_LOCKS": "0",
         "GIT_CONFIG_COUNT": "2",
         "GIT_CONFIG_KEY_0": "gc.auto",
         "GIT_CONFIG_VALUE_0": "0",
@@ -427,8 +428,8 @@ def _runtime_paths(home: Path) -> list[Path]:
     return directories
 
 
-def bash_profile(task, sources, session, cwd=None, secrets=(), *, readonly_git=False):
-    """Apply the build sandbox's local-test policy to Agent and guide commands."""
+def bash_profile(task, sources, session, cwd=None, secrets=(), *, readonly_git=True):
+    """Apply the build sandbox's local-test policy to Agent and guide commands (Git metadata read-only by default)."""
     from . import db
     from .previews import shared
 

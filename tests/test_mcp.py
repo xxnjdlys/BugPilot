@@ -953,6 +953,24 @@ class McpServerTests(unittest.TestCase):
         self.assertFalse(res_all["isError"])
         self.assertEqual(all_data["total"], 3)
 
+        # 验证 q 关键词与 priority 筛选透传，以及 bugpilot_get_bug 的事件/运行截断
+        res_q, _, q_data = self.call_tool(
+            self.admin_code,
+            "bugpilot_list_bugs",
+            {"project_id": "P0001", "q": "待复测", "priority": 2},
+        )
+        self.assertFalse(res_q["isError"])
+        self.assertEqual(q_data["total"], 1)
+        self.assertEqual(q_data["bugs"][0]["number"], created_numbers[1])
+
+        res_det, _, det_data = self.call_tool(
+            self.admin_code,
+            "bugpilot_get_bug",
+            {"project_id": "P0001", "number": created_numbers[0], "max_events": 1},
+        )
+        self.assertFalse(res_det["isError"])
+        self.assertLessEqual(len(det_data["events"]), 1)
+
 
 if __name__ == "__main__":
     unittest.main()

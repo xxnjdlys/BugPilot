@@ -2299,7 +2299,9 @@ def maintain_if_needed(
             dns_synced = True
             state = load_state(base)
         except Exception as exc:
-            save_state({"last_error": f"同步 DNS 失败：{exc}"[:300]}, base)
+            with _lock_path(base).open("a") as lock:
+                fcntl.flock(lock, fcntl.LOCK_EX)
+                save_state({"last_error": f"同步 DNS 失败：{exc}"[:300]}, base)
     elif current_ip:
         # If we temporarily switched to a zero-cache lanN while an alias's old TTL expired,
         # promote back to the friendly alias once local resolution confirms the new IP.

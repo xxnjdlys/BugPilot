@@ -205,6 +205,36 @@ class AgentIsolationTest(unittest.TestCase):
             self.assertNotEqual(report[op], 0)
         self.assertEqual(self.git("rev-parse", "bugpilot/bug-P0001-1"), self.base)
 
+    def test_default_agent_bash_profile_keeps_source_git_readonly(self):
+        profile = isolation.bash_profile(self.work, [self.source], self.session)
+        self.assertNotIn(".git/objects", profile)
+        self.assertNotIn("refs/heads/bugpilot", profile)
+        env = isolation.bash_env(self.session)
+        self.assertEqual(env.get("GIT_OPTIONAL_LOCKS"), "0")
+        done = subprocess.run(
+            [
+                isolation.SANDBOX,
+                "-p",
+                profile,
+                sys.executable,
+                str(self.script),
+                str(self.work),
+                str(self.source),
+                str(self.port),
+            ],
+            cwd=self.work,
+            env={**env, "BUGPILOT_DATA": str(self.data), "BUGPILOT_PI": str(self.pi)},
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
+        self.assertEqual(done.returncode, 0, done.stderr)
+        report = json.loads(done.stdout)["out"]
+        self.assertEqual(report["worktree"], "ok")
+        for op in ("commit", "other_branch", "repair_branch"):
+            self.assertNotEqual(report[op], 0)
+        self.assertEqual(self.git("rev-parse", "bugpilot/bug-P0001-1"), self.base)
+
     def test_agent_bash_runs_tools_but_cannot_reach_secrets_or_other_git_data(self):
         report = self.run_stand_in()
         self.assertEqual(

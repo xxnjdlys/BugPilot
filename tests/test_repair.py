@@ -984,7 +984,9 @@ echo ok
             temp_script.chmod(0o700)
             profile = session / "bash.sb"
             profile.write_text(
-                isolation.bash_profile(task[0], task[1], session, cwd=task[0])
+                isolation.bash_profile(
+                    task[0], task[1], session, cwd=task[0], readonly_git=False
+                )
             )
             env = isolation.bash_env(session)
             env["BUGPILOT_TASK_ROOT"] = str(task[0])

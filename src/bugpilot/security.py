@@ -1,9 +1,12 @@
+from collections import deque
 import ipaddress
 import os
 import re
+import threading
 import time
 from functools import lru_cache
 
+import httpx
 import jwt
 from fastapi import HTTPException, Request, Response
 from starlette.concurrency import run_in_threadpool
@@ -12,10 +15,81 @@ from starlette.responses import JSONResponse
 from . import db
 from .models import Cloudflare
 
+_AUTH_RATE_WINDOW = 60.0
+_AUTH_RATE_LIMIT = 20
+_AUTH_RATE_LOCK = threading.Lock()
+_AUTH_FAILURES: dict[tuple[str, str], deque[float]] = {}
+
+
+def _auth_rate_key(bucket: str, request: Request) -> tuple[str, str]:
+    access = getattr(request.state, "access_email", "")
+    if isinstance(access, str) and access:
+        return bucket, f"email:{access}"
+    client = (
+        request.client.host if request.client and request.client.host else "unknown"
+    )
+    return bucket, f"ip:{client}"
+
+
+def check_auth_rate_limit(bucket: str, request: Request) -> None:
+    key = _auth_rate_key(bucket, request)
+    now = time.monotonic()
+    cutoff = now - _AUTH_RATE_WINDOW
+    with _AUTH_RATE_LOCK:
+        hits = _AUTH_FAILURES.get(key)
+        if not hits:
+            return
+        while hits and hits[0] <= cutoff:
+            hits.popleft()
+        if not hits:
+            _AUTH_FAILURES.pop(key, None)
+            return
+        if len(hits) >= _AUTH_RATE_LIMIT:
+            raise HTTPException(429, "认证失败次数过多，请稍后重试")
+
+
+def record_auth_failure(bucket: str, request: Request) -> None:
+    key = _auth_rate_key(bucket, request)
+    now = time.monotonic()
+    cutoff = now - _AUTH_RATE_WINDOW
+    with _AUTH_RATE_LOCK:
+        hits = _AUTH_FAILURES.setdefault(key, deque())
+        while hits and hits[0] <= cutoff:
+            hits.popleft()
+        hits.append(now)
+        if len(_AUTH_FAILURES) > 1024:
+            for stale_key in list(_AUTH_FAILURES):
+                bucket_hits = _AUTH_FAILURES[stale_key]
+                while bucket_hits and bucket_hits[0] <= cutoff:
+                    bucket_hits.popleft()
+                if not bucket_hits:
+                    _AUTH_FAILURES.pop(stale_key, None)
+
+
+def clear_auth_rate_limit(bucket: str, request: Request) -> None:
+    key = _auth_rate_key(bucket, request)
+    with _AUTH_RATE_LOCK:
+        _AUTH_FAILURES.pop(key, None)
+
+
+def reset_auth_rate_limits() -> None:
+    with _AUTH_RATE_LOCK:
+        _AUTH_FAILURES.clear()
+
+
+class _NoProxyJWKClient(jwt.PyJWKClient):
+    """Fetch Cloudflare Access JWKS directly without inheriting host proxy env."""
+
+    def fetch_data(self):
+        with httpx.Client(trust_env=False, timeout=self.timeout) as client:
+            resp = client.get(self.uri, headers=self.headers)
+            resp.raise_for_status()
+            return resp.json()
+
 
 @lru_cache(maxsize=2)
 def keys(issuer: str) -> jwt.PyJWKClient:
-    return jwt.PyJWKClient(f"{issuer}/cdn-cgi/access/certs", timeout=5)
+    return _NoProxyJWKClient(f"{issuer}/cdn-cgi/access/certs", timeout=5)
 
 
 def access_email(config: Cloudflare, token: str) -> str:
@@ -126,7 +200,8 @@ async def guard(request: Request, call_next) -> Response:
             or "transfer-encoding" in request.headers
         ):
             return JSONResponse({"detail": "请求需要明确的长度"}, 411)
-        # 安装包上传单独放宽到 512 MiB（/apk 与 /ipa）；MCP JSON-RPC 放宽到 16 MiB（兼容 10 MiB 截图 Base64）；其余写请求保持 200 KB，附件 11 MiB。
+        # 安装包上传单独放宽到 512 MiB（/apk 与 /ipa）；MCP JSON-RPC 放宽到 16 MiB（兼容 10 MiB 截图 Base64）；
+        # 附件 11 MiB，企微二维码 6 MiB（兼容 5 MiB 图片）；其余写请求保持 200 KB。
         limit = (
             512 * 1024 * 1024 + 4096
             if request.url.path.endswith(("/apk", "/ipa"))
@@ -134,6 +209,8 @@ async def guard(request: Request, call_next) -> Response:
             if request.url.path == "/api/mcp"
             else 11 * 1024 * 1024
             if request.url.path.endswith("/attachments")
+            else 6 * 1024 * 1024
+            if request.url.path == "/api/notify/bot-qr"
             else 200000
         )
         if int(size) > limit:
@@ -173,10 +250,12 @@ def authenticate(conn, request: Request):
 
 
 def authenticate_bearer(conn, request: Request):
+    check_auth_rate_limit("bearer", request)
     auth = request.headers.get("authorization", "")
     scheme, _, raw = auth.partition(" ")
     token = raw.strip()
     if scheme.lower() != "bearer" or not token or len(token) > 256:
+        record_auth_failure("bearer", request)
         raise HTTPException(401, "请提供有效的个人邀请码 Bearer 凭证")
     entry = "external" if request.app.state.external else "lan"
     row = conn.execute(
@@ -187,6 +266,12 @@ def authenticate_bearer(conn, request: Request):
         (db.digest(token), entry),
     ).fetchone()
     if not row:
+        record_auth_failure("bearer", request)
         raise HTTPException(401, "邀请码无效或不适用于当前入口")
-    require_identity(request, row["email"], bool(row["admin"]))
+    try:
+        require_identity(request, row["email"], bool(row["admin"]))
+    except HTTPException:
+        record_auth_failure("bearer", request)
+        raise
+    clear_auth_rate_limit("bearer", request)
     return row

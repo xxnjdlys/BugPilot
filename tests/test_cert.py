@@ -114,8 +114,14 @@ class CertTests(unittest.TestCase):
         self.assertIn("certutil -user -addstore Root", win_cmd)
         self.assertIn("https://192.168.1.25:8443/healthz", win_cmd)
 
-        linux_cmd = cert.linux_trust_command("https://192.168.1.25:8443", item.sha256)
-        self.assertIn(item.sha256, linux_cmd)
+        linux_cmd = cert.linux_trust_command(
+            "https://192.168.1.25:8443", item.pem_sha256
+        )
+        self.assertEqual(
+            item.pem_sha256, hashlib.sha256(item.pem_bytes).hexdigest().lower()
+        )
+        self.assertNotEqual(item.pem_sha256, item.sha256)
+        self.assertIn(item.pem_sha256, linux_cmd)
         self.assertIn("sql:$HOME/.pki/nssdb", linux_cmd)
         self.assertIn("https://192.168.1.25:8443/healthz", linux_cmd)
         self.assertNotIn("sudo", linux_cmd)
@@ -141,6 +147,7 @@ class CertTests(unittest.TestCase):
         page = cert.render_setup_html(item, base_url="https://192.168.1.25:8443")
         self.assertIn(item.short_code, page)
         self.assertIn(item.fingerprint, page)
+        self.assertIn(item.pem_sha256, page)
         self.assertIn("/cert/bugpilot-root-ca.mobileconfig", page)
         self.assertIn('<script src="/cert/setup.js" defer></script>', page)
         # Ensure zero inline script blocks (strict CSP compatibility).

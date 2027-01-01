@@ -1833,3 +1833,17 @@ class ApiTest(unittest.TestCase):
         cleaned_alpha, _ = clean_image_bytes(alpha_png.getvalue())
         with Image.open(io.BytesIO(cleaned_alpha)) as out_alpha:
             self.assertEqual(out_alpha.mode, "RGBA")
+
+    def test_login_rate_limits_repeated_invalid_codes(self):
+        from bugpilot import security
+
+        client = self.client()
+        security.reset_auth_rate_limits()
+        try:
+            for _ in range(security._AUTH_RATE_LIMIT):
+                res = client.post("/api/login", json={"code": "wrong-code-12345"})
+                self.assertEqual(res.status_code, 401)
+            blocked = client.post("/api/login", json={"code": "wrong-code-12345"})
+            self.assertEqual(blocked.status_code, 429)
+        finally:
+            security.reset_auth_rate_limits()

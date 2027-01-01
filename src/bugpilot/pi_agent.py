@@ -325,7 +325,8 @@ def invoke(
     *,
     task,
     log: Path | None = None,
-    readonly_git: bool = False,
+    readonly_git: bool = True,
+    cancel: threading.Event | None = None,
 ) -> AgentResult:
     """Run the Agent inside the task worktrees; a classified AgentResult, never an exception for the model."""
     root, sources = task
@@ -396,6 +397,7 @@ def invoke(
     # Piped stdin and @file text are concatenated without a separator; end the prompt with a newline.
     started = time.monotonic()
     timed_out = False
+    cancelled = False
     errors = []
     with tempfile.TemporaryFile() as output, _activity_log(log) as activity:
         process = subprocess.Popen(
@@ -419,7 +421,25 @@ def invoke(
                 process.stdin.close()
             except BrokenPipeError:
                 pass
-            process.wait(timeout=run_timeout)
+            if cancel is None:
+                process.wait(timeout=run_timeout)
+            else:
+                deadline = started + run_timeout
+                while True:
+                    if cancel.is_set():
+                        cancelled = True
+                        _terminate(process)
+                        break
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        timed_out = True
+                        _terminate(process)
+                        break
+                    try:
+                        process.wait(timeout=min(0.5, remaining))
+                        break
+                    except subprocess.TimeoutExpired:
+                        continue
         except subprocess.TimeoutExpired:
             timed_out = True
             _terminate(process)
@@ -439,6 +459,8 @@ def invoke(
             for pipe in (process.stdin, process.stdout):
                 if pipe is not None:
                     pipe.close()
+        if cancelled:
+            return AgentResult(error="cancelled", detail="任务租约失效，已中止隔离执行")
         if errors:
             return AgentResult(error="crashed", detail=errors[0])
         output.seek(0)

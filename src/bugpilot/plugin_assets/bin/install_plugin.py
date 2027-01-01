@@ -638,6 +638,7 @@ def _change_plugin(
                             "args": ["${PLUGIN_ROOT}/bin/launch_mcp.py"]
                             if version
                             else entry["args"],
+                            "env": {"PYTHONUTF8": "1"},
                         }
                     },
                 }
@@ -717,7 +718,11 @@ def install_to_agents(
     plan = changes or Changes()
     paths = agent_paths(home or Path.home())
     python_cmd = sys.executable or ("python" if os.name == "nt" else "python3")
-    entry = {"command": python_cmd, "args": [str(bridge_script)]}
+    entry = {
+        "command": python_cmd,
+        "args": [str(bridge_script)],
+        "env": {"PYTHONUTF8": "1"},
+    }
     result = []
     if changes is None and bridge_script.parts[-3:] == Path(_BRIDGE).parts:
         runtime = Runtime(plan, bridge_script.parents[2])
@@ -934,6 +939,7 @@ def _can_prompt() -> bool:
 def interactive_multiselect(
     title: str,
     detected: dict[str, bool],
+    installed_map: dict[str, bool] | None = None,
 ) -> list[str] | None:
     """npx-style Space-to-toggle + Enter-to-confirm selector across macOS, Linux, and Windows."""
     if not _can_prompt():
@@ -977,8 +983,10 @@ def interactive_multiselect(
         print(title)
         avail = [a for a in ordered if a in enabled_set]
         for idx, agent_id in enumerate(avail, 1):
-            tag = "已检测到" if detected.get(agent_id) else "未检测到"
-            print(f"  [ ] {idx}. {AGENT_LABELS[agent_id]:16s} ({tag})")
+            parts = ["已检测到" if detected.get(agent_id) else "未检测到"]
+            if installed_map and installed_map.get(agent_id):
+                parts.append("已安装")
+            print(f"  [ ] {idx}. {AGENT_LABELS[agent_id]:16s} ({' / '.join(parts)})")
         raw = (
             input("请输入目标序号（逗号分隔，如 1,2；输入 a 全选；q 取消）: ")
             .strip()
@@ -1021,7 +1029,12 @@ def interactive_multiselect(
             cursor = c("›", "33") if is_cur else " "
             box = c("[✓]", "32") if is_on else c("[ ]", "2")
             lbl = f"{AGENT_LABELS[agent_id]:16s}"
-            tag = c("已检测到", "2") if detected.get(agent_id) else c("未检测到", "2")
+            tag_text = "已检测到" if detected.get(agent_id) else "未检测到"
+            if installed_map and installed_map.get(agent_id):
+                tag_text += " · 已安装"
+            tag = c(
+                tag_text, "32" if installed_map and installed_map.get(agent_id) else "2"
+            )
             if not is_en:
                 lbl_s = c(lbl, "2")
             elif is_cur:
@@ -1155,8 +1168,11 @@ def main(argv: list[str] | None = None) -> int:
 
 def _run(ns: argparse.Namespace) -> int:
     if ns.list:
-        for name, present in detect_agents().items():
-            mark = "已检测到" if present else "未检测到"
+        paths_map = agent_paths(Path.home())
+        for name, target in paths_map.items():
+            mark = "已检测到" if target.detected else "未检测到"
+            if installed(name, target):
+                mark += " · 已安装"
             print(f"  {AGENT_LABELS[name]:16s} ({name:14s}) {mark}")
         return 0
 
@@ -1183,13 +1199,14 @@ def _run(ns: argparse.Namespace) -> int:
     if ns.agent:
         targets = list(dict.fromkeys(ns.agent))
     else:
+        paths_map = agent_paths(Path.home())
+        installed_map = {
+            name: installed(name, paths) for name, paths in paths_map.items()
+        }
         if ns.uninstall:
-            detected = {
-                name: installed(name, paths)
-                for name, paths in agent_paths(Path.home()).items()
-            }
+            detected = installed_map
         else:
-            detected = detect_agents()
+            detected = {name: paths.detected for name, paths in paths_map.items()}
         if ns.all_detected:
             targets = [name for name, present in detected.items() if present]
         else:
@@ -1198,7 +1215,9 @@ def _run(ns: argparse.Namespace) -> int:
                 return 0
             verb = "移除" if ns.uninstall else "接入"
             picked = interactive_multiselect(
-                f"选择要{verb} BugPilot 插件的 AI 助手", detected
+                f"选择要{verb} BugPilot 插件的 AI 助手",
+                detected,
+                installed_map=installed_map,
             )
             if not picked:
                 print("未勾选任何 AI 助手，未做更改。")

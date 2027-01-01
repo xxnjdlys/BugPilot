@@ -126,27 +126,44 @@ def login(data: Login, request: Request, response: Response) -> User:
     token = secrets.token_urlsafe(32)
     entry = "external" if request.app.state.external else "lan"
     lifetime = 14 * 86400
-    with db.connect(write=True) as conn:
+    security.check_auth_rate_limit("login", request)
+    with db.connect() as conn:
         row = conn.execute(
             "SELECT * FROM users u WHERE code_hash=? AND (admin=1 OR EXISTS ("
             "SELECT 1 FROM members m JOIN projects p ON p.id=m.project_id "
             "WHERE m.user_id=u.id AND (?='lan' OR p.access='both')))",
             (db.digest(data.code), entry),
         ).fetchone()
-        if not row:
-            raise HTTPException(401, "邀请码无效或不适用于当前入口")
-        user = User.model_validate(dict(row)).model_copy(
-            update={
-                "preview": bool(os.getenv("BUGPILOT_PREVIEW_ID")),
-                "entry": entry,
-            }
-        )
+    if not row:
+        security.record_auth_failure("login", request)
+        raise HTTPException(401, "邀请码无效或不适用于当前入口")
+    user = User.model_validate(dict(row)).model_copy(
+        update={
+            "preview": bool(os.getenv("BUGPILOT_PREVIEW_ID")),
+            "entry": entry,
+        }
+    )
+    try:
         security.require_identity(request, user.email, user.admin)
+    except HTTPException:
+        security.record_auth_failure("login", request)
+        raise
+    with db.connect(write=True) as conn:
+        confirmed = conn.execute(
+            "SELECT 1 FROM users u WHERE id=? AND code_hash=? AND (admin=1 OR EXISTS ("
+            "SELECT 1 FROM members m JOIN projects p ON p.id=m.project_id "
+            "WHERE m.user_id=u.id AND (?='lan' OR p.access='both')))",
+            (user.id, db.digest(data.code), entry),
+        ).fetchone()
+        if not confirmed:
+            security.record_auth_failure("login", request)
+            raise HTTPException(401, "邀请码无效或不适用于当前入口")
         conn.execute("DELETE FROM sessions WHERE expires<=?", (time.time(),))
         conn.execute(
             "INSERT INTO sessions VALUES(?,?,?,?)",
             (db.digest(token), user.id, entry, int(time.time()) + lifetime),
         )
+    security.clear_auth_rate_limit("login", request)
     cookie_domain = security.session_cookie_domain(request)
     response.set_cookie(
         security.session_cookie(),
@@ -1616,7 +1633,7 @@ def lan_cert_info(request: Request, ctx: ReadCtx) -> LanCertInfo:
         cer_url="/cert/bugpilot-root-ca.cer",
         mac_command=cert.mac_trust_command(base_url, item.sha256),
         windows_command=cert.windows_trust_command(base_url, item.sha256),
-        linux_command=cert.linux_trust_command(base_url, item.sha256),
+        linux_command=cert.linux_trust_command(base_url, item.pem_sha256),
         trusted_domain=custom_domain,
     )
 

@@ -2147,6 +2147,38 @@ class NotifyTests(unittest.TestCase):
         self.assertIn(nvm_bin / "wecom-cli", paths)
         self.assertIn(volta_bin / "wecom-cli", paths)
 
+    def test_bot_qr_accepts_over_200kb_png_and_rejects_decompression_bomb(self):
+        import io
+        from unittest.mock import patch
+        from PIL import Image
+
+        # 构造 >200 KB 的随机噪点 PNG，验证中间件与 encode_bot_qr 均放行
+        raw_pixels = os.urandom(320 * 320 * 3)
+        img = Image.frombytes("RGB", (320, 320), raw_pixels)
+        buf = io.BytesIO()
+        img.save(buf, format="PNG")
+        payload = buf.getvalue()
+        self.assertGreater(len(payload), 200_000)
+
+        res = self.client.put(
+            "/api/notify/bot-qr",
+            files={"file": ("qr.png", payload, "image/png")},
+        )
+        self.assertEqual(res.status_code, 200, res.text)
+        self.assertTrue(notify.bot_qr_path() is not None)
+
+        # 解压炸弹应返回 400 而非未捕获 500
+        with patch.object(
+            notify.Image,
+            "open",
+            side_effect=Image.DecompressionBombError("bomb"),
+        ):
+            bad = self.client.put(
+                "/api/notify/bot-qr",
+                files={"file": ("bomb.png", b"fake", "image/png")},
+            )
+        self.assertEqual(bad.status_code, 400, bad.text)
+
 
 if __name__ == "__main__":
     unittest.main()

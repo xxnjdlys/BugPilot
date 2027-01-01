@@ -403,6 +403,15 @@ def _apply(
     if recheck is not None:
         recheck()
     if checked_out:
+        head_ref = _git_result(repo, home, "symbolic-ref", "-q", "HEAD")
+        head_oid = _git_result(repo, home, "rev-parse", "--verify", "HEAD")
+        if (
+            head_ref.returncode != 0
+            or head_ref.stdout.decode().strip() != ref
+            or head_oid.returncode != 0
+            or head_oid.stdout.decode().strip().lower() != tip
+        ):
+            raise repair.RepairError("基线工作区当前分支或提交已变化，请核查后人工合并")
         try:
             repair._git(
                 repo.source,
@@ -417,6 +426,14 @@ def _apply(
             raise repair.RepairError(
                 "基线工作区不能 fast-forward；请检查未提交改动后人工合并"
             ) from None
+        verified = _git_result(repo, home, "show-ref", "--verify", "--hash", "--", ref)
+        if (
+            verified.returncode != 0
+            or verified.stdout.decode().strip().lower() != result
+        ):
+            raise repair.RepairError(
+                "合并后基线分支指向与预期不符，请人工核查本地工作区"
+            )
         return
     repair._git(
         repo.source,
@@ -429,6 +446,34 @@ def _apply(
         result,
         tip,
     )
+
+
+def observed_direct(repo: repair.Repo, home: Path, fix: str) -> str:
+    """Return baseline tip if an authorized direct merge commit is already an ancestor."""
+    if not _OID.fullmatch(fix):
+        return ""
+    fix = fix.lower()
+    baseline_ref = f"refs/heads/{repo.branch}"
+    if repo.branch.startswith("refs/heads/"):
+        literal = _git_result(
+            repo, home, "show-ref", "--verify", "--quiet", "--", baseline_ref
+        )
+        if literal.returncode != 1:
+            return ""
+        baseline_ref = repo.branch
+    if (
+        _git_result(repo, home, "symbolic-ref", "-q", "--", baseline_ref).returncode
+        != 1
+    ):
+        return ""
+    tip_res = _git_result(
+        repo, home, "show-ref", "--verify", "--hash", "--", baseline_ref
+    )
+    if tip_res.returncode != 0:
+        return ""
+    tip = _oid(tip_res.stdout)
+    anc = _git_result(repo, home, "merge-base", "--is-ancestor", fix, tip)
+    return tip if anc.returncode == 0 else ""
 
 
 def _refs(repo: repair.Repo, home, fix: str) -> tuple[str, str]:

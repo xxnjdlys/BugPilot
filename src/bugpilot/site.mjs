@@ -34,7 +34,9 @@ export default {
             ? 16 * 1024 * 1024
             : url.pathname.endsWith('/attachments')
               ? 11 * 1024 * 1024
-              : 200000
+              : url.pathname === '/api/notify/bot-qr'
+                ? 6 * 1024 * 1024
+                : 200000
       if (Number(length) > limit) return new Response(null, { status: 413 })
       body = new Uint8Array(await request.arrayBuffer())
       if (body.length !== Number(length)) return new Response(null, { status: 400 })

@@ -169,19 +169,22 @@ class Outcome(BaseModel):
 
 def _recover_merge(conn, row):
     state = db.merge_repair(conn, row["project_id"], row["number"])
-    if not state or state["merge_id"] != row["id"]:
-        return ""
     try:
         item, fix = _authorized_target(conn, row)
+        repo = mergeback.repository(item, row["branch"])
         with tempfile.TemporaryDirectory() as home:
-            tip = mergeback.observed(
-                mergeback.repository(item, row["branch"]), Path(home), state
-            )
+            if state and state["merge_id"] == row["id"]:
+                tip = mergeback.observed(repo, Path(home), state)
+            elif not state:
+                tip = mergeback.observed_direct(repo, Path(home), fix)
+            else:
+                return ""
     except (ValueError, OSError, subprocess.SubprocessError, RepairError):
         return ""
-    conn.execute(
-        "UPDATE merge_repairs SET written=? WHERE merge_id=?", (fix, row["id"])
-    )
+    if state and state["merge_id"] == row["id"]:
+        conn.execute(
+            "UPDATE merge_repairs SET written=? WHERE merge_id=?", (fix, row["id"])
+        )
     if not tip:
         return ""
     return f"{item['name']}: {item['branch']} @ {tip}"
@@ -348,11 +351,23 @@ def pulse(rid: int, stage: str | None = None) -> None:
             raise RuntimeError("任务租约失效")
 
 
-def heartbeats(rid: int, stop: threading.Event) -> None:
+def heartbeats(rid: int, stop: threading.Event, on_lease_lost=None) -> None:
+    transient_failures = 0
     while not stop.wait(HEARTBEAT_SECONDS):
         try:
             pulse(rid)
-        except (sqlite3.Error, RuntimeError):
+            transient_failures = 0
+        except sqlite3.OperationalError:
+            transient_failures += 1
+            if transient_failures >= 3:
+                return
+            if stop.wait(1.0):
+                return
+        except RuntimeError:
+            if on_lease_lost is not None:
+                on_lease_lost()
+            return
+        except sqlite3.Error:
             return
 
 
@@ -575,7 +590,10 @@ def execute(job: dict) -> Outcome:
             result="manual", error="当前修复配置不支持图片，未调用模型，请管理员确认"
         )
     stop = threading.Event()
-    timer = threading.Thread(target=heartbeats, args=(rid, stop), daemon=True)
+    lease_lost = threading.Event()
+    timer = threading.Thread(
+        target=heartbeats, args=(rid, stop, lease_lost.set), daemon=True
+    )
     timer.start()
     try:
         details = {
@@ -590,6 +608,7 @@ def execute(job: dict) -> Outcome:
             stage=lambda name: pulse(rid, name),
             on_commit=lambda commit: record_commit(rid, commit),
             log=db.home() / "logs" / "agent" / f"run-{rid}.log",
+            cancel=lease_lost,
         )
         return Outcome.model_validate(report)
     except Exception as exc:
@@ -976,9 +995,12 @@ def _execute_merge(job: dict) -> dict:
             failure = "conflict"
         tip = outcome.tip
     except Exception as exc:
+        logging.getLogger(__name__).warning(
+            "合并执行异常（%s #%s）", pid, number, exc_info=True
+        )
         result = "manual"
         summary = ""
-        error = f"合并执行异常（{type(exc).__name__}）：{exc}"[:2000]
+        error = f"合并执行异常（{type(exc).__name__}），请检查本地基线分支后人工核查"
         tip = ""
     finally:
         stop.set()
@@ -1178,12 +1200,13 @@ def run(pid: str | None = None, scheduled: bool = False) -> list[dict]:
         wechat.tick()
         android.tick()
         ios.tick()
-        # 兜底派发待发与重试中的企业微信通知，不占用 worker.lock。
-        notify.drain()
+        # 本地基线合入与 waiting 重试走独立 merge.lock，优先于网络外呼执行。
+        merge_results = drain_merges(wait=False)
+        # 优先异步唤醒企业微信与邮件通知派发；仅在无法拉起独立子进程或显式禁用 wake 时同步兜底。
+        if notify.wake() is None:
+            notify.drain()
         # 自有局域网真证书域名到期前静默续期与私网 IP 漂移同步（本地检查毫秒级，不占 worker.lock）。
         domain.maintain_if_needed()
-        # 本地基线合入与 waiting 重试走独立 merge.lock，不被长耗时 AI 修复阻塞。
-        merge_results = drain_merges(wait=False)
     with (db.home() / "worker.lock").open("a") as lock:
         try:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -1195,6 +1218,10 @@ def run(pid: str | None = None, scheduled: bool = False) -> list[dict]:
         if not scheduled:
             results.extend(drain_merges(wait=False))
         if scheduled:
+            with db.connect(write=True) as conn:
+                recovered_notify = recover(conn, scope="repair")
+            if recovered_notify:
+                notify.wake()
             results.extend(_drain_requests())
             with db.connect(write=True) as conn:
                 if not schedule.take_turn(conn, agents.config(conn).interval_minutes):

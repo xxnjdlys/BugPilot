@@ -608,6 +608,8 @@ def _derive_backend_tests(
     selected: set[str] = set()
     fixtures: set[str] = set()
     changed_src_mods = {mod for p in changed if (mod := _src_module_key(p)) is not None}
+    if changed_src_mods and "test_guardrails" in all_tests:
+        selected.add("test_guardrails")
     for path in changed:
         if path in _CONTRACT_FILES:
             selected.update(_API_CONTRACT_BUNDLE)

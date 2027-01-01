@@ -228,6 +228,56 @@ def _inject_local_file(params: dict[str, Any]) -> dict[str, Any] | str:
     return {**params, "arguments": next_args}
 
 
+def _force_utf8_stream(stream: Any) -> None:
+    reconfigure = getattr(stream, "reconfigure", None)
+    if callable(reconfigure):
+        try:
+            reconfigure(encoding="utf-8", errors="strict")
+        except (AttributeError, OSError, ValueError):
+            pass
+
+
+def _extract_http_detail(exc: HTTPError) -> str:
+    try:
+        raw = exc.read(4096).decode("utf-8", errors="replace").strip()
+    except Exception:
+        return ""
+    if not raw:
+        return ""
+    try:
+        parsed = json.loads(raw)
+    except ValueError:
+        return ""
+    if isinstance(parsed, dict):
+        detail = parsed.get("detail")
+        if isinstance(detail, str) and detail.strip():
+            return detail.strip()[:300]
+    return ""
+
+
+def _describe_transport_error(exc: Exception) -> str:
+    if isinstance(exc, ValueError):
+        return (
+            "BugPilot 服务返回了非 JSON 响应，可能被 Cloudflare Access 登录页或代理拦截，"
+            "请检查外网会话状态、地址或代理设置。"
+        )
+    if isinstance(exc, TimeoutError):
+        return "连接 BugPilot 服务超时，请检查网络连接与服务负载后重试。"
+    reason = getattr(exc, "reason", exc)
+    if isinstance(reason, ssl.SSLError) or isinstance(exc, ssl.SSLError):
+        return (
+            "TLS 证书校验失败，请确认已在当前设备信任 BugPilot 局域网根证书，"
+            "或通过 --ca-cert / BUGPILOT_CA_CERT 指定公开根证书 root.crt。"
+        )
+    if isinstance(reason, ConnectionRefusedError) or isinstance(
+        exc, ConnectionRefusedError
+    ):
+        return (
+            "无法连接 BugPilot 服务（连接被拒绝），请确认宿主机服务已启动且端口可达。"
+        )
+    return "无法连接 BugPilot 服务，请检查网络连接、服务状态及证书配置。"
+
+
 def run_bridge(
     *,
     cli_url: str = "",
@@ -237,6 +287,10 @@ def run_bridge(
     stdin: Any = None,
     stdout: Any = None,
 ) -> int:
+    if stdin is None:
+        _force_utf8_stream(sys.stdin)
+    if stdout is None:
+        _force_utf8_stream(sys.stdout)
     in_stream = stdin if stdin is not None else sys.stdin
     out_stream = stdout if stdout is not None else sys.stdout
     bundled_meta = _read_json_dict(BUNDLE_ROOT / "plugin_server.json")
@@ -247,7 +301,12 @@ def run_bridge(
         out_stream.flush()
 
     def post_rpc(
-        mcp_url: str, code: str, ca_file: Path | None, body_obj: dict[str, Any]
+        mcp_url: str,
+        code: str,
+        ca_file: Path | None,
+        body_obj: dict[str, Any],
+        *,
+        timeout: int = 30,
     ) -> dict[str, Any]:
         opener = _make_opener(mcp_url, ca_file)
         req = Request(
@@ -260,7 +319,7 @@ def run_bridge(
             },
         )
         req.add_unredirected_header("Authorization", f"Bearer {code}")
-        with opener.open(req, timeout=30) as resp:
+        with opener.open(req, timeout=timeout) as resp:
             return json.loads(resp.read().decode("utf-8"))
 
     def process_one(msg: Any) -> dict[str, Any] | None:
@@ -358,6 +417,12 @@ def run_bridge(
             injected = _inject_local_file(params)
             if isinstance(injected, str):
                 return _rpc_result(req_id, _tool_error(injected))
+            rpc_timeout = (
+                60
+                if isinstance(injected, dict)
+                and injected.get("name") == "bugpilot_upload_attachment"
+                else 30
+            )
             try:
                 return post_rpc(
                     mcp_url,
@@ -369,20 +434,19 @@ def run_bridge(
                         "method": "tools/call",
                         "params": injected,
                     },
+                    timeout=rpc_timeout,
                 )
             except HTTPError as exc:
+                detail = _extract_http_detail(exc)
+                suffix = f"：{detail}" if detail else "，请核对地址、权限和邀请码。"
                 return _rpc_result(
                     req_id,
-                    _tool_error(
-                        f"BugPilot 服务拒绝请求（HTTP {exc.code}），请核对地址、权限和邀请码。"
-                    ),
+                    _tool_error(f"BugPilot 服务拒绝请求（HTTP {exc.code}）{suffix}"),
                 )
-            except (URLError, TimeoutError, OSError, ValueError):
+            except (URLError, TimeoutError, OSError, ValueError) as exc:
                 return _rpc_result(
                     req_id,
-                    _tool_error(
-                        "无法连接 BugPilot 服务，请检查网络连接、服务状态及证书配置。"
-                    ),
+                    _tool_error(_describe_transport_error(exc)),
                 )
         return _rpc_error(req_id, -32601, f"不支持的方法：{method}")
 

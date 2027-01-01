@@ -727,3 +727,41 @@ class WorkerTest(unittest.TestCase):
         self.assertIsNone(worker.SENSITIVE.search("把设置页和发布版本号改为 1.0.1"))
         for blocked in ("帮我发布版本", "把代码发版上线", "发布到生产环境"):
             self.assertIsNotNone(worker.SENSITIVE.search(blocked), blocked)
+
+    def test_scheduled_tick_recovers_stale_repair_even_before_next_scan_window(self):
+        number = self.submit(description="崩溃后等待定时回收")
+        with db.connect(write=True) as conn:
+            conn.execute(
+                "UPDATE bugs SET status='fixing' WHERE project_id='P0001' AND number=?",
+                (number,),
+            )
+            conn.execute(
+                "INSERT INTO runs(project_id,number,stage,result,started_at,heartbeat,branch) "
+                "VALUES('P0001',?,'agent','running',?,?,?)",
+                (
+                    number,
+                    db.now(),
+                    int(time.time()) - worker.LEASE_SECONDS - 10,
+                    "bugpilot/bug-P0001-1",
+                ),
+            )
+        with (
+            patch.object(worker.wechat, "tick"),
+            patch.object(worker.android, "tick"),
+            patch.object(worker.ios, "tick"),
+            patch.object(worker.domain, "maintain_if_needed"),
+            patch.object(worker.notify, "wake", return_value=object()),
+            patch.object(worker, "drain_merges", return_value=[]),
+            patch.object(worker.schedule, "take_turn", return_value=False),
+        ):
+            worker.run(scheduled=True)
+        with db.connect() as conn:
+            bug_status = conn.execute(
+                "SELECT status FROM bugs WHERE project_id='P0001' AND number=?",
+                (number,),
+            ).fetchone()[0]
+            run_result = conn.execute("SELECT result FROM runs WHERE id=1").fetchone()[
+                0
+            ]
+        self.assertEqual(bug_status, "pending")
+        self.assertEqual(run_result, "interrupted")

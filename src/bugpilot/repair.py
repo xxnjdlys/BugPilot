@@ -2,6 +2,7 @@
 
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
+import inspect
 import io
 import json
 import logging
@@ -75,6 +76,7 @@ _PROTECTED = frozenset(
         "web/package-lock.json",
         "scripts/check.py",
         "scripts/install.py",
+        "scripts/openapi.py",
         "scripts/package.py",
         *(
             f"src/bugpilot/{name}"
@@ -115,6 +117,8 @@ _PROTECTED = frozenset(
                 "projects.py",
                 "site.py",
                 "site.mjs",
+                "site.example.toml",
+                "tunnel.py",
                 "db.py",
                 "mergeback.py",
                 "notify.py",
@@ -138,6 +142,7 @@ _PROTECTED = frozenset(
             for name in (
                 "test_repair.py",
                 "test_check.py",
+                "test_guardrails.py",
                 "test_runlog.py",
                 "test_team.py",
                 "test_lists.py",
@@ -158,6 +163,7 @@ _PROTECTED = frozenset(
                 "test_agent_isolation.py",
                 "test_pi_agent.py",
                 "test_worker.py",
+                "test_tunnel.py",
                 "test_api.py",
                 "test_install.py",
                 "test_site.py",
@@ -1550,6 +1556,7 @@ def _agent_repair(
     log,
     marks,
     stats,
+    cancel=None,
 ):
     """Let the Agent repair with its own tools; the worktrees, not its word, decide."""
     for name in ("home", "tmp"):
@@ -1573,14 +1580,18 @@ def _agent_repair(
             "'补改原因：<paths and why necessary>'. On success always end verification with '自测通过：<actual checks and result>'.\n"
             + prompt
         )
+    invoke_kwargs: dict[str, object] = {"log": log}
+    if work:
+        invoke_kwargs["readonly_git"] = True
+    if cancel is not None and "cancel" in inspect.signature(pi_agent.invoke).parameters:
+        invoke_kwargs["cancel"] = cancel
     outcome = pi_agent.invoke(
         runtime,
         session,
         staged_images,
         prompt + json.dumps(payload, ensure_ascii=False),
         task=(worktree_root, [repo.source for repo in repos]),
-        **({"readonly_git": True} if work else {}),
-        log=log,
+        **invoke_kwargs,
     )
     stats.update(outcome.stats)
     marks["validate"] = time.monotonic()
@@ -1673,6 +1684,7 @@ def repair(
     stage: Callable[[str], None],
     on_commit: Callable[[str], None] | None = None,
     log: Path | None = None,
+    cancel=None,
 ) -> dict:
     """Keep all repository changes local; return recorded failures instead of claiming partial success."""
     result = {
@@ -1837,6 +1849,7 @@ def repair(
                 log=log,
                 marks=marks,
                 stats=stats,
+                cancel=cancel,
             )
     except IsolationError as exc:
         result["error"] = result["blocker"] = str(exc)

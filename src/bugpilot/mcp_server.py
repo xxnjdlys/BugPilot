@@ -90,13 +90,22 @@ class ListBugsArgs(_ToolInput):
         default="",
         description="可选按状态筛选：open 未关闭（排除已关闭）、pending 待处理、fixing 修复中、modified 已修改、retest 待复测、closed 已关闭、more 待补充、manual 待人工确认",
     )
+    priority: Literal[0, 1, 2, 3] | None = Field(
+        default=None,
+        description="可选按优先级筛选：0 紧急(P0)、1 高(P1)、2 中(P2)、3 低(P3)",
+    )
+    q: str = Field(
+        default="",
+        max_length=200,
+        description="可选关键词搜索（匹配编号、描述、模块、版本或提交）",
+    )
     limit: Annotated[int, Field(ge=1, le=100)] = Field(
         default=20, description="最多返回条数（1–100，默认 20）"
     )
     cursor: str = Field(
         default="",
         max_length=512,
-        description="续查时保持项目和状态不变，传入上一页的 next_cursor",
+        description="续查时保持筛选条件不变，传入上一页的 next_cursor",
     )
 
 
@@ -105,6 +114,14 @@ class GetBugArgs(_ToolInput):
         min_length=1, max_length=32, description="项目编号（如 P0001）"
     )
     number: Annotated[int, Field(ge=1)] = Field(description="问题单内编号（正整数）")
+    max_events: Annotated[int, Field(ge=1, le=500)] | None = Field(
+        default=None,
+        description="可选，仅返回最近 N 条时间线事件，避免超长工单占用过多上下文",
+    )
+    max_runs: Annotated[int, Field(ge=1, le=100)] | None = Field(
+        default=None,
+        description="可选，仅返回最近 N 条运行记录，避免多轮复测记录占用过多上下文",
+    )
 
 
 class SubmitBugArgs(_ToolInput):
@@ -550,6 +567,8 @@ def _execute_tool(
                     ctx,
                     project_id=parsed.project_id or None,
                     status=parsed.status,
+                    priority=parsed.priority,
+                    q=parsed.q,
                     limit=parsed.limit,
                     cursor=parsed.cursor,
                     include_reporters=False,
@@ -563,11 +582,28 @@ def _execute_tool(
                 return _tool_output(payload)
 
             if isinstance(parsed, GetBugArgs):
-                return _tool_output(
-                    project_views.detail(
-                        parsed.project_id, parsed.number, ctx
-                    ).model_dump()
-                )
+                detail_data = project_views.detail(
+                    parsed.project_id, parsed.number, ctx
+                ).model_dump()
+                if parsed.max_events is not None and isinstance(
+                    detail_data.get("events"), list
+                ):
+                    total_events = len(detail_data["events"])
+                    if total_events > parsed.max_events:
+                        detail_data["events"] = detail_data["events"][
+                            -parsed.max_events :
+                        ]
+                        detail_data["events_truncated"] = (
+                            total_events - parsed.max_events
+                        )
+                if parsed.max_runs is not None and isinstance(
+                    detail_data.get("runs"), list
+                ):
+                    total_runs = len(detail_data["runs"])
+                    if total_runs > parsed.max_runs:
+                        detail_data["runs"] = detail_data["runs"][: parsed.max_runs]
+                        detail_data["runs_truncated"] = total_runs - parsed.max_runs
+                return _tool_output(detail_data)
 
             if isinstance(parsed, SubmitBugArgs):
                 sub = Submission(
@@ -906,6 +942,54 @@ def _normalize_mcp_url(raw_url: str) -> str:
     return normalize_mcp_url(raw_url) or f"http://127.0.0.1:{db.api_port()}/api/mcp"
 
 
+def _force_utf8_stream(stream: Any) -> None:
+    reconfigure = getattr(stream, "reconfigure", None)
+    if callable(reconfigure):
+        try:
+            reconfigure(encoding="utf-8", errors="strict")
+        except (AttributeError, OSError, ValueError):
+            pass
+
+
+def _extract_http_detail(exc: HTTPError) -> str:
+    try:
+        raw = exc.read(4096).decode("utf-8", errors="replace").strip()
+    except Exception:
+        return ""
+    if not raw:
+        return ""
+    try:
+        parsed = json.loads(raw)
+    except ValueError:
+        return ""
+    if isinstance(parsed, dict):
+        detail = parsed.get("detail")
+        if isinstance(detail, str) and detail.strip():
+            return detail.strip()[:300]
+    return ""
+
+
+def _describe_stdio_error(exc: Exception, resolved_url: str) -> str:
+    if isinstance(exc, ValueError):
+        return (
+            "BugPilot 服务返回了非 JSON 响应，可能被 Cloudflare Access 登录页或代理拦截，"
+            "请检查外网会话状态、地址或代理设置。"
+        )
+    if isinstance(exc, TimeoutError):
+        return "连接 BugPilot 服务超时，请检查网络连接与服务负载后重试。"
+    reason = getattr(exc, "reason", exc)
+    if isinstance(reason, ssl.SSLError) or isinstance(exc, ssl.SSLError):
+        return (
+            "TLS 证书校验失败，请确认已信任 BugPilot 局域网根证书，"
+            "或通过 --ca-cert / BUGPILOT_CA_CERT 指定公开根证书 root.crt。"
+        )
+    return (
+        "无法连接本机 BugPilot 服务，请运行 bugpilot doctor 检查服务状态。"
+        if _is_loopback_url(resolved_url)
+        else "无法连接远程 BugPilot 服务，请检查网络和证书信任状态。"
+    )
+
+
 def run_stdio(
     *,
     url: str = "",
@@ -915,6 +999,10 @@ def run_stdio(
     stdout: Any = None,
 ) -> int:
     """Run the local MCP stdio server (JSON-RPC 2.0 line-delimited over stdin/stdout)."""
+    if stdin is None:
+        _force_utf8_stream(sys.stdin)
+    if stdout is None:
+        _force_utf8_stream(sys.stdout)
     in_stream = stdin if stdin is not None else sys.stdin
     out_stream = stdout if stdout is not None else sys.stdout
 
@@ -972,6 +1060,12 @@ def run_stdio(
             ensure_ascii=False,
         ).encode("utf-8")
 
+        rpc_timeout = (
+            60
+            if isinstance(injected, dict)
+            and injected.get("name") == "bugpilot_upload_attachment"
+            else 30
+        )
         for attempt in range(2):
             req = UrlRequest(
                 resolved_url,
@@ -984,7 +1078,7 @@ def run_stdio(
             )
             req.add_unredirected_header("Authorization", f"Bearer {token}")
             try:
-                with opener.open(req, timeout=30) as resp:
+                with opener.open(req, timeout=rpc_timeout) as resp:
                     return json.loads(resp.read().decode("utf-8"))
             except HTTPError as exc:
                 if (
@@ -997,20 +1091,22 @@ def run_stdio(
                     if refreshed and refreshed != token:
                         token = refreshed
                         continue
+                detail = _extract_http_detail(exc)
+                suffix = f"：{detail}" if detail else "，请核对地址、权限和邀请码。"
                 return _rpc_result(
                     req_id,
                     _tool_output(
-                        f"BugPilot 服务拒绝请求（HTTP {exc.code}），请核对地址、权限和邀请码。",
+                        f"BugPilot 服务拒绝请求（HTTP {exc.code}）{suffix}",
                         is_error=True,
                     ),
                 )
-            except (URLError, TimeoutError, OSError, ValueError):
-                message = (
-                    "无法连接本机 BugPilot 服务，请运行 bugpilot doctor 检查服务状态。"
-                    if _is_loopback_url(resolved_url)
-                    else "无法连接远程 BugPilot 服务，请检查网络和证书信任状态。"
+            except (URLError, TimeoutError, OSError, ValueError) as exc:
+                return _rpc_result(
+                    req_id,
+                    _tool_output(
+                        _describe_stdio_error(exc, resolved_url), is_error=True
+                    ),
                 )
-                return _rpc_result(req_id, _tool_output(message, is_error=True))
         return _rpc_result(req_id, _tool_output("调用失败", is_error=True))
 
     def process_one(msg: Any) -> dict[str, Any] | None:

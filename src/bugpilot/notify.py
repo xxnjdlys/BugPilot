@@ -1611,16 +1611,32 @@ def bot_qr_path() -> Path | None:
 def encode_bot_qr(raw: bytes) -> bytes:
     if not raw or len(raw) > _BOT_QR_MAX_BYTES:
         raise NotifyError("二维码图片不能为空且不能超过 5 MiB")
+    from PIL import ImageOps
+
     try:
-        with Image.open(io.BytesIO(raw)) as img:
-            img.verify()
-        with Image.open(io.BytesIO(raw)) as img:
-            if img.width * img.height > 16_000_000:
-                raise NotifyError("图片分辨率过大")
+        with Image.open(io.BytesIO(raw), formats=("PNG", "JPEG", "WEBP")) as img:
+            if img.width * img.height > 16_000_000 or getattr(
+                img, "is_animated", False
+            ):
+                raise NotifyError("仅支持不超过 1600 万像素的静态图片")
+            oriented = ImageOps.exif_transpose(img)
+            clean = oriented.convert("RGBA")
+            clean.info.clear()
             out = io.BytesIO()
-            img.convert("RGBA").save(out, format="PNG")
-            return out.getvalue()
-    except (UnidentifiedImageError, OSError, ValueError) as exc:
+            clean.save(out, format="PNG", optimize=True)
+            encoded = out.getvalue()
+            if len(encoded) > _BOT_QR_MAX_BYTES:
+                raise NotifyError("解码后二维码图片过大，请压缩后重试")
+            return encoded
+    except NotifyError:
+        raise
+    except (
+        UnidentifiedImageError,
+        Image.DecompressionBombError,
+        OSError,
+        ValueError,
+        SyntaxError,
+    ) as exc:
         raise NotifyError("仅支持有效的 PNG / JPEG / WebP 图片") from exc
 
 

@@ -48,6 +48,10 @@ class RootCert:
     not_before: str
     not_after: str
 
+    @property
+    def pem_sha256(self) -> str:
+        return hashlib.sha256(self.pem_bytes).hexdigest().lower()
+
 
 def cert_path() -> Path:
     return db.home() / CA_RELATIVE_PATH
@@ -239,7 +243,7 @@ def windows_trust_command(base_url: str, sha256: str) -> str:
 
 
 def linux_trust_command(base_url: str, sha256: str) -> str:
-    """One-line Linux user-level NSS / CA bundle command (no sudo) with SHA-256 verification."""
+    """One-line Linux user-level NSS / CA bundle command (no sudo) with PEM SHA-256 verification."""
     clean_base = base_url.rstrip("/")
     cert_url = f"{clean_base}/cert/bugpilot-root-ca.crt"
     health_url = f"{clean_base}/healthz"
@@ -418,7 +422,7 @@ def render_setup_html(
 
     mac_cmd = mac_trust_command(clean_base, item.sha256)
     win_cmd = windows_trust_command(clean_base, item.sha256)
-    linux_cmd = linux_trust_command(clean_base, item.sha256)
+    linux_cmd = linux_trust_command(clean_base, item.pem_sha256)
     trusted_banner = (
         f"""
     <section class="card" style="background:var(--lime)">
