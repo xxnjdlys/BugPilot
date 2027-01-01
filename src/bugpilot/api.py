@@ -926,7 +926,8 @@ def bug_page(
     priority: Annotated[int | None, Query(ge=0, le=3)] = None,
     reporter_id: Annotated[int | None, Query(ge=1, le=2**63 - 1)] = None,
     q: Annotated[str, Query(max_length=12000)] = "",
-    limit: Annotated[int, Query(ge=1, le=100)] = 50,
+    limit: Annotated[int, Query(ge=1, le=100)] = 10,
+    page: Annotated[int, Query(ge=1, le=10_000)] = 1,
     cursor: Annotated[str, Query(max_length=512)] = "",
 ) -> BugPage:
     return lists.bugs(
@@ -937,6 +938,7 @@ def bug_page(
         reporter_id=reporter_id,
         q=q,
         limit=limit,
+        page=page,
         cursor=cursor,
     )
 

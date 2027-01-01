@@ -3282,6 +3282,7 @@ export interface operations {
                 reporter_id?: number | null;
                 q?: string;
                 limit?: number;
+                page?: number;
                 cursor?: string;
             };
             header?: never;

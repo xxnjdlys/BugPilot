@@ -5,6 +5,7 @@ import { createMemoryHistory, createRouter } from 'vue-router'
 import { api } from '../src/api'
 import type { BugListItem, Project } from '../src/api'
 import FlowRail from '../src/components/FlowRail.vue'
+import { buildPageItems, paginationQuery, parsePage, parsePageSize } from '../src/pagination'
 import { useWorkspace } from '../src/stores/workspace'
 import IssuesView from '../src/views/IssuesView.vue'
 import { admin, bug, project, reporter } from './fixtures'
@@ -326,7 +327,7 @@ describe('工作台状态筛选', () => {
     expect(get).toHaveBeenCalledTimes(1)
     expect(get).toHaveBeenCalledWith(
       '/api/bugs',
-      expect.objectContaining({ params: { query: { limit: 50 } } }),
+      expect.objectContaining({ params: { query: { limit: 10 } } }),
     )
   })
 
@@ -568,13 +569,54 @@ describe('问题列表自动刷新', () => {
   })
 })
 
+describe('分页纯函数与页码折叠', () => {
+  it('按固定最多 7 槽位生成页码与首尾省略号，安全解析路由分页参数', () => {
+    expect(buildPageItems(1, 1)).toEqual([1])
+    expect(buildPageItems(3, 7)).toEqual([1, 2, 3, 4, 5, 6, 7])
+    expect(buildPageItems(1, 20)).toEqual([1, 2, 3, 4, 5, 'ellipsis-end', 20])
+    expect(buildPageItems(4, 20)).toEqual([1, 2, 3, 4, 5, 'ellipsis-end', 20])
+    expect(buildPageItems(5, 20)).toEqual([1, 'ellipsis-start', 4, 5, 6, 'ellipsis-end', 20])
+    expect(buildPageItems(16, 20)).toEqual([1, 'ellipsis-start', 15, 16, 17, 'ellipsis-end', 20])
+    expect(buildPageItems(17, 20)).toEqual([1, 'ellipsis-start', 16, 17, 18, 19, 20])
+    expect(buildPageItems(20, 20)).toEqual([1, 'ellipsis-start', 16, 17, 18, 19, 20])
+
+    expect(parsePage(undefined)).toBe(1)
+    expect(parsePage('0')).toBe(1)
+    expect(parsePage('-3')).toBe(1)
+    expect(parsePage('10001')).toBe(1)
+    expect(parsePage('abc')).toBe(1)
+    expect(parsePage(['3', '4'])).toBe(3)
+
+    expect(parsePageSize(undefined)).toBe(10)
+    expect(parsePageSize('20')).toBe(10)
+    expect(parsePageSize('50')).toBe(50)
+    expect(parsePageSize('100')).toBe(100)
+    expect(paginationQuery(1, 10)).toEqual({})
+    expect(paginationQuery(3, 50)).toEqual({ page: '3', size: '50' })
+  })
+})
+
 describe('分页查询', () => {
+  const tenBugs = Array.from({ length: 10 }, (_, index) => ({
+    ...bug,
+    number: 100 - index,
+    description: `首屏问题 ${index + 1}`,
+  }))
   const first = {
-    ...page([bug]),
+    ...page(tenBugs),
     reporters: { [admin.id]: admin.name, [reporter.id]: reporter.name },
     total: 51,
     available: 53,
     next_cursor: 'page-two',
+  }
+  const second = {
+    ...first,
+    bugs: Array.from({ length: 10 }, (_, index) => ({
+      ...bug,
+      number: 90 - index,
+      description: `次页问题 ${index + 1}`,
+    })),
+    next_cursor: 'page-three',
   }
   const last = {
     ...first,
@@ -593,7 +635,7 @@ describe('分页查询', () => {
       .mockReturnValueOnce(retry)
     const view = mountList(project)
     await flushPromises()
-    expect(view.get('.issue-row').text()).toContain(bug.description)
+    expect(view.get('.issue-row').text()).toContain('首屏问题 1')
     await view.get('.panel-head button').trigger('click')
     await flushPromises()
     await view.get('[role=alert] button').trigger('click')
@@ -604,21 +646,32 @@ describe('分页查询', () => {
     await flushPromises()
     expect(view.get('.issue-row').text()).toContain('较早的问题')
   })
-  it('大项目按服务端全量成员和计数翻页，翻页与筛选都重新查询', async () => {
-    const { workspace, mountList } = await listContext('/issues?status=open')
+
+  it('默认每页 10 条，支持上一页、下一页、页码直跳及 10/50/100 切换，筛选自动重置页码', async () => {
+    const { router, workspace, mountList } = await listContext('/issues?status=open')
     workspace.projects = [{ ...project, counts: { modified: 51 } }, otherProject]
     workspace.projectsLoaded = true
     const get = vi
       .spyOn(api, 'GET')
       .mockResolvedValueOnce({ response: new Response(), data: first })
+      .mockResolvedValueOnce({ response: new Response(), data: second })
       .mockResolvedValueOnce({ response: new Response(), data: last })
       .mockResolvedValueOnce({ response: new Response(), data: first })
-      .mockResolvedValueOnce({ response: new Response(), data: last })
+      .mockResolvedValueOnce({
+        response: new Response(),
+        data: { ...first, bugs: tenBugs, total: 51, available: 53 },
+      })
+      .mockResolvedValueOnce({
+        response: new Response(),
+        data: { ...first, bugs: tenBugs, total: 51, available: 53 },
+      })
+      .mockResolvedValueOnce({ response: new Response(), data: first })
+      .mockResolvedValueOnce({ response: new Response(), data: second })
       .mockResolvedValue({ response: new Response(), data: { ...last, total: 1 } })
     const view = mountList()
     await flushPromises()
     expect(view.text()).toContain('51 条问题')
-    const query = { status: 'open', limit: 50, q: '' }
+    const query = { status: 'open', limit: 10, q: '' }
     const expectPage = (params: object) =>
       expect(get).toHaveBeenLastCalledWith(
         '/api/bugs',
@@ -626,27 +679,101 @@ describe('分页查询', () => {
       )
     expectPage(query)
     expect(view.get('[aria-label="成员"]').text()).toContain(admin.name)
-    expect(view.get('.pager button:first-child').attributes('disabled')).toBeDefined()
-    await view.get('.pager button:last-child').trigger('click')
+    const pager = () => view.get('.issue-pager')
+    expect(pager().text()).toContain('第 1–10 条，共 51 条')
+    expect(pager().get('button[aria-current="page"]').text()).toBe('1')
+    expect(pager().get('.pager-step:first-child').attributes('disabled')).toBeDefined()
+
+    // 下一页 → 第 2 页
+    await pager().get('.pager-step:last-child').trigger('click')
     await flushPromises()
-    expectPage({ ...query, cursor: 'page-two' })
-    expect(view.get('.pager').text()).toContain('第 2 页')
-    expect(view.get('.pager button:last-child').attributes('disabled')).toBeDefined()
+    expectPage({ ...query, page: 2 })
+    expect(router.currentRoute.value.query).toEqual({ status: 'open', page: '2' })
+    expect(pager().text()).toContain('第 11–20 条，共 51 条')
+    expect(pager().get('button[aria-current="page"]').text()).toBe('2')
+
+    // 按页码按钮直接跳到第 6 页（末页）
+    await pager().get('button[aria-label="第 6 页"]').trigger('click')
+    await flushPromises()
+    expectPage({ ...query, page: 6 })
+    expect(router.currentRoute.value.query).toEqual({ status: 'open', page: '6' })
+    expect(pager().text()).toContain('第 51–51 条，共 51 条')
+    expect(pager().get('.pager-step:last-child').attributes('disabled')).toBeDefined()
     expect(view.get('.issue-row').text()).toContain('较早的问题')
-    await view.get('.pager button:first-child').trigger('click')
+    const detailLink = view
+      .findAllComponents(RouterLinkStub)
+      .find((link) => link.classes('issue-row'))
+    expect(detailLink?.props('to')).toEqual({
+      name: 'issue',
+      params: { pid: project.id, number: 1 },
+      query: { from: 'issues', status: 'open', page: '6' },
+    })
+
+    // 按页码跳回第 1 页，URL 移除默认 page
+    await pager().get('button[aria-label="第 1 页"]').trigger('click')
     await flushPromises()
     expectPage(query)
-    expect(view.get('.pager').text()).toContain('第 1 页')
-    await view.get('.pager button:last-child').trigger('click')
+    expect(router.currentRoute.value.query).toEqual({ status: 'open' })
+
+    // 切换每页条数为 50，再切换为 100（只剩 1 页时底部分页栏仍保留，可随时切回）
+    const sizeSelect = () => pager().get<HTMLSelectElement>('select[aria-label="每页显示条数"]')
+    expect(
+      sizeSelect()
+        .findAll('option')
+        .map((o) => o.text()),
+    ).toEqual(['10 条 / 页', '50 条 / 页', '100 条 / 页'])
+    await sizeSelect().setValue('50')
     await flushPromises()
+    expectPage({ status: 'open', limit: 50, q: '' })
+    expect(router.currentRoute.value.query).toEqual({ status: 'open', size: '50' })
+
+    await sizeSelect().setValue('100')
+    await flushPromises()
+    expect(get).toHaveBeenLastCalledWith(
+      '/api/bugs',
+      expect.objectContaining({ params: { query: { limit: 100 } } }),
+    )
+    expect(router.currentRoute.value.query).toEqual({ status: 'open', size: '100' })
+    expect(view.find('.issue-pager').exists()).toBe(true)
+
+    // 切回 10 条/页后翻到第 2 页，再修改筛选条件自动重置到第 1 页
+    await sizeSelect().setValue('10')
+    await flushPromises()
+    await pager().get('.pager-step:last-child').trigger('click')
+    await flushPromises()
+    expect(router.currentRoute.value.query).toEqual({ status: 'open', page: '2' })
     await view.get('[aria-label="成员"]').setValue(String(admin.id))
     await flushPromises()
     expectPage({ ...query, reporter_id: admin.id })
+    expect(router.currentRoute.value.query).toEqual({ status: 'open' })
+  })
+
+  it('直接打开带 page 与 size 查询参数的链接时保持初始分页状态，空列表隐藏分页栏', async () => {
+    const { workspace, mountList } = await listContext('/issues?status=closed&page=2&size=50')
+    workspace.projects = [{ ...project, counts: { closed: 80 } }]
+    workspace.projectsLoaded = true
+    const get = vi
+      .spyOn(api, 'GET')
+      .mockResolvedValueOnce({
+        response: new Response(),
+        data: { ...last, total: 80, available: 80 },
+      })
+      .mockResolvedValueOnce({
+        response: new Response(),
+        data: { ...page([]), total: 0, available: 80 },
+      })
+    const view = mountList()
+    await flushPromises()
+    expect(get).toHaveBeenCalledWith(
+      '/api/bugs',
+      expect.objectContaining({
+        params: { query: { status: 'closed', q: '', limit: 50, page: 2 } },
+      }),
+    )
+    expect(view.get('.issue-pager').text()).toContain('第 51–80 条，共 80 条')
     await view.get('[aria-label="优先级"]').setValue('0')
     await flushPromises()
-    expectPage({ ...query, reporter_id: admin.id, priority: 0 })
-    expect(view.find('.pager').exists()).toBe(false)
-    expect(get).toHaveBeenCalledTimes(6)
+    expect(view.find('.issue-pager').exists()).toBe(false)
   })
 
   it('项目内搜索合并连续输入，过期响应不能覆盖新筛选或重建旧成员选项', async () => {
@@ -684,7 +811,7 @@ describe('分页查询', () => {
             project_id: project.id,
             status: 'modified',
             q: 'c++',
-            limit: 50,
+            limit: 10,
           },
         },
       }),
@@ -693,7 +820,7 @@ describe('分页查询', () => {
     await flushPromises()
     expect(view.get('.issue-row').text()).toContain('较早的问题')
     expect(view.get('[aria-label="成员"]').text()).not.toContain(admin.name)
-    expect(view.text()).toContain('显示 1 / 53 条')
+    expect(view.text()).toContain('匹配 1 / 53 条')
   })
 
   it('服务端筛选失败后隐藏旧问题和成员，仍能清空条件重新读取', async () => {
@@ -718,12 +845,12 @@ describe('分页查询', () => {
     await flushPromises()
     expect(get).toHaveBeenLastCalledWith(
       '/api/bugs',
-      expect.objectContaining({ params: { query: { project_id: project.id, limit: 50 } } }),
+      expect.objectContaining({ params: { query: { project_id: project.id, limit: 10 } } }),
     )
     expect(view.get('.issue-row').text()).toContain(bug.description)
   })
 
-  it('深页轮询后若本页清空，自动重新读取首屏', async () => {
+  it('深页轮询后若总条数缩水越界，自动回退至有效末页重新读取', async () => {
     vi.useFakeTimers()
     const { mountList } = await listContext(`/p/${project.id}`)
     const get = vi
@@ -732,12 +859,15 @@ describe('分页查询', () => {
       .mockResolvedValueOnce({ response: new Response(), data: last })
       .mockResolvedValueOnce({
         response: new Response(),
-        data: { ...page([]), available: 1, total: 1 },
+        data: { ...page([]), available: 15, total: 15 },
       })
-      .mockResolvedValueOnce({ response: new Response(), data: page([bug]) })
+      .mockResolvedValueOnce({
+        response: new Response(),
+        data: { ...second, bugs: second.bugs.slice(0, 5), available: 15, total: 15 },
+      })
     const view = mountList(project)
     await flushPromises()
-    await view.get('.pager button:last-child').trigger('click')
+    await view.get('.issue-pager button[aria-label="第 6 页"]').trigger('click')
     await flushPromises()
     await vi.advanceTimersByTimeAsync(15_000)
     await flushPromises()
@@ -746,14 +876,16 @@ describe('分页查询', () => {
       3,
       '/api/bugs',
       expect.objectContaining({
-        params: { query: { project_id: project.id, limit: 50, cursor: 'page-two' } },
+        params: { query: { project_id: project.id, limit: 10, page: 6 } },
       }),
     )
     expect(get).toHaveBeenLastCalledWith(
       '/api/bugs',
-      expect.objectContaining({ params: { query: { project_id: project.id, limit: 50 } } }),
+      expect.objectContaining({
+        params: { query: { project_id: project.id, limit: 10, page: 2 } },
+      }),
     )
-    expect(view.get('.issue-row').text()).toContain(bug.description)
-    expect(view.find('.pager').exists()).toBe(false)
+    expect(view.get('.issue-pager button[aria-current="page"]').text()).toBe('2')
+    expect(view.get('.issue-pager').text()).toContain('第 11–15 条，共 15 条')
   })
 })

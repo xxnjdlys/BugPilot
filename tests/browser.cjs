@@ -922,6 +922,14 @@ async function main() {
       await desktop.goto(url + "/issues");
       await button(desktop, "下一页").waitFor();
       const rows = desktop.locator(".issue-row");
+      await rows.nth(9).waitFor();
+      assert.equal(await rows.count(), 10);
+      await snapshot(desktop, "issues-default-ten");
+      await desktop.getByRole("button", { name: "第 6 页" }).click();
+      await desktop.getByText("分页边界样例 100", { exact: true }).waitFor();
+      assert.ok(await button(desktop, "下一页").isDisabled());
+      await desktop.getByLabel("每页显示条数").selectOption("50");
+      await rows.nth(49).waitFor();
       assert.equal(await rows.count(), 50);
       const first = await rows.evaluateAll((items) => items.map((a) => a.href));
       await button(desktop, "下一页").click();
@@ -936,10 +944,24 @@ async function main() {
         await rows.evaluateAll((items) => items.map((a) => a.href)),
         first,
       );
+      await desktop.getByLabel("每页显示条数").selectOption("100");
+      await desktop.getByText("分页边界样例 100", { exact: true }).waitFor();
+      assert.ok(await button(desktop, "上一页").isDisabled());
+      assert.ok(await button(desktop, "下一页").isDisabled());
+      await desktop.getByLabel("每页显示条数").selectOption("10");
+      await desktop.locator(".pager-range", { hasText: "第 1–10 条" }).waitFor();
+      assert.equal(await rows.count(), 10);
       await desktop.getByLabel("搜索问题").fill("分页边界样例 100");
       await desktop.getByText("分页边界样例 100", { exact: true }).waitFor();
       assert.equal(await rows.count(), 1);
-      assert.equal(await desktop.locator(".pager").count(), 0);
+      assert.equal(await desktop.locator(".issue-pager").count(), 1);
+      await desktop.getByLabel("搜索问题").fill("不存在的分页检索词");
+      await desktop.getByText("没有匹配的问题", { exact: true }).waitFor();
+      assert.equal(await desktop.locator(".issue-pager").count(), 0);
+      await mobileAdmin.goto(url + "/p/P0001");
+      await mobileAdmin.locator(".issue-row").nth(9).waitFor();
+      assert.equal(await mobileAdmin.locator(".issue-row").count(), 10);
+      await snapshot(mobileAdmin, "issues-pagination-mobile");
       await mobileAdmin.goto(url + "/p/P0001/runs");
       await button(mobileAdmin, "下一页").click();
       const lastRun = mobileAdmin

@@ -1038,3 +1038,51 @@ it('后台定时静默刷新时不禁用顶部刷新与操作按钮，仅手动�
   await flushPromises()
   expect(refreshBtn?.element.disabled).toBe(false)
 })
+
+it('详情页返回列表链接保留合法的页码与每页条数查询参数', async () => {
+  setActivePinia(createPinia())
+  vi.spyOn(api, 'GET').mockResolvedValue({
+    response: new Response(),
+    data: { bug, events: [], runs: [] },
+  })
+  const projectDetail = mount(IssueView, {
+    props: { project },
+    global: {
+      provide: {
+        [routeLocationKey]: {
+          name: 'issue',
+          path: `/p/${project.id}/bugs/${bug.number}`,
+          params: { number: String(bug.number) },
+          query: { page: '3', size: '50' },
+        },
+      },
+      stubs: { RouterLink: RouterLinkStub },
+    },
+  })
+  await flushPromises()
+  expect(projectDetail.findComponent(RouterLinkStub).props('to')).toEqual({
+    name: 'project',
+    params: { pid: project.id },
+    query: { page: '3', size: '50' },
+  })
+
+  const workspaceDetail = mount(IssueView, {
+    props: { project },
+    global: {
+      provide: {
+        [routeLocationKey]: {
+          name: 'issue',
+          path: `/p/${project.id}/bugs/${bug.number}`,
+          params: { number: String(bug.number) },
+          query: { from: 'issues', status: 'open', page: '2', size: '100' },
+        },
+      },
+      stubs: { RouterLink: RouterLinkStub },
+    },
+  })
+  await flushPromises()
+  expect(workspaceDetail.findComponent(RouterLinkStub).props('to')).toEqual({
+    name: 'issues',
+    query: { status: 'open', page: '2', size: '100' },
+  })
+})

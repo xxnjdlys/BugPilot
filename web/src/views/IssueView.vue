@@ -22,6 +22,7 @@ import { useQuery } from '../composables/useQuery'
 import { useToast } from '../composables/useToast'
 import { useVisibleRefresh } from '../composables/useVisibleRefresh'
 import { copyIssueDetail } from '../issueCopy'
+import { paginationQuery, parsePage, parsePageSize } from '../pagination'
 import { canAdminClose, dateText, priorityLabels } from '../presentation'
 import { useWorkspace } from '../stores/workspace'
 import { uploadAttachment } from '../uploads'
@@ -29,11 +30,25 @@ import { uploadAttachment } from '../uploads'
 const props = defineProps<{ project: Project }>()
 const route = useRoute()
 const fromWorkspace = computed(() => route.query?.from === 'issues')
-const listTarget = computed(() =>
-  fromWorkspace.value
-    ? { name: 'issues', query: { status: route.query.status } }
-    : { name: 'project', params: { pid: props.project.id } },
+const listPagingQuery = computed(() =>
+  paginationQuery(parsePage(route.query?.page), parsePageSize(route.query?.size)),
 )
+const listTarget = computed(() => {
+  if (fromWorkspace.value) {
+    return {
+      name: 'issues',
+      query: {
+        ...(route.query?.status !== undefined && { status: route.query.status }),
+        ...listPagingQuery.value,
+      },
+    }
+  }
+  return {
+    name: 'project',
+    params: { pid: props.project.id },
+    ...(Object.keys(listPagingQuery.value).length && { query: listPagingQuery.value }),
+  }
+})
 const workspace = useWorkspace()
 const number = computed(() => Number(route.params.number))
 const detail = useQuery(number, (issueNumber, signal) =>

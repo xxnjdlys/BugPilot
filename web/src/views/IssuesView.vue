@@ -7,10 +7,10 @@ import type { Project } from '../api'
 import AsyncState from '../components/AsyncState.vue'
 import IssueFilters from '../components/IssueFilters.vue'
 import IssueList from '../components/IssueList.vue'
-import ListPager from '../components/ListPager.vue'
-import { useCursor } from '../composables/useCursor'
+import IssuePager from '../components/IssuePager.vue'
 import { useQuery } from '../composables/useQuery'
 import { useVisibleRefresh } from '../composables/useVisibleRefresh'
+import { type PageSize, paginationQuery, parsePage, parsePageSize } from '../pagination'
 import {
   OPEN_STATUS_FILTER,
   type StatusFilter,
@@ -19,6 +19,21 @@ import {
   statusFilterLabel,
 } from '../presentation'
 import { useWorkspace } from '../stores/workspace'
+
+interface IssueQueryFilters {
+  q: string
+  status: StatusFilter
+  priority?: number
+  reporter_id?: number
+}
+
+interface IssueRequestKey {
+  ids: string[] | null
+  pid: string | undefined
+  limit: PageSize
+  page: number
+  filters: IssueQueryFilters | undefined
+}
 
 const props = defineProps<{ project?: Project }>()
 const workspace = useWorkspace()
@@ -35,6 +50,45 @@ const projectIds = computed((previous: string[] | null | undefined) => {
 const projectNames = computed(() =>
   props.project ? undefined : new Map(workspace.projects.map(({ id, name }) => [id, name])),
 )
+
+const currentPage = shallowRef(parsePage(route.query.page))
+const currentPageSize = shallowRef<PageSize>(parsePageSize(route.query.size))
+
+function syncRouteQuery(extraStatus?: StatusFilter) {
+  const nextQuery = { ...route.query }
+  delete nextQuery.page
+  delete nextQuery.size
+  if (!props.project && extraStatus !== undefined) {
+    if (extraStatus) nextQuery.status = extraStatus
+    else delete nextQuery.status
+  }
+  const paging = paginationQuery(currentPage.value, currentPageSize.value)
+  Object.assign(nextQuery, paging)
+  const currentPageQuery = Array.isArray(route.query.page) ? route.query.page[0] : route.query.page
+  const currentSizeQuery = Array.isArray(route.query.size) ? route.query.size[0] : route.query.size
+  const currentStatusQuery = Array.isArray(route.query.status)
+    ? route.query.status[0]
+    : route.query.status
+  if (
+    (currentPageQuery ?? undefined) === paging.page &&
+    (currentSizeQuery ?? undefined) === paging.size &&
+    (props.project || extraStatus === undefined || (currentStatusQuery ?? '') === extraStatus)
+  ) {
+    return
+  }
+  void router.replace({ query: nextQuery })
+}
+
+watch(
+  () => [route.query.page, route.query.size] as const,
+  ([queryPage, querySize]) => {
+    const nextPage = parsePage(queryPage)
+    const nextSize = parsePageSize(querySize)
+    if (currentPage.value !== nextPage) currentPage.value = nextPage
+    if (currentPageSize.value !== nextSize) currentPageSize.value = nextSize
+  },
+)
+
 const search = shallowRef('')
 const projectStatus = shallowRef<StatusFilter>('')
 const status = computed({
@@ -44,33 +98,45 @@ const status = computed({
     return isStatusFilter(value) ? value : ''
   },
   set(value: string) {
-    if (props.project) projectStatus.value = isStatusFilter(value) ? value : ''
-    else void router.replace({ query: { ...route.query, status: value || undefined } })
+    const normalized: StatusFilter = isStatusFilter(value) ? value : ''
+    if (props.project) {
+      projectStatus.value = normalized
+      return
+    }
+    currentPage.value = 1
+    syncRouteQuery(normalized)
   },
 })
 const priority = shallowRef('')
 const memberFilter = shallowRef('')
-const detailQuery = computed(() =>
-  props.project ? undefined : { from: 'issues', status: status.value || undefined },
-)
+const detailQuery = computed(() => {
+  const paging = paginationQuery(currentPage.value, currentPageSize.value)
+  const base = props.project
+    ? paging
+    : { from: 'issues', ...(status.value && { status: status.value }), ...paging }
+  return Object.keys(base).length ? base : undefined
+})
 const query = computed(() => search.value.trim().toLowerCase())
 const active = computed(() =>
   Boolean(query.value || status.value || priority.value || memberFilter.value),
 )
-// 一页能装下时保留即时筛选。目录计数只用于预判，读完列表以服务端范围为准。
-const pageSize = 50
-const large = shallowRef(false)
+// 一页能装下且位于首页时保留即时筛选。目录计数只用于预判，读完列表以服务端范围为准。
+const knownAvailable = shallowRef<number | null>(null)
 const reporters = shallowRef<Record<string, string>>({})
 watch(
   projectIds,
   () => {
     reporters.value = {}
-    const projects = props.project ? [props.project] : workspace.projects
-    large.value =
-      projects.flatMap((item) => Object.values(item.counts)).reduce((sum, n) => sum + n, 0) >
-      pageSize
+    knownAvailable.value = null
   },
-  { immediate: true },
+  { flush: 'sync' },
+)
+const estimatedAvailable = computed(() => {
+  const projects = props.project ? [props.project] : workspace.projects
+  return projects.flatMap((item) => Object.values(item.counts)).reduce((sum, n) => sum + n, 0)
+})
+const large = computed(
+  () => (knownAvailable.value ?? estimatedAvailable.value) > currentPageSize.value,
 )
 const members = computed(() => memberFilterOptions(reporters.value, workspace.user))
 const delayedQuery = shallowRef('')
@@ -84,9 +150,9 @@ watch(query, (text, _, cleanup) => {
   }, 250)
   cleanup(() => window.clearTimeout(timer))
 })
-const filters = computed(() => {
+const filters = computed<IssueQueryFilters | undefined>(() => {
   if (!large.value || !(delayedQuery.value || status.value || priority.value || memberFilter.value))
-    return
+    return undefined
   return {
     q: delayedQuery.value,
     status: status.value,
@@ -97,29 +163,79 @@ const filters = computed(() => {
 const scope = computed(() => ({
   ids: projectIds.value,
   pid: props.project?.id,
+  limit: currentPageSize.value,
   filters: filters.value,
 }))
-const { cursor, page, first, previous, next } = useCursor<string>(scope)
-const issues = useQuery(
-  computed(() => ({ ...scope.value, cursor: cursor.value })),
-  async (request, signal) => {
-    if (!request.ids) return
-    const params = {
-      query: {
-        limit: pageSize,
-        ...(request.pid && { project_id: request.pid }),
-        ...request.filters,
-        ...(request.cursor && { cursor: request.cursor }),
-      },
+watch(
+  scope,
+  (nextScope, prevScope) => {
+    if (
+      prevScope.ids === null &&
+      prevScope.limit === nextScope.limit &&
+      prevScope.filters === nextScope.filters
+    ) {
+      return
     }
-    return checked(api.GET('/api/bugs', { params, signal }))
+    if (currentPage.value !== 1) {
+      currentPage.value = 1
+      syncRouteQuery()
+    }
   },
+  { flush: 'sync' },
 )
+
+function setPage(nextPage: number) {
+  if (currentPage.value === nextPage) return
+  currentPage.value = nextPage
+  syncRouteQuery()
+}
+
+function setPageSize(nextSize: PageSize) {
+  if (currentPageSize.value === nextSize) return
+  currentPageSize.value = nextSize
+  currentPage.value = 1
+  syncRouteQuery()
+}
+
+const requestKey = computed<IssueRequestKey>((previous) => {
+  const next: IssueRequestKey = {
+    ...scope.value,
+    page: currentPage.value,
+  }
+  if (
+    previous &&
+    previous.ids === next.ids &&
+    previous.pid === next.pid &&
+    previous.limit === next.limit &&
+    previous.page === next.page &&
+    previous.filters === next.filters
+  ) {
+    return previous
+  }
+  return next
+})
+
+const issues = useQuery(requestKey, async (request, signal) => {
+  if (!request.ids) return
+  const params = {
+    query: {
+      limit: request.limit,
+      ...(request.pid && { project_id: request.pid }),
+      ...request.filters,
+      ...(request.page > 1 && { page: request.page }),
+    },
+  }
+  return checked(api.GET('/api/bugs', { params, signal }))
+})
 watch(issues.data, (result) => {
   if (!result) return
   reporters.value = result.reporters
-  large.value = result.available > pageSize
-  if (cursor.value && !result.bugs.length) first()
+  knownAvailable.value = result.available
+  const maxPage = Math.max(1, Math.ceil(result.total / currentPageSize.value))
+  if (currentPage.value > maxPage) {
+    currentPage.value = maxPage
+    syncRouteQuery()
+  }
 })
 const pending = computed(
   () => (!props.project && workspace.projectsFetching) || issues.pending.value,
@@ -194,9 +310,13 @@ const emptyTitle = computed(() => {
 })
 function reset() {
   search.value = ''
-  status.value = ''
   priority.value = ''
   memberFilter.value = ''
+  status.value = ''
+  if (currentPage.value !== 1) {
+    currentPage.value = 1
+    syncRouteQuery(props.project ? undefined : '')
+  }
 }
 </script>
 
@@ -220,7 +340,11 @@ function reset() {
         <div>
           <h2 id="issues-title">问题列表</h2>
           <p v-if="issues.data.value" class="quiet small" role="status">
-            显示 {{ total }} / {{ issues.data.value.available }} 条
+            {{
+              active
+                ? `匹配 ${total} / ${issues.data.value.available} 条`
+                : `共 ${issues.data.value.available} 条`
+            }}
           </p>
         </div>
         <button
@@ -294,12 +418,13 @@ function reset() {
             >
           </div>
         </div>
-        <ListPager
-          :page="page"
-          :has-next="Boolean(issues.data.value.next_cursor)"
+        <IssuePager
+          :page="currentPage"
+          :page-size="currentPageSize"
+          :total="total"
           :pending="pending"
-          @previous="previous"
-          @next="next(issues.data.value?.next_cursor)"
+          @update:page="setPage"
+          @update:page-size="setPageSize"
         />
       </template>
     </section>

@@ -472,12 +472,17 @@ class ListTest(unittest.TestCase):
 
     def test_invalid_cursors_limits_and_filters_fail_closed(self):
         bad = base64.urlsafe_b64encode(json.dumps(["x", 2**64, "A"]).encode()).decode()
+        valid_cursor = self.page(self.admin, limit=1)["next_cursor"]
         for params in (
             {"cursor": "!"},
             {"cursor": bad},
             {"cursor": "a" * 513},
+            {"cursor": valid_cursor, "page": 2},
             {"limit": 0},
             {"limit": 101},
+            {"page": 0},
+            {"page": -1},
+            {"page": 10001},
             {"status": "other"},
             {"priority": 4},
             {"reporter_id": 2**64},
@@ -490,6 +495,101 @@ class ListTest(unittest.TestCase):
             self.assertEqual(
                 self.admin.get("/api/runs/page", params=params).status_code, 422
             )
+
+    def test_default_ten_per_page_and_numbered_pages_with_size_options(self):
+        with db.connect(write=True) as conn:
+            conn.executemany(
+                "INSERT INTO bugs(project_id,number,reporter_id,reporter,description,priority,"
+                "module,version,device,steps,expected,status,created_at,updated_at)"
+                " VALUES(?,?,?,?,?,2,'列表','v1','','','','pending','2026-01-01',?)",
+                [
+                    (
+                        "A" if index % 2 == 0 else "B",
+                        10 + index,
+                        self.uid if index % 2 == 0 else self.admin_id,
+                        "甲" if index % 2 == 0 else "乙",
+                        f"分页条目 {index}",
+                        f"2026-01-{(index % 20) + 3:02d}",
+                    )
+                    for index in range(55)
+                ],
+            )
+        # 默认不传 limit 时每页返回 10 条（共 4 + 55 = 59 条）
+        first = self.page(self.admin)
+        self.assertEqual((first["total"], first["available"]), (59, 59))
+        self.assertEqual(len(first["bugs"]), 10)
+        self.assertTrue(first["next_cursor"])
+
+        all_items = self.page(self.admin, limit=100)["bugs"]
+        self.assertEqual(len(all_items), 59)
+
+        # 按 page=1..6（默认每页 10 条）遍历结果与全量排序一致、不重不漏
+        by_ten = []
+        for page_no in range(1, 7):
+            current = self.page(self.admin, page=page_no)
+            self.assertEqual((current["total"], current["available"]), (59, 59))
+            expected_len = 9 if page_no == 6 else 10
+            self.assertEqual(len(current["bugs"]), expected_len)
+            self.assertEqual(bool(current["next_cursor"]), page_no < 6)
+            by_ten.extend(current["bugs"])
+        self.assertEqual(
+            [(b["project_id"], b["number"]) for b in by_ten],
+            [(b["project_id"], b["number"]) for b in all_items],
+        )
+
+        # 50 条/页与越界页码
+        fifty_p1 = self.page(self.admin, limit=50, page=1)
+        fifty_p2 = self.page(self.admin, limit=50, page=2)
+        fifty_p3 = self.page(self.admin, limit=50, page=3)
+        self.assertEqual(len(fifty_p1["bugs"]), 50)
+        self.assertTrue(fifty_p1["next_cursor"])
+        self.assertEqual(len(fifty_p2["bugs"]), 9)
+        self.assertEqual(fifty_p2["next_cursor"], "")
+        self.assertEqual(fifty_p3["bugs"], [])
+        self.assertEqual(fifty_p3["total"], 59)
+
+        # 成员只看项目 A（2 + 28 = 30 条，恰好 3 页）
+        member_pages = [
+            self.page(self.member, page=page_no)["bugs"] for page_no in (1, 2, 3)
+        ]
+        self.assertEqual([len(chunk) for chunk in member_pages], [10, 10, 10])
+        self.assertEqual(self.page(self.member, page=3)["next_cursor"], "")
+        self.assertTrue(
+            all(item["project_id"] == "A" for chunk in member_pages for item in chunk)
+        )
+
+    def test_numbered_page_query_plan_uses_indexes(self):
+        with db.connect() as conn:
+            single_plan = [
+                row["detail"]
+                for row in conn.execute(
+                    "EXPLAIN QUERY PLAN SELECT b.* FROM bugs b "
+                    "WHERE project_id IN (?) "
+                    "ORDER BY b.updated_at DESC, b.number DESC, b.project_id LIMIT ? OFFSET ?",
+                    ("A", 11, 20),
+                )
+            ]
+            multi_plan = [
+                row["detail"]
+                for row in conn.execute(
+                    "EXPLAIN QUERY PLAN SELECT b.* FROM bugs b "
+                    "WHERE project_id IN (?,?) "
+                    "ORDER BY b.updated_at DESC, b.number DESC, b.project_id LIMIT ? OFFSET ?",
+                    ("A", "B", 11, 20),
+                )
+            ]
+        self.assertTrue(
+            any("USING INDEX project_bugs" in step for step in single_plan),
+            single_plan,
+        )
+        self.assertFalse(
+            any("TEMP B-TREE" in step for step in single_plan),
+            single_plan,
+        )
+        self.assertTrue(
+            any("SEARCH b USING INDEX" in step for step in multi_plan),
+            multi_plan,
+        )
 
 
 def benchmark():

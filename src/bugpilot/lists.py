@@ -253,12 +253,17 @@ def bugs(
     project_id: str | None,
     status: StatusFilter,
     limit: int,
-    cursor: str,
+    cursor: str = "",
+    page: int = 1,
     priority: int | None = None,
     reporter_id: int | None = None,
     q: str = "",
     include_reporters: bool = True,
 ) -> BugPage:
+    if page < 1:
+        raise HTTPException(422, "无效的问题列表页码")
+    if cursor and page != 1:
+        raise HTTPException(422, "游标与页码不能同时使用")
     scope, ids = _scope(ctx, project_id)
     where = scope
     params: list[str | int] = list(ids)
@@ -296,10 +301,16 @@ def bugs(
         where += " AND ((updated_at,number)<(?,?) OR ((updated_at,number)=(?,?) AND project_id>?))"
         params.extend((stamp, number, stamp, number, pid))
     order = "ORDER BY b.updated_at DESC, b.number DESC, b.project_id"
-    rows = ctx.conn.execute(
-        f"SELECT b.* FROM {source} WHERE {where} {order} LIMIT ?",
-        [*params, limit + 1],
-    ).fetchall()
+    if not cursor and page > 1:
+        rows = ctx.conn.execute(
+            f"SELECT b.* FROM {source} WHERE {where} {order} LIMIT ? OFFSET ?",
+            [*params, limit + 1, (page - 1) * limit],
+        ).fetchall()
+    else:
+        rows = ctx.conn.execute(
+            f"SELECT b.* FROM {source} WHERE {where} {order} LIMIT ?",
+            [*params, limit + 1],
+        ).fetchall()
     items = [BugListItem.model_validate(dict(row)) for row in rows[:limit]]
     hints = merge_hints(ctx.conn, items)
     p_hints = preview_hints(ctx.conn, items)
