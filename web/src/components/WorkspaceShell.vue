@@ -13,6 +13,7 @@ import { computed, onBeforeUnmount, shallowRef, useTemplateRef, watch } from 'vu
 import { RouterLink, useRoute } from 'vue-router'
 import type { User } from '../api'
 import { useWorkspace } from '../stores/workspace'
+import AccountAvatar from './AccountAvatar.vue'
 import BrandMark from './BrandMark.vue'
 import ScanCountdown from './ScanCountdown.vue'
 
@@ -151,7 +152,7 @@ function closeMenu() {
             {{ workspace.logoutError }}
           </p>
           <div class="account-row">
-            <span class="avatar" aria-hidden="true">{{ user.name.slice(0, 1).toUpperCase() }}</span>
+            <AccountAvatar :user="user" />
             <div class="account-meta">
               <strong :title="user.name">{{ user.name }}</strong>
               <small v-if="user.name !== (user.admin ? '管理员' : '项目成员')">{{

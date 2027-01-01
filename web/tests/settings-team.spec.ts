@@ -5,6 +5,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { RouterView } from 'vue-router'
 import { api } from '../src/api'
 import type { Project, TeamMember, User } from '../src/api'
+import male from '../src/assets/admin-male.webp'
 import { router } from '../src/router'
 import { useWorkspace } from '../src/stores/workspace'
 import SettingsTeamView from '../src/views/SettingsTeamView.vue'
@@ -112,7 +113,7 @@ describe('设置中心 › 团队', () => {
     await flushPromises()
     expect(view.findAll('.team-row')).toHaveLength(3)
     expect(row(view, 0).text()).toContain('管理员账号')
-    expect(row(view, 0).get('.avatar-admin img').attributes('src')).toBe('/bugpilot-app-icon.png')
+    expect(row(view, 0).get('.avatar-admin img').attributes('src')).toBe(male)
     expect(row(view, 0).text()).toContain('企业微信：已绑定（管理员甲）')
     expect(actions(row(view, 0).get('.team-bar'))).toEqual(['管理员码'])
     expect(row(view, 0).get('.team-bar').text()).toContain('全部项目')

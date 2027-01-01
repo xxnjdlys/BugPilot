@@ -2,11 +2,29 @@ import { defineStore } from 'pinia'
 import { shallowRef } from 'vue'
 import { api, ApiError, checked, errorText } from '../api'
 import type { Project, User } from '../api'
+import female from '../assets/admin-female.webp'
+import male from '../assets/admin-male.webp'
 import { useAgents } from './agents'
 import { useProjectPreviewStore } from './projectPreview'
 
+export const adminAvatars = {
+  male: { src: male, label: '男头像' },
+  female: { src: female, label: '女头像' },
+}
+type Avatar = keyof typeof adminAvatars
+const avatarKey = 'bugpilot.adminAvatar'
+
+function loadAvatar(): Avatar {
+  try {
+    return localStorage.getItem(avatarKey) === 'female' ? 'female' : 'male'
+  } catch {
+    return 'male'
+  }
+}
+
 export const useWorkspace = defineStore('workspace', () => {
   const user = shallowRef<User>()
+  const adminAvatar = shallowRef(loadAvatar())
   const firstRun = shallowRef(false)
   const sessionLoading = shallowRef(true)
   const sessionError = shallowRef('')
@@ -21,6 +39,16 @@ export const useWorkspace = defineStore('workspace', () => {
   const signingOut = shallowRef(false)
   let projectRequest = 0
   let projectLoad: Promise<Project[] | undefined> | undefined
+
+  function selectAvatar(avatar: Avatar) {
+    adminAvatar.value = avatar
+    try {
+      localStorage.setItem(avatarKey, avatar)
+      return true
+    } catch {
+      return false
+    }
+  }
 
   function forgetSession() {
     user.value = undefined
@@ -120,6 +148,8 @@ export const useWorkspace = defineStore('workspace', () => {
 
   return {
     user,
+    adminAvatar,
+    selectAvatar,
     firstRun,
     sessionLoading,
     sessionError,

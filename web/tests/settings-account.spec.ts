@@ -3,6 +3,8 @@ import { createPinia, setActivePinia } from 'pinia'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { api } from '../src/api'
 import type { User } from '../src/api'
+import female from '../src/assets/admin-female.webp'
+import male from '../src/assets/admin-male.webp'
 import { useWorkspace } from '../src/stores/workspace'
 import SettingsAccountView from '../src/views/SettingsAccountView.vue'
 import { admin, reporter } from './fixtures'
@@ -10,6 +12,7 @@ import { admin, reporter } from './fixtures'
 enableAutoUnmount(afterEach)
 afterEach(() => {
   vi.restoreAllMocks()
+  localStorage.clear()
 })
 
 function response<T>(data: T) {
@@ -25,8 +28,42 @@ function signIn(user: User) {
 
 const toast = () => document.body.querySelector('.toast-region .toast')?.textContent
 
-describe('设置中心 › 个人账号别名', () => {
-  it('管理员可以修改个人别名，头像首字母与状态同步更新', async () => {
+describe('设置中心 › 个人账号', () => {
+  it('管理员默认使用男头像，切换后在当前浏览器记住选择', async () => {
+    const openAccount = () => {
+      signIn(admin)
+      return mount(SettingsAccountView, { global: { stubs: { AgentPluginCard: true } } })
+    }
+    const patch = vi.spyOn(api, 'PATCH')
+    const view = openAccount()
+    expect(view.get('.profile-avatar img').attributes('src')).toBe(male)
+    await view.get('button[aria-label="女头像"]').trigger('click')
+    expect(view.get('.profile-avatar img').attributes('src')).toBe(female)
+    view.unmount()
+
+    const restored = openAccount()
+    expect(restored.get('.profile-avatar img').attributes('src')).toBe(female)
+    expect(restored.get('button[aria-label="女头像"]').attributes('aria-pressed')).toBe('true')
+    await restored.get('button[aria-label="男头像"]').trigger('click')
+    expect(restored.get('.profile-avatar img').attributes('src')).toBe(male)
+    expect(patch).not.toHaveBeenCalled()
+  })
+
+  it('浏览器禁用本地存储时仍能临时切换，并提示无法保存', async () => {
+    const blocked = () => {
+      throw new DOMException('Storage disabled', 'SecurityError')
+    }
+    vi.spyOn(Storage.prototype, 'getItem').mockImplementation(blocked)
+    vi.spyOn(Storage.prototype, 'setItem').mockImplementation(blocked)
+    signIn(admin)
+    const view = mount(SettingsAccountView, { global: { stubs: { AgentPluginCard: true } } })
+    expect(view.get('.profile-avatar img').attributes('src')).toBe(male)
+    await view.get('button[aria-label="女头像"]').trigger('click')
+    expect(view.get('.profile-avatar img').attributes('src')).toBe(female)
+    expect(toast()).toContain('无法保存头像选择')
+  })
+
+  it('管理员修改个人别名后保留已选的头像', async () => {
     const workspace = signIn(admin)
     vi.spyOn(api, 'GET').mockResolvedValue(response(null))
     const patch = vi.spyOn(api, 'PATCH').mockResolvedValue(response({ ...admin, name: 'Tester' }))
@@ -35,7 +72,7 @@ describe('设置中心 › 个人账号别名', () => {
       global: { stubs: { AgentPluginCard: true } },
     })
 
-    expect(view.get('.profile-avatar').text()).toBe('管')
+    await view.get('button[aria-label="女头像"]').trigger('click')
     await view.get('.name-edit-btn').trigger('click')
     const input = view.get('input[aria-label="个人别名"]')
     expect((input.element as HTMLInputElement).value).toBe('管理员')
@@ -49,7 +86,7 @@ describe('设置中心 › 个人账号别名', () => {
       expect.objectContaining({ body: { name: 'Tester' } }),
     )
     expect(workspace.user?.name).toBe('Tester')
-    expect(view.get('.profile-avatar').text()).toBe('T')
+    expect(view.get('.profile-avatar img').attributes('src')).toBe(female)
     expect(view.find('form.name-form').exists()).toBe(false)
     expect(toast()).toBe('个人别名已更新。')
   })
@@ -62,6 +99,8 @@ describe('设置中心 › 个人账号别名', () => {
       global: { stubs: { AgentPluginCard: true } },
     })
 
+    expect(view.find('button[aria-label="女头像"]').exists()).toBe(false)
+    expect(view.get('.profile-avatar').text()).toBe('提')
     await view.get('.name-edit-btn').trigger('click')
     await view.get('input[aria-label="个人别名"]').setValue('   ')
     await view.get('form.name-form').trigger('submit')
@@ -78,5 +117,6 @@ describe('设置中心 › 个人账号别名', () => {
     await view.get('form.name-form').trigger('submit')
     await flushPromises()
     expect(workspace.user?.name).toBe('阿林')
+    expect(view.get('.profile-avatar').text()).toBe('阿')
   })
 })

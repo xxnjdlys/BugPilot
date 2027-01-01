@@ -2,11 +2,12 @@
 import { Pencil, User } from 'lucide-vue-next'
 import { nextTick, shallowRef, useTemplateRef, watch } from 'vue'
 import { api, checked } from '../api'
+import AccountAvatar from '../components/AccountAvatar.vue'
 import AgentPluginCard from '../components/AgentPluginCard.vue'
 import ToastMessage from '../components/ToastMessage.vue'
 import { useMutation } from '../composables/useMutation'
 import { useToast } from '../composables/useToast'
-import { useWorkspace } from '../stores/workspace'
+import { adminAvatars, useWorkspace } from '../stores/workspace'
 
 const workspace = useWorkspace()
 const toast = useToast()
@@ -25,6 +26,12 @@ watch(
     save.error.value = ''
   },
 )
+
+function selectAvatar(avatar: keyof typeof adminAvatars) {
+  if (!workspace.selectAvatar(avatar)) {
+    toast.show('浏览器无法保存头像选择，刷新后将恢复原头像。', 'error')
+  }
+}
 
 async function startEdit() {
   if (!workspace.user) return
@@ -85,9 +92,7 @@ function saveName() {
         <User :size="19" class="quiet" />
       </div>
       <div class="inset profile">
-        <span class="avatar profile-avatar" aria-hidden="true">{{
-          workspace.user.name.slice(0, 1).toUpperCase()
-        }}</span>
+        <AccountAvatar class="profile-avatar" :user="workspace.user" />
         <dl class="profile-list">
           <dt>姓名</dt>
           <dd>
@@ -146,6 +151,27 @@ function saveName() {
             <dt>邮箱</dt>
             <dd>{{ workspace.user.email }}</dd>
           </template>
+          <template v-if="workspace.user.admin">
+            <dt>头像</dt>
+            <dd>
+              <div class="inline-actions" role="group" aria-label="管理员头像">
+                <button
+                  v-for="(avatar, key) in adminAvatars"
+                  :key="key"
+                  type="button"
+                  class="button avatar-choice"
+                  :class="{ 'button-primary': workspace.adminAvatar === key }"
+                  :aria-label="avatar.label"
+                  :aria-pressed="workspace.adminAvatar === key"
+                  @click="selectAvatar(key)"
+                >
+                  <img :src="avatar.src" alt="" width="30" height="30" />
+                  {{ avatar.label }}
+                </button>
+              </div>
+              <p class="quiet small avatar-hint">仅保存在当前浏览器</p>
+            </dd>
+          </template>
         </dl>
       </div>
     </section>
@@ -169,6 +195,16 @@ function saveName() {
   font:
     800 30px/1 var(--font-black),
     sans-serif;
+}
+.avatar-choice {
+  min-height: 44px;
+  padding: 0 10px 0 5px;
+}
+.avatar-choice img {
+  border-radius: 2px;
+}
+.avatar-hint {
+  margin-top: 8px;
 }
 .profile-list {
   display: grid;
@@ -217,6 +253,13 @@ function saveName() {
   .profile {
     flex-direction: column;
     gap: 16px;
+  }
+  .profile-list {
+    column-gap: 12px;
+  }
+  .avatar-choice {
+    gap: 5px;
+    padding: 0 5px;
   }
 }
 </style>

@@ -13,6 +13,7 @@ import {
 import { api, checked, errorText } from '../api'
 import type { Project, TeamMember } from '../api'
 import type { components } from '../schema'
+import AccountAvatar from '../components/AccountAvatar.vue'
 import AsyncState from '../components/AsyncState.vue'
 import ConfirmDialog from '../components/ConfirmDialog.vue'
 import ToastMessage from '../components/ToastMessage.vue'
@@ -345,9 +346,7 @@ async function copyInvite() {
         <ul class="team-rows">
           <li v-if="workspace.user && adminShown" class="team-row">
             <div class="team-who">
-              <span class="avatar avatar-admin" aria-hidden="true">
-                <img src="/bugpilot-app-icon.png" alt="" />
-              </span>
+              <AccountAvatar :user="workspace.user" />
               <div class="team-name">
                 <strong>{{ workspace.user.name }}</strong>
                 <span class="quiet small">管理员账号</span>
@@ -698,17 +697,6 @@ async function copyInvite() {
   height: 42px;
   font-size: 16px;
   border-color: var(--ink);
-}
-.team-who .avatar-admin {
-  padding: 0;
-  overflow: hidden;
-  background: var(--surface);
-}
-.avatar-admin img {
-  display: block;
-  width: 100%;
-  height: 100%;
-  object-fit: cover;
 }
 .team-name {
   display: grid;
