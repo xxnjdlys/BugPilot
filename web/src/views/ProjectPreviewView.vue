@@ -710,49 +710,53 @@ function choose(action: ProjectPreviewAction['action'], entry: ProjectBuildPrevi
         <X :size="20" />
       </button>
     </header>
-    <div class="inset stack">
+    <div class="inset stack" :class="{ 'preview-log-body': selected.mode === 'log' }">
       <p v-if="actionError" class="inline-error small" role="alert">{{ actionError }}</p>
       <template v-if="selected.mode === 'log' && selectedEntry && canViewLog(selectedEntry)">
         <p v-if="!admin" class="quiet small">仅显示运行阶段和结果，已隐藏构建命令及原始输出。</p>
-        <AsyncState
-          v-if="(runLog.pending.value || runLog.error.value) && runLog.text.value === null"
-          :pending="runLog.pending.value"
-          :error="runLog.error.value"
-          label="正在加载日志…"
-          @retry="reloadLog(selected.runId)"
-        />
-        <template v-else>
-          <p v-if="runLog.error.value" class="inline-error small" role="alert">
-            {{ runLog.error.value }}
-          </p>
-          <pre v-if="runLog.text.value" class="build-log">{{ runLog.text.value }}</pre>
+        <p
+          v-if="runLog.error.value && runLog.text.value !== null"
+          class="inline-error small"
+          role="alert"
+        >
+          {{ runLog.error.value }}
+        </p>
+        <div class="log-viewport">
+          <AsyncState
+            v-if="(runLog.pending.value || runLog.error.value) && runLog.text.value === null"
+            :pending="runLog.pending.value"
+            :error="runLog.error.value"
+            label="正在加载日志…"
+            @retry="reloadLog(selected.runId)"
+          />
+          <pre v-else-if="runLog.text.value" class="build-log">{{ runLog.text.value }}</pre>
           <p v-else class="quiet">执行器还没有写入日志。</p>
-          <div class="log-actions">
-            <p v-if="logCopy.failed.value" class="inline-error small log-copy-note" role="alert">
-              无法访问剪贴板，请手动复制。
-            </p>
-            <div class="log-action-buttons">
-              <button
-                type="button"
-                class="button button-secondary log-action-button"
-                :disabled="!runLog.text.value"
-                @click="copyRunLog"
-              >
-                <component :is="logCopy.copied.value ? Check : Copy" :size="15" />
-                {{ logCopy.copied.value ? '已复制' : '复制日志' }}
-              </button>
-              <button
-                type="button"
-                class="button button-secondary log-action-button"
-                :disabled="runLog.pending.value"
-                @click="reloadLog(selected.runId)"
-              >
-                <RefreshCw :size="15" />
-                {{ runLog.pending.value ? '刷新中…' : '刷新日志' }}
-              </button>
-            </div>
+        </div>
+        <div v-if="!(runLog.error.value && runLog.text.value === null)" class="log-actions">
+          <p v-if="logCopy.failed.value" class="inline-error small log-copy-note" role="alert">
+            无法访问剪贴板，请手动复制。
+          </p>
+          <div class="log-action-buttons">
+            <button
+              type="button"
+              class="button button-secondary log-action-button"
+              :disabled="!runLog.text.value"
+              @click="copyRunLog"
+            >
+              <component :is="logCopy.copied.value ? Check : Copy" :size="15" />
+              {{ logCopy.copied.value ? '已复制' : '复制日志' }}
+            </button>
+            <button
+              type="button"
+              class="button button-secondary log-action-button"
+              :disabled="runLog.pending.value"
+              @click="reloadLog(selected.runId)"
+            >
+              <RefreshCw :size="15" />
+              {{ runLog.pending.value ? '刷新中…' : '刷新日志' }}
+            </button>
           </div>
-        </template>
+        </div>
         <button
           v-if="result?.platform === 'wechat'"
           type="button"
@@ -1054,21 +1058,49 @@ function choose(action: ProjectPreviewAction['action'], entry: ProjectBuildPrevi
   margin: auto;
   padding: 0;
   color: var(--ink);
+  overscroll-behavior: contain;
 }
 .preview-dialog.preview-log-dialog {
   width: min(720px, calc(100% - 32px));
 }
+.preview-dialog.preview-log-dialog[open] {
+  display: flex;
+  flex-direction: column;
+  height: min(620px, calc(100dvh - 48px));
+}
+.preview-dialog.preview-log-dialog > .panel-head {
+  flex: 0 0 auto;
+}
 .preview-dialog::backdrop {
   background: rgba(17, 17, 17, 0.55);
 }
-.build-log {
-  max-height: 48vh;
-  margin: 0;
-  padding: 10px 12px;
+.preview-log-body {
+  flex: 1 1 auto;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+.preview-log-body > :not(.log-viewport) {
+  flex: 0 0 auto;
+}
+.log-viewport {
+  flex: 1 1 auto;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
   overflow: auto;
+  padding: 10px 12px;
   border: 1.5px solid var(--ink);
   border-radius: var(--r);
   background: var(--bg);
+  overscroll-behavior: contain;
+}
+.log-viewport :deep(.async-state) {
+  flex: 1 1 auto;
+}
+.build-log {
+  margin: 0;
   font:
     400 12px/1.65 var(--font-mono),
     monospace;
@@ -1103,6 +1135,7 @@ function choose(action: ProjectPreviewAction['action'], entry: ProjectBuildPrevi
 }
 .back-to-qr {
   justify-self: start;
+  align-self: flex-start;
 }
 @media (max-width: 600px) {
   .project-preview .panel-head,

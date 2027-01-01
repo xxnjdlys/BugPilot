@@ -720,8 +720,9 @@ describe('项目预览', () => {
     const writeText = vi.fn().mockResolvedValue(undefined)
     vi.stubGlobal('navigator', { clipboard: { writeText } })
     let logText: string | null = null
-    const pendingRefresh: { resolve?: (value: ReturnType<typeof ok<{ text: string }>>) => void } =
-      {}
+    const pendingRefresh: {
+      resolve?: (value: ReturnType<typeof ok<{ text: string | null }>>) => void
+    } = {}
     vi.spyOn(api, 'GET').mockImplementation((endpoint) => {
       if (endpoint === '/api/projects/{pid}/runs/{run_id}/log') {
         if (logText === '__pending__') {
@@ -734,12 +735,23 @@ describe('项目预览', () => {
       return Promise.resolve(ok(preview(platform('android', { status: 'building', run_id: 22 }))))
     })
     const { view } = await setup()
+    logText = '__pending__'
     await view.get('[data-platform="android"] .text-button').trigger('click')
-    await flushPromises()
     const copyButton = () =>
       view.findAll('.log-action-button').find((button) => /复制日志|已复制/.test(button.text()))
     const refreshButton = () =>
       view.findAll('.log-action-button').find((button) => /刷新/.test(button.text()))
+    // 首次加载时弹窗即保持固定日志容器与底栏骨架，避免加载完后高度跳动。
+    expect(
+      view.get('.preview-dialog.preview-log-dialog .preview-log-body .log-viewport').text(),
+    ).toContain('正在加载日志…')
+    expect(copyButton()?.attributes('disabled')).toBeDefined()
+    expect(refreshButton()?.attributes('disabled')).toBeDefined()
+    expect(refreshButton()?.text()).toContain('刷新中…')
+    logText = null
+    pendingRefresh.resolve?.(ok({ text: null }))
+    await flushPromises()
+    expect(view.get('.preview-dialog .log-viewport').text()).toContain('执行器还没有写入日志。')
     expect(copyButton()?.attributes('disabled')).toBeDefined()
     logText = 'line 1\nline 2'
     await refreshButton()?.trigger('click')

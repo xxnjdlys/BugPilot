@@ -1569,18 +1569,18 @@ function onSheetClose() {
         </div>
       </header>
       <div class="inset log-body">
-        <p v-if="dialogLog.pending.value" class="quiet small" role="status">正在加载日志…</p>
-        <p v-else-if="dialogLog.error.value" class="inline-error" role="alert">
-          {{ dialogLog.error.value }}
-        </p>
-        <template v-else>
-          <pre v-if="dialogLog.text.value" class="build-log">{{ dialogLog.text.value }}</pre>
-          <p v-else class="quiet">执行器还没有写入日志。</p>
-          <p class="quiet small">
-            日志已脱敏，完整内容在常驻 Mac 上用
-            <code class="mono">bugpilot log {{ logTarget.runId }}</code> 查看。
+        <div class="log-viewport">
+          <p v-if="dialogLog.pending.value" class="quiet small" role="status">正在加载日志…</p>
+          <p v-else-if="dialogLog.error.value" class="inline-error" role="alert">
+            {{ dialogLog.error.value }}
           </p>
-        </template>
+          <pre v-else-if="dialogLog.text.value" class="build-log">{{ dialogLog.text.value }}</pre>
+          <p v-else class="quiet">执行器还没有写入日志。</p>
+        </div>
+        <p class="quiet small">
+          日志已脱敏，完整内容在常驻 Mac 上用
+          <code class="mono">bugpilot log {{ logTarget.runId }}</code> 查看。
+        </p>
       </div>
       <form method="dialog" class="form-actions sheet-foot">
         <p v-if="logCopy.failed.value" class="inline-error small log-copy-note" role="alert">
@@ -1998,15 +1998,49 @@ function onSheetClose() {
   overscroll-behavior: contain;
 }
 .log-dialog {
-  width: min(680px, calc(100% - 32px));
+  width: min(720px, calc(100% - 32px));
+}
+.log-dialog[open] {
+  display: flex;
+  flex-direction: column;
+  height: min(620px, calc(100dvh - 48px));
+}
+.log-dialog > .panel-head,
+.log-dialog > .sheet-foot {
+  flex: 0 0 auto;
 }
 .sheet-dialog::backdrop {
   background: rgba(17, 17, 17, 0.55);
 }
 .log-body {
-  display: grid;
+  flex: 1 1 auto;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
   gap: 10px;
   padding-block: 16px;
+  overflow: hidden;
+}
+.log-body > :not(.log-viewport) {
+  flex: 0 0 auto;
+}
+.log-viewport {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow: auto;
+  padding: 10px 12px;
+  border: 1.5px solid var(--ink);
+  border-radius: var(--r);
+  background: var(--bg);
+  overscroll-behavior: contain;
+}
+.log-viewport .build-log {
+  max-height: none;
+  padding: 0;
+  overflow: visible;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
 }
 .sheet-body {
   display: grid;
