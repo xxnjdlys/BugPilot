@@ -294,7 +294,7 @@ def run_bridge(
     in_stream = stdin if stdin is not None else sys.stdin
     out_stream = stdout if stdout is not None else sys.stdout
     bundled_meta = _read_json_dict(BUNDLE_ROOT / "plugin_server.json")
-    server_version = str(bundled_meta.get("version") or "0.1.1")
+    server_version = str(bundled_meta.get("version") or "0.2.0")
 
     def write_msg(payload: Any) -> None:
         out_stream.write(json.dumps(payload, ensure_ascii=False) + "\n")

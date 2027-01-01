@@ -391,7 +391,7 @@ class PreviewTest(unittest.TestCase):
                 (db.digest("admin-original"), "admin-original"),
             )
             conn.execute(
-                "INSERT INTO users VALUES(5,'YDS','yds@example.invalid',0,?,?)",
+                "INSERT INTO users VALUES(5,'tester','tester@example.invalid',0,?,?)",
                 (db.digest("member-original"), "member-original"),
             )
             conn.execute(
@@ -401,7 +401,7 @@ class PreviewTest(unittest.TestCase):
             conn.execute("INSERT INTO members VALUES('P0001',5)")
             conn.execute(
                 "INSERT INTO bugs(project_id,number,reporter_id,reporter,description,priority,module,device,version,steps,expected,test_version,status,created_at,updated_at) "
-                "VALUES('P0001',1,5,'YDS','预览问题',2,'web','Mac','0.1.1','步骤','期望','','modified',?,?)",
+                "VALUES('P0001',1,5,'tester','预览问题',2,'web','Mac','0.2.0','步骤','期望','','modified',?,?)",
                 (db.now(), db.now()),
             )
             conn.execute(
@@ -409,7 +409,7 @@ class PreviewTest(unittest.TestCase):
             )
             (self.data / "attachments/image.png").write_bytes(b"png")
             conn.execute(
-                "INSERT INTO events(project_id,number,kind,actor,text,created_at,attachment_id) VALUES('P0001',1,'created','YDS','提交',?,1)",
+                "INSERT INTO events(project_id,number,kind,actor,text,created_at,attachment_id) VALUES('P0001',1,'created','tester','提交',?,1)",
                 (db.now(),),
             )
             conn.execute(

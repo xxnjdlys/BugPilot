@@ -1,7 +1,7 @@
 {
   "name": "bugpilot",
   "displayName": "BugPilot",
-  "version": "0.1.1",
+  "version": "0.2.0",
   "description": "连接 BugPilot 自托管多项目问题管理与隔离沙箱自动修复服务：提报问题、跟进后台 Agent 修复分析、获取多端预览直装链接并完成复测闭环。",
   "logo": "assets/logo.svg",
   "suggestedPrompts": [

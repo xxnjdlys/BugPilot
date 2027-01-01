@@ -1134,7 +1134,7 @@ def _show_member_codes_command(ui: UI) -> int:
         project_members: list[tuple[str, str, str]] = []
         for row in members:
             who = row["name"] + (
-                f" {ui.dim(f'({row['email']})')}" if row["email"] else ""
+                f" {ui.dim(f'({row["email"]})')}" if row["email"] else ""
             )
             if row["code"]:
                 code_display = ui.yellow(ui.bold(row["code"]))

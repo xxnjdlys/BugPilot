@@ -8,7 +8,7 @@ import { useWorkspace } from '../src/stores/workspace'
 import ProjectLayout from '../src/views/ProjectLayout.vue'
 import { admin, project, reporter } from './fixtures'
 
-const reason = 'arthur.me: 没有识别到可直接执行的 JavaScript 验证脚本'
+const reason = 'sample-web: 没有识别到可直接执行的 JavaScript 验证脚本'
 
 function mountLayout(
   current: Project,

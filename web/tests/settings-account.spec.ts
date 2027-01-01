@@ -29,7 +29,7 @@ describe('设置中心 › 个人账号别名', () => {
   it('管理员可以修改个人别名，头像首字母与状态同步更新', async () => {
     const workspace = signIn(admin)
     vi.spyOn(api, 'GET').mockResolvedValue(response(null))
-    const patch = vi.spyOn(api, 'PATCH').mockResolvedValue(response({ ...admin, name: 'Arthur' }))
+    const patch = vi.spyOn(api, 'PATCH').mockResolvedValue(response({ ...admin, name: 'Tester' }))
 
     const view = mount(SettingsAccountView, {
       global: { stubs: { AgentPluginCard: true } },
@@ -40,16 +40,16 @@ describe('设置中心 › 个人账号别名', () => {
     const input = view.get('input[aria-label="个人别名"]')
     expect((input.element as HTMLInputElement).value).toBe('管理员')
 
-    await input.setValue('  Arthur  ')
+    await input.setValue('  Tester  ')
     await view.get('form.name-form').trigger('submit')
     await flushPromises()
 
     expect(patch).toHaveBeenCalledExactlyOnceWith(
       '/api/me',
-      expect.objectContaining({ body: { name: 'Arthur' } }),
+      expect.objectContaining({ body: { name: 'Tester' } }),
     )
-    expect(workspace.user?.name).toBe('Arthur')
-    expect(view.get('.profile-avatar').text()).toBe('A')
+    expect(workspace.user?.name).toBe('Tester')
+    expect(view.get('.profile-avatar').text()).toBe('T')
     expect(view.find('form.name-form').exists()).toBe(false)
     expect(toast()).toBe('个人别名已更新。')
   })

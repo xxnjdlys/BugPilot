@@ -18,13 +18,13 @@ const server: Project = {
   url: 'https://bugpilot.example.org/p/server',
   lan_url: 'https://bugpilot.local:8443/p/server',
 }
-const yds: TeamMember = {
+const tester: TeamMember = {
   id: 5,
-  name: '于大双',
-  email: 'yds@example.org',
+  name: '周明',
+  email: 'tester@example.org',
   admin: false,
-  wecom_userid: 'wm_yds',
-  wecom_name: 'yds',
+  wecom_userid: 'wm_tester',
+  wecom_name: 'tester',
   projects: ['client'],
 }
 const lin: TeamMember = {
@@ -101,7 +101,7 @@ describe('设置中心 › 团队', () => {
       Promise.resolve(
         response(
           path === '/api/team/members'
-            ? [yds, lin]
+            ? [tester, lin]
             : path === '/api/me/wecom'
               ? { bound: true, wecom_name: '管理员甲', notify_enabled: true }
               : null,
@@ -123,8 +123,8 @@ describe('设置中心 › 团队', () => {
       '重置邀请码',
       '移除',
     ])
-    expect(row(view, 1).text()).toContain('yds@example.org')
-    expect(row(view, 1).text()).toContain('企业微信：已绑定（yds）')
+    expect(row(view, 1).text()).toContain('tester@example.org')
+    expect(row(view, 1).text()).toContain('企业微信：已绑定（tester）')
     expect(row(view, 2).text()).toContain('仅局域网邀请码')
     expect(row(view, 2).text()).toContain('企业微信：未绑定')
     expect(view.get('.team-head').text()).toBe('成员操作')
@@ -133,8 +133,8 @@ describe('设置中心 › 团队', () => {
     await view.get('input[type=search]').setValue('林')
     expect(view.findAll('.team-row')).toHaveLength(1)
     expect(view.get('.team-count').text()).toBe('1 人')
-    await view.get('input[type=search]').setValue('YDS@')
-    expect(row(view, 0).text()).toContain('于大双')
+    await view.get('input[type=search]').setValue('TESTER@')
+    expect(row(view, 0).text()).toContain('周明')
     await view.get('input[type=search]').setValue('')
     // 项目筛选只作用于成员：管理员默认可访问全部项目，始终保留在名单里。
     await view.get('select').setValue('server')

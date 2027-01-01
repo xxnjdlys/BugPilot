@@ -1260,7 +1260,7 @@ def doctor(
     ui.kv("Python", sys.version.split()[0], status="ok", label_width=12)
     ui.kv(
         "当前 Agent",
-        f"{ui.bold(agent['active'])}  {ui.dim(f'（每 {agent['interval_minutes']} 分钟自动扫描）')}",
+        f"{ui.bold(agent['active'])}  {ui.dim(f'（每 {agent["interval_minutes"]} 分钟自动扫描）')}",
         status="info",
         label_width=12,
     )

@@ -47,12 +47,14 @@ PAYLOAD = (
     "requirements.lock",
     "get-started.md",
     "docs/AGENT-PLUGIN.md",
+    "docs/ARCHITECTURE.md",
     "docs/INSTALL.md",
     "docs/REPAIR.md",
     "README.md",
     "CONTRIBUTING.md",
     "SECURITY.md",
     "LICENSE",
+    "THIRD-PARTY-NOTICES.md",
     "scripts/install.py",
     "scripts/package.py",
 )
@@ -135,12 +137,27 @@ PRIVATE_LAN = tuple(
     map(ipaddress.IPv4Network, ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16"))
 )
 SYSTEM_PATH = (
-    "/opt/homebrew/bin",
-    "/usr/local/bin",
-    "/usr/bin",
-    "/bin",
-    "/usr/sbin",
-    "/sbin",
+    (
+        "/usr/local/bin",
+        "/usr/local/sbin",
+        "/opt/homebrew/bin",
+        "/opt/homebrew/sbin",
+        "/usr/bin",
+        "/bin",
+        "/usr/sbin",
+        "/sbin",
+    )
+    if platform.machine().lower() in {"x86_64", "amd64"}
+    else (
+        "/opt/homebrew/bin",
+        "/opt/homebrew/sbin",
+        "/usr/local/bin",
+        "/usr/local/sbin",
+        "/usr/bin",
+        "/bin",
+        "/usr/sbin",
+        "/sbin",
+    )
 )
 DEFAULT_LAN_PORT = 8443
 DEFAULT_API_PORT = 18761
@@ -1440,6 +1457,7 @@ def stage(
                 "pip",
                 "--disable-pip-version-check",
                 "install",
+                "--prefer-binary",
                 "-r",
                 release / "requirements.txt",
                 "-c",

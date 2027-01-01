@@ -378,7 +378,7 @@ def _render_header(row, ui: UI) -> None:
         _subject(row),
     )
     ui.bar(
-        f"{ui.dim('阶段')} {ui.bold(stage_cn)} {ui.dim(f'({row['stage']})')}"
+        f"{ui.dim('阶段')} {ui.bold(stage_cn)} {ui.dim(f'({row["stage"]})')}"
         f"  {ui.dim('·')}  {ui.lamp(result_cn, tone)}"
         f"  {ui.dim('·')}  {ui.dim(_format_time(row['started_at']))}"
     )

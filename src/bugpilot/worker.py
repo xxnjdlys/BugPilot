@@ -994,6 +994,11 @@ def _execute_merge(job: dict) -> dict:
         if outcome.conflict:
             failure = "conflict"
         tip = outcome.tip
+    except ValueError as exc:
+        result = "manual"
+        summary = ""
+        error = str(exc)[:500]
+        tip = ""
     except Exception as exc:
         logging.getLogger(__name__).warning(
             "合并执行异常（%s #%s）", pid, number, exc_info=True
@@ -1202,8 +1207,8 @@ def run(pid: str | None = None, scheduled: bool = False) -> list[dict]:
         ios.tick()
         # 本地基线合入与 waiting 重试走独立 merge.lock，优先于网络外呼执行。
         merge_results = drain_merges(wait=False)
-        # 优先异步唤醒企业微信与邮件通知派发；仅在无法拉起独立子进程或显式禁用 wake 时同步兜底。
-        if notify.wake() is None:
+        # 队列有待派发或需恢复通知时兜底派发，空队列零锁跳过且不阻塞本地合入。
+        if notify.has_pending():
             notify.drain()
         # 自有局域网真证书域名到期前静默续期与私网 IP 漂移同步（本地检查毫秒级，不占 worker.lock）。
         domain.maintain_if_needed()

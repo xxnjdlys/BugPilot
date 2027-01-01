@@ -1584,6 +1584,25 @@ def drain(*, limit: int = 50) -> dict[str, int]:
         return {"sent": sent, "failed": failed}
 
 
+def has_pending() -> bool:
+    """Return True when either notification queue has rows ready to deliver or recover."""
+    if os.getenv("BUGPILOT_PREVIEW_ID"):
+        return False
+    try:
+        stamp = db.now()
+        with db.connect() as conn:
+            for table in ("notifications", "mail_notifications"):
+                if conn.execute(
+                    f"SELECT 1 FROM {table} WHERE status='sending' "
+                    "OR (status='queued' AND next_retry_at<=?) LIMIT 1",
+                    (stamp,),
+                ).fetchone():
+                    return True
+    except Exception:
+        return False
+    return False
+
+
 def wake() -> subprocess.Popen | None:
     """Spawn a detached notification drainer; failures are recovered by scheduled ticks."""
     if os.getenv("BUGPILOT_PREVIEW_ID") or os.getenv("BUGPILOT_NOTIFY_NO_WAKE"):

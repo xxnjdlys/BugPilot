@@ -66,7 +66,7 @@ class PreviewFlowTest(unittest.TestCase):
         self.assertEqual(enabled.status_code, 200, enabled.text)
         self.assertTrue(enabled.json()["auto_merge"])
         invite = self.client.post(
-            "/api/projects/P0001/members", json={"name": "YDS"}
+            "/api/projects/P0001/members", json={"name": "tester"}
         ).json()
         self.member = self.enterContext(
             TestClient(create_app(), base_url="http://127.0.0.1")
@@ -74,7 +74,7 @@ class PreviewFlowTest(unittest.TestCase):
         login = self.member.post("/api/login", json={"code": invite["code"]})
         self.assertEqual(login.status_code, 200, login.text)
         submitted = self.member.post(
-            "/api/projects/P0001/bugs", json={"description": "YDS 验收预览"}
+            "/api/projects/P0001/bugs", json={"description": "tester 验收预览"}
         )
         self.number = submitted.json()["number"]
         with db.connect(write=True) as conn:

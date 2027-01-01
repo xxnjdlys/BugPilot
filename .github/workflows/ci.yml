@@ -1,0 +1,57 @@
+name: CI
+
+on:
+  push:
+    branches: [develop, master]
+  pull_request:
+    branches: [develop, master]
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  frontend-and-site:
+    name: Frontend & Worker Gateway (Linux)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version-file: .node-version
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+      - run: npm --prefix web ci
+      - run: npm --prefix web run lint
+      - run: npm --prefix web run format:check
+      - run: npm --prefix web run typecheck
+      - run: npm --prefix web run test
+      - run: npm --prefix web run build
+      - run: node --test tests/site.test.mjs
+
+  macos-full:
+    name: Full Regression & Package Smoke (macOS)
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version-file: .python-version
+      - uses: actions/setup-node@v4
+        with:
+          node-version-file: .node-version
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+      - name: Install Python runtime & Ruff
+        run: |
+          python -m venv .venv
+          .venv/bin/python -m pip install --prefer-binary -r requirements.txt -c requirements.lock
+          .venv/bin/python -m pip install ruff==0.15.13
+      - name: Install frontend dependencies
+        run: npm --prefix web ci
+      - name: Run full L2 check
+        run: .venv/bin/python scripts/check.py --full
+      - name: Build release tarball and verify checksum
+        run: |
+          .venv/bin/python scripts/package.py
+          (cd dist && shasum -a 256 -c *.sha256)

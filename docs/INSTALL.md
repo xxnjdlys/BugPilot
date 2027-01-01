@@ -1,6 +1,14 @@
 # 在 macOS 安装 BugPilot
 
-每台 Mac 的每个登录用户安装一次，多个项目共用。安装器不登记项目，不更改系统证书信任、其他 Caddy 实例或公网设置。使用编程助手时从 [AI 接入指南](../get-started.md) 开始。手动操作可先完成本节和[管理员登录](#管理员登录)，再回到 [README 登记项目](../README.md#手工快速上手)。
+每台 Mac 的每个登录用户安装一次，多个项目共用。安装器不登记项目，不更改系统证书信任、其他 Caddy 实例或公网设置。使用编程助手时从 [AI 接入指南](../get-started.md) 开始。
+
+**按场景快速导航**：
+- 首次必做 3 步：[准备和安装](#准备和安装) → [管理员登录](#管理员登录) → 回到 [README 登记项目](../README.md#手工快速上手)
+- 手机/局域网访问：[局域网和证书](#局域网和证书) · [自有域名真证书](#可选自有局域网域名真证书)
+- 异地协作与多端预览：[外网访问](#5-开放一个项目并验证) · [网页/微信/Android/iOS 预览](#bugpilot-自身修复预览)
+- 运维与换机：[升级、恢复和停用](#升级恢复和停用) · [存储盘点与换机](#存储盘点与换机)
+
+> **Alpha 验收提示**：当前自动化回归覆盖单机与临时环境全流程；全新 Intel Mac、真实常驻服务升级恢复、跨平台外部助手与真机 OTA/覆盖安装仍在持续实机验证，建议先使用测试仓库体验。
 
 ## 准备和安装
 
@@ -16,7 +24,7 @@ test -x /usr/bin/sandbox-exec
 | 用途 | 需要通过的检查 | 缺失时 |
 | --- | --- | --- |
 | 仓库管理 | `xcode-select -p`、`git --version` | 用户在本机运行 `xcode-select --install`，安装完成后重试 |
-| 安装器和服务 | `python3.13 --version` 为 3.13.x，`caddy version` 为 2.x | 可用 `brew install python@3.13 caddy`；也可使用 `pyenv install 3.13.13` 或 `uv python install 3.13`（安装器统一要求 Python 3.13.x） |
+| 安装器和服务 | `python3.13 --version` 为 3.13.x，`caddy version` 为 2.x | 可用 `brew install python@3.13 caddy`；也可使用 `pyenv install 3.13.13` 或 `uv python install 3.13`（使用 `uv` 时若 `python3.13` 不在 `PATH`，运行 `$(uv python find 3.13) scripts/install.py`） |
 | 源码构建、Pi、BugPilot 自身预览 | `node -v` 满足 `>=24.20.0 <25`，`npm -v` 可用 | 直接复用本机已有的 `n`、`nvm`、`fnm`、`Volta`、`mise`、`asdf` 或 Homebrew Node 24（新装请显式指定 `brew install node@24`），无需切换管理器 |
 | 自动修复 | `fd --version`、`pi --version` | `brew install fd`，Pi 安装见下文。缺少模型登录不影响服务安装 |
 
@@ -26,7 +34,7 @@ test -x /usr/bin/sandbox-exec
 
 ### 选择安装来源
 
-- **预构建发行包**已含前端。将可信版本的 `bugpilot-0.1.1-macos.tar.gz` 及配套 `.sha256` 放在空目录，按实际版本替换文件名。核对校验文件仅列出该包，执行 `shasum -a 256 -c bugpilot-0.1.1-macos.tar.gz.sha256`。看到 `OK` 后再解压并进入发行目录。校验失败或来源不明时停止。助手自动下载见[发行包校验示例](../get-started.md#附录下载并校验发行包)。
+- **预构建发行包**已含前端。将可信版本的 `bugpilot-0.2.0-macos.tar.gz` 及配套 `.sha256` 放在空目录，按实际版本替换文件名。核对校验文件仅列出该包，执行 `shasum -a 256 -c bugpilot-0.2.0-macos.tar.gz.sha256`。看到 `OK` 后再解压并进入发行目录。校验失败或来源不明时停止。助手自动下载见[发行包校验示例](../get-started.md#附录下载并校验发行包)。
 - **源码**需先构建前端。将可信仓库的指定版本检出到独立目录，核对 `git rev-parse HEAD`、`.python-version` 和 `.node-version`。在源码根运行 `npm --prefix web ci`、`npm --prefix web run build`。构建会清空 `web/dist`，重新生成 `index.html`、`manifest.json`、资源与许可文件。只安装服务无需在源码根创建开发用的 `.venv`。
 
 使用预构建包安装服务可跳过 Node、npm、Pi 和开发检查工具。两种来源均须准备 Python 3.13 和 Caddy。安装器按 `requirements.txt` 中的直接依赖和 `requirements.lock` 中的传递依赖版本安装。首次安装和每次升级都需要能获取对应架构的 Python 包。
@@ -447,9 +455,9 @@ ingress:
 
 ```sh
 python3.13 scripts/package.py
-(cd dist && shasum -a 256 -c bugpilot-0.1.1-macos.tar.gz.sha256)
-tar -tzf dist/bugpilot-0.1.1-macos.tar.gz
-.venv/bin/python tests/release.py dist/bugpilot-0.1.1-macos.tar.gz
+(cd dist && shasum -a 256 -c bugpilot-0.2.0-macos.tar.gz.sha256)
+tar -tzf dist/bugpilot-0.2.0-macos.tar.gz
+.venv/bin/python tests/release.py dist/bugpilot-0.2.0-macos.tar.gz
 ```
 
 - 打包器自动生成 `dist/bugpilot-版本-macos.tar.gz` 和同名追加 `.sha256` 的校验文件。任一文件已存在都会停止，请用 `--output` 指定新的 `.tar.gz` 路径并相应修改核对命令。校验文件只记录包名和 SHA-256，须与包成对保留，下载方还要核实来源。

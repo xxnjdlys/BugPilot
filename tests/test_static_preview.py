@@ -165,7 +165,7 @@ class StaticPreviewTest(unittest.TestCase):
                 (db.digest("admin-original"), "admin-original"),
             )
             conn.execute(
-                "INSERT INTO users VALUES(5,'YDS','yds@example.invalid',0,?,?)",
+                "INSERT INTO users VALUES(5,'tester','tester@example.invalid',0,?,?)",
                 (db.digest("member-original"), "member-original"),
             )
             conn.execute(
@@ -185,7 +185,7 @@ class StaticPreviewTest(unittest.TestCase):
         conn.execute(
             "INSERT INTO bugs(project_id,number,reporter_id,reporter,description,priority,"
             "module,device,version,steps,expected,test_version,status,created_at,updated_at) "
-            "VALUES('P0001',?,5,'YDS',?,0,'web','Mac','0.1.1','步骤','期望','',?,?,?)",
+            "VALUES('P0001',?,5,'tester',?,0,'web','Mac','0.2.0','步骤','期望','',?,?,?)",
             (number, f"静态预览问题 {number}", status, db.now(), db.now()),
         )
         self.add_repair(conn, number, fix)

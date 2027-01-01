@@ -239,9 +239,9 @@ describe('项目设置', () => {
   it('由 Agent 自行验证的项目可以启用，并显示原因而不是阻塞警告', async () => {
     const reason = 'package.json 的 lint 脚本不在安全验证命令清单中'
     const current: Project = {
-      ...entry('P0002', 'arthur.me', 'lan'),
-      unverified: [`arthur.me: ${reason}`],
-      repos: [{ ...repo('arthur.me'), verify: 'agent', unverified: [reason] }],
+      ...entry('P0002', 'sample-web', 'lan'),
+      unverified: [`sample-web: ${reason}`],
+      repos: [{ ...repo('sample-web'), verify: 'agent', unverified: [reason] }],
     }
     const patch = vi.spyOn(api, 'PATCH').mockResolvedValue({
       response: new Response(),

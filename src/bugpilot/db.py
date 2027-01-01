@@ -18,7 +18,7 @@ from . import __version__
 from .models import Cloudflare, Project, Run
 
 SCHEMA_VERSION = 2
-SCHEMA_MIN_VERSION = "0.1.1"
+SCHEMA_MIN_VERSION = "0.2.0"
 RELEASE = Path(__file__).resolve().parents[2]
 PRIVATE_LAN = tuple(
     map(ipaddress.IPv4Network, ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16"))

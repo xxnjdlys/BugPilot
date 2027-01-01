@@ -1,6 +1,16 @@
 # BugPilot
 
-在一台常驻登录的 Mac 上管理多个 Git 项目的 Bug。成员用手机或浏览器提报，Pi 在独立工作树里修复并做本地提交。提报成员复测确认后，满足条件的修复按项目设置合入本地基线。管理员关闭时默认不合入，可逐单选择。BugPilot 不会自动推送或部署。
+开源、设备无关的多项目 Bug 管理与隔离自动修复工作台。服务端目前运行在一台常驻登录的 macOS 宿主机上，团队成员可在任意手机、平板、Windows/Linux/macOS 浏览器及主流 AI 编程助手中提报问题、查看进度并完成复测。提报成员复测确认后，满足条件的修复按项目设置合入本地基线。管理员关闭时默认不合入，可逐单选择。BugPilot 不会自动推送或部署。
+
+> **Alpha 阶段与支持矩阵**
+>
+> | 角色 / 端 | 支持平台 | 当前验证状态 |
+> | --- | --- | --- |
+> | 宿主机服务端与隔离修复 | macOS（Apple Silicon / Intel，需桌面会话与 Seatbelt） | Apple Silicon 自动化回归已闭环；全新 Intel Mac 与真实服务升级恢复待社区实机验收 |
+> | Web 工作台与扫码直装 | iOS / Android / Windows / Linux / macOS 浏览器 | 桌面与移动端自动化验证已闭环；Android 真机覆盖安装与 iPhone 真机无线 OTA 待实机验收 |
+> | 外部 AI 助手插件（MCP / Skill） | macOS / Linux / Windows 主流 AI 编程助手 | 本机与跨平台便携包单测已闭环；Windows / Linux 跨机实操待社区实机验收 |
+>
+> 建议先在非核心测试仓库试用，遇到问题或发现隔离/权限隐患请先阅读[安全反馈](SECURITY.md)。
 
 自动修复需要可用的 Pi、模型授权与 macOS Seatbelt。项目授权后，问题、评论、截图、开发规范和必要的源码片段可能发送给所选模型服务商。仅登记允许这样处理的仓库。
 
@@ -8,7 +18,7 @@
 
 稳定版使用 `master` 的指南与对应的 [Release](https://github.com/xxnjdlys/BugPilot/releases)。开发版 `develop` 可能包含同版本号的新能力，请按当前源码的[交互指南](get-started.md)和[安装说明](docs/INSTALL.md)操作。
 
-把下面的话复制给 Antigravity、DSH、Codex 或 Claude Code：
+把下面的话复制给 Antigravity、Cursor、Z Code、Codex 或 Claude Code：
 
 ```text
 帮我安装并接入 BugPilot。请读取 https://raw.githubusercontent.com/xxnjdlys/BugPilot/master/get-started.md，按指南完成工具补齐、项目登记、开发规范配置与隔离沙箱自动化测试验证；授权项向我确认，凭据由我自己输入。
@@ -106,4 +116,4 @@ node --test tests/site.test.mjs
 
 ## 许可证
 
-BugPilot 自有代码采用 [MIT 许可证](LICENSE)。发行包中的前端依赖和字体保留各自的许可声明，见[从源码打包](docs/INSTALL.md#从源码打包)。
+BugPilot 自有代码采用 [MIT 许可证](LICENSE)。后端 Python 运行时依赖、前端打包模块、字体与可选按需工具的许可归属汇总见 [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md) 与[从源码打包](docs/INSTALL.md#从源码打包)。

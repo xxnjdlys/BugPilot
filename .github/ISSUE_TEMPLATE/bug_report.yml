@@ -1,0 +1,46 @@
+name: Bug 反馈（Alpha）
+description: 反馈 BugPilot 使用或安装问题（请勿附带任何凭据、私钥或真实业务代码）
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        提交前请确认已移除任何邀请码、令牌、私钥、数据库原文、真实业务代码及未脱敏截图。
+        发现安全或权限隔离漏洞请勿公开发布，按 `SECURITY.md` 私下报告。
+  - type: input
+    id: version
+    attributes:
+      label: BugPilot 版本或提交哈希
+      placeholder: 例如 0.2.0 或 git rev-parse --short HEAD
+    validations:
+      required: true
+  - type: dropdown
+    id: host_env
+    attributes:
+      label: 宿主机与客户端环境
+      options:
+        - macOS Apple Silicon 宿主机
+        - macOS Intel 宿主机
+        - Windows / Linux 远程客户端或插件
+        - iOS / Android 移动端浏览器或直装
+    validations:
+      required: true
+  - type: textarea
+    id: repro
+    attributes:
+      label: 复现步骤与现象
+      description: 请描述最小复现步骤、预期结果与实际结果
+    validations:
+      required: true
+  - type: textarea
+    id: diagnostics
+    attributes:
+      label: 脱敏诊断信息（可选）
+      description: 可贴入脱敏后的 `bugpilot doctor` 摘要或报错片段，禁止包含路径中的个人敏感信息与凭据
+  - type: checkboxes
+    id: sanitize
+    attributes:
+      label: 脱敏确认
+      options:
+        - label: 我已确认内容与截图不包含邀请码、API Key、私钥、真实业务代码或私有仓库数据
+          required: true

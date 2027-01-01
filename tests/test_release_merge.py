@@ -35,7 +35,7 @@ class ReleaseMergeTest(unittest.TestCase):
         self.git = self.base.git
         self.draft = (self.repo / "pagination.py").read_text()
         invite = self.client.post(
-            "/api/projects/P0001/members", json={"name": "YDS"}
+            "/api/projects/P0001/members", json={"name": "tester"}
         ).json()
         self.member = self.enterContext(
             TestClient(create_app(), base_url="http://127.0.0.1")

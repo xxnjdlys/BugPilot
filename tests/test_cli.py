@@ -520,7 +520,7 @@ class InitTest(unittest.TestCase):
     def test_tunnel_detection_matches_this_installations_connector_only(self):
         token = self.home / "site.token"
         others = (
-            "/opt/homebrew/bin/cloudflared tunnel --config /Users/x/.dsh/config.yml"
+            "/opt/homebrew/bin/cloudflared tunnel --config /Users/x/.example/config.yml"
             " --url http://127.0.0.1:1\n"
             "/bin/zsh -lc pgrep -fl cloudflared --token-file /elsewhere/site.token\n"
         )

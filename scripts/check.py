@@ -637,7 +637,12 @@ def _derive_backend_tests(
             selected.add("test_agent_connect")
         elif path in {"scripts/install.py", "scripts/package.py", "tests/release.py"}:
             selected.update({"test_install", "test_domain", "test_cli"})
-        elif path in {"scripts/check.py", "AGENTS.md", ".gitignore"}:
+        elif path in {
+            "scripts/check.py",
+            "AGENTS.md",
+            ".gitignore",
+            "pyproject.toml",
+        } or path.startswith(".github/"):
             selected.update({"test_check", "test_repair"})
         elif path.startswith("tests/") and path.endswith(".py"):
             fixtures.add(Path(path).stem)

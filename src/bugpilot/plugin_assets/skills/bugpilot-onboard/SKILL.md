@@ -10,7 +10,7 @@ description: 在 BugPilot 常驻宿主机上执行服务体检（doctor）、项
 ## 1. 平台与宿主环境预检
 
 1. **区分常驻宿主机与远程协作电脑**：
-   - 先检查本机是否存在受管 CLI（macOS / Linux 默认路径 `"$HOME/.local/bin/bugpilot"`；Windows 预留 `%USERPROFILE%\.local\bin\bugpilot.exe`）。
+   - 先检查本机是否存在受管 CLI（默认路径 `"$HOME/.local/bin/bugpilot"`）。
    - 若当前电脑**未安装 BugPilot 服务端**（例如团队成员在自己的 Windows / Linux / Mac 电脑上仅安装了跨平台协同插件），请明确告知：仓库登记、沙箱规范验证与签名绑定只能在运行 BugPilot 服务的常驻宿主机终端操作；当前电脑可直接使用 `bugpilot_*` MCP 工具提报、查进度与复测。
 2. **宿主机平台支持范围**：
    - 运行 `"$HOME/.local/bin/bugpilot" doctor --json` 检查 `host.supported`。当前服务端隔离修复正式支持 macOS 桌面会话与 Seatbelt（`sandbox-exec`）；非受支持宿主环境立即停止安装或登记，**严禁绕过沙箱**。

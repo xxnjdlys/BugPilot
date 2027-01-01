@@ -50,7 +50,9 @@ class InstallerTests(unittest.TestCase):
             install.SOURCE / "src/bugpilot/host.py", source / "src/bugpilot/host.py"
         )
         # validate_payload reads __version__ from src/bugpilot/__init__.py.
-        (source / "src/bugpilot/__init__.py").write_text('__version__ = "0.1.1"\n')
+        (source / "src/bugpilot/__init__.py").write_text(
+            f"__version__ = {__import__('bugpilot').__version__!r}\n"
+        )
         bundle = source / "web/dist/assets/index-fixture1.js"
         bundle.parent.mkdir(parents=True, exist_ok=True)
         bundle.write_text("export {}")
@@ -405,6 +407,7 @@ class InstallerTests(unittest.TestCase):
         guide = (install.SOURCE / "get-started.md").read_text()
         code = guide.split("```python\n", 1)[1].split("\n```", 1)[0]
         source = self.release_source()
+        ver = install.release_version(source)
         (source / "src/bugpilot/__main__.py").write_text("--expect-registration")
         archive = package.build(source)
         name = archive.name
@@ -433,7 +436,7 @@ class InstallerTests(unittest.TestCase):
                 dest = self.base / case
                 dest.mkdir()
                 manifest = {
-                    "tag_name": "v0.1.1",
+                    "tag_name": f"v{ver}",
                     "assets": assets[:1] if case == "missing" else assets,
                 }
                 body = {
@@ -450,7 +453,7 @@ class InstallerTests(unittest.TestCase):
                 ]
                 with (
                     patch.object(
-                        sys, "argv", ["-", "0.2.0" if case == "downgrade" else ""]
+                        sys, "argv", ["-", "9.9.9" if case == "downgrade" else ""]
                     ),
                     patch("urllib.request.urlopen", side_effect=responses) as opened,
                     patch("tempfile.mkdtemp", return_value=str(dest)),
@@ -462,10 +465,10 @@ class InstallerTests(unittest.TestCase):
                             install.validate_payload(
                                 dest / name.removesuffix(".tar.gz")
                             ),
-                            "0.1.1",
+                            ver,
                         )
                         self.assertIn(
-                            "/releases/download/v0.1.1/" + name,
+                            f"/releases/download/v{ver}/" + name,
                             opened.call_args.args[0],
                         )
                     elif case == "no-registration":
