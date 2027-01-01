@@ -3,7 +3,9 @@ import { createPinia } from 'pinia'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { routerKey, type Router } from 'vue-router'
 import { api } from '../src/api'
+import type { BugListItem } from '../src/api'
 import ReportForm from '../src/components/ReportForm.vue'
+import { findSimilarIssues } from '../src/similarIssues'
 import LoginView from '../src/views/LoginView.vue'
 import ReportView from '../src/views/ReportView.vue'
 import { useWorkspace } from '../src/stores/workspace'
@@ -248,5 +250,109 @@ describe('提报表单', () => {
     expect(view.emitted('retry')).toHaveLength(1)
     expect(view.emitted('submit')).toBeUndefined()
     view.unmount()
+  })
+
+  it('展示子流程寻路、近期未关闭问题快照、相似问题防重提示与项目处理预期', async () => {
+    const openBugs: BugListItem[] = [
+      {
+        ...bug,
+        number: 18,
+        status: 'pending',
+        module: '分页组件',
+        description: 'pagination.py 计算总页数少了一页',
+        updated_at: '2026-01-12T08:00:00Z',
+      },
+      {
+        ...bug,
+        number: 19,
+        status: 'fixing',
+        module: '登录',
+        description: '邀请码登录按钮在移动端被裁切',
+        updated_at: '2026-01-13T09:00:00Z',
+      },
+    ]
+    const get = vi.spyOn(api, 'GET').mockImplementation((path) => {
+      if (path === '/api/bugs') {
+        return Promise.resolve({
+          response: new Response(),
+          data: {
+            bugs: openBugs,
+            available: 2,
+            total: 2,
+            reporters: { [bug.reporter_id]: bug.reporter },
+            next_cursor: '',
+          },
+        })
+      }
+      return Promise.resolve({ response: new Response(), data: null })
+    })
+    const view = mount(ReportView, {
+      props: {
+        project: {
+          ...project,
+          enabled: true,
+          counts: { pending: 3, fixing: 1, retest: 2 },
+        },
+      },
+      global: {
+        plugins: [createPinia()],
+        provide: { [routerKey]: { push: vi.fn() } },
+        stubs: { RouterLink: RouterLinkStub },
+      },
+    })
+    try {
+      await flushPromises()
+      expect(get).toHaveBeenCalledWith(
+        '/api/bugs',
+        expect.objectContaining({
+          params: { query: { project_id: project.id, status: 'open', limit: 20 } },
+        }),
+      )
+      expect(view.get('.report-wayfinding').text()).toContain('返回问题列表')
+      expect(view.get('.report-wayfinding').text()).toContain('正在提交新问题')
+
+      const triage = view.get('[data-od-id="report-triage"]')
+      expect(triage.get('h2').text()).toBe('近期未关闭问题')
+      expect(triage.findAll('.triage-item')).toHaveLength(2)
+      const firstLink = triage.findAllComponents(RouterLinkStub)[0]
+      expect(firstLink?.props('to')).toEqual({
+        name: 'issue',
+        params: { pid: project.id, number: 18 },
+      })
+      expect(firstLink?.attributes('target')).toBe('_blank')
+
+      await view.get('textarea[name=description]').setValue('pagination.py 分页计算总页数少 1 页')
+      await flushPromises()
+      expect(triage.classes()).toContain('is-matching')
+      expect(triage.get('h2').text()).toBe('可能相关的问题')
+      expect(triage.findAll('.triage-item')).toHaveLength(1)
+      expect(triage.get('.triage-item').text()).toContain('#18')
+
+      const expectation = view.get('[data-od-id="report-expectation"]')
+      expect(expectation.text()).toContain('待处理')
+      expect(expectation.text()).toContain('3')
+      expect(expectation.text()).toContain('修复中')
+      expect(expectation.text()).toContain('1')
+      expect(expectation.text()).toContain('待复测')
+      expect(expectation.text()).toContain('2')
+      expect(expectation.text()).toContain('脱敏')
+
+      await view.setProps({ project: { ...project, enabled: false, counts: {} } })
+      await flushPromises()
+      expect(expectation.text()).toContain('自动修复当前已暂停')
+    } finally {
+      view.unmount()
+      vi.restoreAllMocks()
+    }
+  })
+
+  it('相似问题匹配支持中英文词元与模块加权并过滤短输入', () => {
+    const items: BugListItem[] = [
+      { ...bug, number: 1, module: '设置', description: 'Safari 无法保存通知偏好' },
+      { ...bug, number: 2, module: '导出', description: 'CSV 报表导出表头乱码' },
+    ]
+    expect(findSimilarIssues(items, 'a')).toEqual([])
+    expect(findSimilarIssues(items, 'Safari 保存失败').map((item) => item.number)).toEqual([1])
+    expect(findSimilarIssues(items, '报表表头乱码', '导出').map((item) => item.number)).toEqual([2])
   })
 })

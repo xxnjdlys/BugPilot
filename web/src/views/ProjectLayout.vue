@@ -4,10 +4,12 @@ import {
   Boxes,
   Bot,
   Eye,
+  Globe,
   History,
   ListChecks,
   Plus,
   Settings,
+  Wifi,
 } from 'lucide-vue-next'
 import { computed } from 'vue'
 import { RouterLink, RouterView, useRoute } from 'vue-router'
@@ -44,6 +46,19 @@ const agentMode = computed(
     Boolean(project.value?.unverified?.length) ||
     (project.value?.repos.some((repo) => repo.verify === 'agent') ?? false),
 )
+const repairMetaLabel = computed(() =>
+  !project.value?.enabled
+    ? '自动修复已暂停'
+    : agentMode.value
+      ? '自动修复由 Agent 执行'
+      : '自动修复已启用',
+)
+const repairMetaTone = computed(() =>
+  !project.value?.enabled ? 'is-paused' : agentMode.value ? 'is-agent' : 'is-enabled',
+)
+const isReportRoute = computed(() => route.name === 'report')
+const isIssuesTabActive = computed(() => route.name === 'project' || route.name === 'issue')
+const hasHeaderActions = computed(() => Boolean(workspace.user?.admin) || !isReportRoute.value)
 </script>
 
 <template>
@@ -55,23 +70,26 @@ const agentMode = computed(
       <header class="page-head project-header">
         <div class="project-identity">
           <span class="icon-tile"><Boxes :size="23" /></span>
-          <div>
+          <div class="project-heading">
             <p class="section-caption">项目</p>
             <h1>{{ project.name }}</h1>
+            <div class="project-meta" aria-label="项目属性">
+              <span class="project-meta-item">
+                <Globe v-if="project.access === 'both'" :size="14" aria-hidden="true" />
+                <Wifi v-else :size="14" aria-hidden="true" />
+                <span>{{ project.access === 'both' ? '局域网及外网' : '仅局域网' }}</span>
+              </span>
+              <span class="project-meta-item" :class="repairMetaTone">
+                <span class="meta-lamp" aria-hidden="true"></span>
+                <span>{{ repairMetaLabel }}</span>
+              </span>
+            </div>
           </div>
         </div>
-        <div class="inline-actions">
-          <span class="badge">{{ project.access === 'both' ? '局域网及外网' : '仅局域网' }}</span>
-          <span class="badge" :class="!project.enabled ? 'badge-more' : ''">{{
-            !project.enabled
-              ? '自动修复已暂停'
-              : agentMode
-                ? '自动修复由 Agent 执行'
-                : '自动修复已启用'
-          }}</span>
+        <div v-if="hasHeaderActions" class="inline-actions header-actions">
           <ManualRunButton v-if="workspace.user?.admin" :project="project" />
           <RouterLink
-            v-if="route.name !== 'report'"
+            v-if="!isReportRoute"
             class="button button-primary"
             :to="{ name: 'report', params: { pid } }"
             ><Plus :size="16" /> 提交问题</RouterLink
@@ -81,7 +99,7 @@ const agentMode = computed(
       <nav class="project-tabs" aria-label="项目导航">
         <RouterLink
           :to="{ name: 'project', params: { pid } }"
-          :class="{ 'is-active': ['project', 'issue', 'report'].includes(String(route.name)) }"
+          :class="{ 'is-active': isIssuesTabActive, 'is-subroute': isReportRoute }"
           exact-active-class="is-active"
           ><ListChecks :size="16" /> 问题列表</RouterLink
         >
@@ -146,22 +164,74 @@ const agentMode = computed(
 
 <style scoped>
 .project-header {
-  margin-bottom: 15px;
+  align-items: flex-end;
+  margin-bottom: 16px;
 }
 .project-identity {
   display: flex;
-  align-items: center;
+  align-items: flex-start;
   gap: 12px;
 }
-.project-identity > div {
+.project-heading {
   min-width: 0;
 }
 .project-identity .icon-tile {
   width: 46px;
   height: 46px;
+  margin-top: 2px;
 }
 .project-identity .section-caption {
   margin-bottom: 2px;
+}
+.project-meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 0;
+  margin-top: 6px;
+  font-size: 13px;
+  line-height: 1.45;
+  color: var(--ink-2);
+}
+.project-meta-item {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  background: transparent;
+  border: 0;
+  box-shadow: none;
+  padding: 0;
+  white-space: nowrap;
+}
+.project-meta-item + .project-meta-item::before {
+  content: '·';
+  margin-inline: 10px 4px;
+  color: var(--dim);
+  font-weight: 700;
+}
+.project-meta-item svg {
+  color: var(--dim);
+}
+.meta-lamp {
+  width: 9px;
+  height: 9px;
+  flex-shrink: 0;
+  border: 2px solid var(--ink);
+  border-radius: 2px;
+  background: var(--surface);
+}
+.project-meta-item.is-enabled .meta-lamp {
+  background: var(--lime);
+}
+.project-meta-item.is-agent .meta-lamp {
+  background: var(--cyan);
+}
+.project-meta-item.is-paused {
+  color: var(--amber-ink);
+  font-weight: 700;
+}
+.project-meta-item.is-paused .meta-lamp {
+  background: linear-gradient(90deg, var(--yellow) 50%, var(--surface) 50%);
 }
 .project-tabs {
   display: flex;
@@ -195,6 +265,14 @@ const agentMode = computed(
   border-color: var(--ink);
   font-weight: 800;
 }
+.project-tabs a.is-subroute {
+  color: var(--ink);
+  background: var(--yellow-soft);
+  border-color: var(--ink);
+}
+.project-tabs a.is-subroute:hover {
+  background: var(--yellow);
+}
 .project-notice {
   margin-bottom: 13px;
 }
@@ -205,16 +283,23 @@ const agentMode = computed(
 @media (max-width: 600px) {
   .project-header {
     display: grid;
+    grid-template-columns: minmax(0, 1fr);
     gap: 12px;
   }
   .project-identity h1 {
     font-size: clamp(20px, 5.5vw, 26px);
     line-height: 1.25;
   }
-  .project-header .inline-actions {
-    gap: 12px 10px;
+  .project-meta {
+    gap: 4px 12px;
   }
-  .project-header .inline-actions :deep(.button) {
+  .project-meta-item + .project-meta-item::before {
+    display: none;
+  }
+  .project-header .header-actions {
+    gap: 10px;
+  }
+  .project-header .header-actions :deep(.button) {
     min-height: 44px;
     flex: 1 0 calc(50% - 5px);
   }

@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { ArrowRight, Check, ChevronDown, Undo2 } from 'lucide-vue-next'
-import { computed, reactive, shallowRef, useTemplateRef } from 'vue'
+import { computed, reactive, shallowRef, useTemplateRef, watch } from 'vue'
 import type { Submission } from '../api'
 import { priorities, priorityLabels } from '../presentation'
 import { IMAGE_LIMIT } from '../uploads'
@@ -15,7 +15,12 @@ const props = defineProps<{
   progress: string
   assistant?: { pid: string; provider: string } | undefined
 }>()
-const emit = defineEmits<{ submit: [body: Submission]; retry: []; refreshProvider: [] }>()
+const emit = defineEmits<{
+  submit: [body: Submission]
+  retry: []
+  refreshProvider: []
+  draftChange: [draft: { description: string; module: string }]
+}>()
 const files = defineModel<File[]>({ required: true })
 const form = reactive({
   description: '',
@@ -26,6 +31,10 @@ const form = reactive({
   steps: '',
   expected: '',
 })
+watch(
+  () => [form.description, form.module] as const,
+  ([description, module]) => emit('draftChange', { description, module }),
+)
 const field = useTemplateRef<HTMLTextAreaElement>('description')
 const invalid = shallowRef(false)
 const checking = shallowRef(false)

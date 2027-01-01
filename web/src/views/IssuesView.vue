@@ -391,42 +391,41 @@ function reset() {
             :project-names="projectNames"
             :detail-query="detailQuery"
           />
-          <div v-else class="empty-state">
+          <div v-else class="empty-state issues-empty">
             <span class="icon-tile"
               ><SearchX v-if="active" :size="22" /><Inbox v-else :size="22"
             /></span>
-            <h3>{{ emptyTitle }}</h3>
-            <p v-if="emptyStatus" class="quiet">
-              {{
-                status === OPEN_STATUS_FILTER
-                  ? '当前可见项目里没有未关闭的问题。'
-                  : '当前可见项目里没有处于这个状态的问题。'
-              }}
-            </p>
-            <p v-else-if="active" class="quiet">试试其他关键词，或清除筛选查看全部问题。</p>
-            <p v-else-if="previewEmpty" class="quiet">可以先预览主分支，发现问题后再提交。</p>
-            <p v-else-if="project" class="quiet">发现问题时，描述发生了什么，并按需附上截图。</p>
-            <p v-else class="quiet">当前可见项目还没有提交的问题。</p>
-            <button
-              v-if="active && project"
-              class="button button-secondary"
-              type="button"
-              @click="reset"
-            >
-              清空筛选
-            </button>
-            <div v-else-if="project" class="inline-actions">
-              <RouterLink
-                v-if="previewEmpty"
-                class="button button-primary"
-                :to="{ name: 'project-preview', params: { pid: project.id } }"
-                ><Eye :size="15" /> 预览项目</RouterLink
-              >
-              <RouterLink
-                class="button button-secondary"
-                :to="{ name: 'report', params: { pid: project.id } }"
-                ><Plus :size="15" /> 提交问题</RouterLink
-              >
+            <div class="empty-body">
+              <h3>{{ emptyTitle }}</h3>
+              <p v-if="emptyStatus" class="quiet">
+                {{
+                  status === OPEN_STATUS_FILTER
+                    ? '当前可见项目里没有未关闭的问题。'
+                    : '当前可见项目里没有处于这个状态的问题。'
+                }}
+              </p>
+              <p v-else-if="active" class="quiet">试试其他关键词，或清除筛选查看全部问题。</p>
+              <p v-else-if="previewEmpty" class="quiet">可以先预览主分支，发现问题后再提交。</p>
+              <p v-else-if="project" class="quiet">发现问题时，描述发生了什么，并按需附上截图。</p>
+              <p v-else class="quiet">当前可见项目还没有提交的问题。</p>
+              <div v-if="active && project" class="inline-actions empty-actions">
+                <button class="button button-secondary" type="button" @click="reset">
+                  清空筛选
+                </button>
+              </div>
+              <div v-else-if="project" class="inline-actions empty-actions">
+                <RouterLink
+                  v-if="previewEmpty"
+                  class="button button-primary"
+                  :to="{ name: 'project-preview', params: { pid: project.id } }"
+                  ><Eye :size="15" /> 预览项目</RouterLink
+                >
+                <RouterLink
+                  class="button button-secondary"
+                  :to="{ name: 'report', params: { pid: project.id } }"
+                  ><Plus :size="15" /> 提交问题</RouterLink
+                >
+              </div>
             </div>
           </div>
         </div>
@@ -448,7 +447,35 @@ function reset() {
   opacity: 0.6;
   transition: opacity 120ms linear 80ms;
 }
-.empty-state > .inline-actions {
-  margin-top: 6px;
+.issues-empty {
+  grid-template-columns: auto minmax(0, 1fr);
+  align-items: start;
+  gap: 16px;
+  padding: 40px 28px 44px;
+}
+.issues-empty .icon-tile {
+  width: 46px;
+  height: 46px;
+}
+.empty-body {
+  display: grid;
+  justify-items: start;
+  gap: 6px;
+  min-width: 0;
+}
+.empty-body h3 {
+  font:
+    800 18px/1.35 var(--font-black),
+    sans-serif;
+}
+.empty-actions {
+  margin-top: 10px;
+}
+@media (max-width: 580px) {
+  .issues-empty {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 12px;
+    padding: 28px 18px 32px;
+  }
 }
 </style>

@@ -10,14 +10,18 @@ import { admin, project, reporter } from './fixtures'
 
 const reason = 'arthur.me: 没有识别到可直接执行的 JavaScript 验证脚本'
 
-function mountLayout(current: Project, user = admin) {
+function mountLayout(
+  current: Project,
+  user = admin,
+  route: { name: string; path: string } = { name: 'project', path: `/p/${current.id}` },
+) {
   setActivePinia(createPinia())
   useWorkspace().user = user
   vi.spyOn(api, 'GET').mockResolvedValue({ response: new Response(), data: current })
   return mount(ProjectLayout, {
     props: { pid: current.id },
     global: {
-      provide: { [routeLocationKey]: { name: 'project', path: `/p/${current.id}` } },
+      provide: { [routeLocationKey]: route },
       stubs: { RouterLink: RouterLinkStub, RouterView: true, ManualRunButton: true },
     },
   })
@@ -112,5 +116,63 @@ describe('项目页提示', () => {
     expect(agent.get('.project-notice').classes()).not.toContain('notice-warn')
     expect(agent.findAll('.project-notice li')).toHaveLength(0)
     agent.unmount()
+  })
+
+  it('将只读项目属性归入左侧元数据副标题行，右侧操作簇仅保留交互触发器', async () => {
+    const view = mountLayout({ ...project, access: 'both', unverified: [reason] })
+    await flushPromises()
+    const metaTexts = view
+      .findAll('.project-identity .project-meta-item > span:last-child')
+      .map((node) => node.text())
+    expect(metaTexts).toEqual(['局域网及外网', '自动修复由 Agent 执行'])
+    expect(view.find('.project-identity .project-meta-item.is-agent .meta-lamp').exists()).toBe(
+      true,
+    )
+    expect(view.find('.project-header .badge').exists()).toBe(false)
+    expect(view.find('.header-actions manual-run-button-stub').exists()).toBe(true)
+    expect(
+      view
+        .findAllComponents(RouterLinkStub)
+        .some(
+          (link) => link.element.closest('.header-actions') && link.text().includes('提交问题'),
+        ),
+    ).toBe(true)
+    view.unmount()
+
+    const paused = mountLayout({ ...project, enabled: false })
+    await flushPromises()
+    expect(
+      paused
+        .findAll('.project-identity .project-meta-item > span:last-child')
+        .map((node) => node.text()),
+    ).toEqual(['仅局域网', '自动修复已暂停'])
+    expect(paused.find('.project-identity .project-meta-item.is-paused .meta-lamp').exists()).toBe(
+      true,
+    )
+    paused.unmount()
+  })
+
+  it('在提交问题子路由区分问题列表父态，并隐藏普通成员的空操作槽', async () => {
+    const reportRoute = { name: 'report', path: `/p/${project.id}/new` }
+    const memberView = mountLayout(project, reporter, reportRoute)
+    await flushPromises()
+    expect(memberView.find('.header-actions').exists()).toBe(false)
+    const issuesTab = memberView
+      .findAllComponents(RouterLinkStub)
+      .find((link) => link.element.closest('.project-tabs') && link.text().trim() === '问题列表')
+    expect(issuesTab?.classes()).toContain('is-subroute')
+    expect(issuesTab?.classes()).not.toContain('is-active')
+    memberView.unmount()
+
+    const adminView = mountLayout(project, admin, reportRoute)
+    await flushPromises()
+    expect(adminView.find('.header-actions').exists()).toBe(true)
+    expect(adminView.find('.header-actions manual-run-button-stub').exists()).toBe(true)
+    expect(
+      adminView
+        .findAllComponents(RouterLinkStub)
+        .some((link) => link.element.closest('.header-actions')),
+    ).toBe(false)
+    adminView.unmount()
   })
 })
