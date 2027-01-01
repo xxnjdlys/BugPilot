@@ -600,7 +600,7 @@ function submit() {
           </div>
         </template>
         <p v-else-if="action === 'start_preview'" id="action-dialog-effect" class="notice">
-          将从修复提交创建隔离预览；修复完成后通常会自动启动。预览使用独立数据，不影响正式工单和业务仓库。
+          隔离预览基于修复提交创建，通常在修复完成后自动启动。预览使用独立数据，不影响正式环境中的问题或业务仓库。
         </p>
         <div
           v-else-if="action === 'stop_preview'"

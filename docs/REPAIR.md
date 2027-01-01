@@ -144,16 +144,12 @@ retest ──提报人二次弹窗确认 close──▶ 项目开关已开且已
 
 ## 可重复检查
 
-在 Python 3.13.13 和 Pydantic 2.13.4 下从项目根运行：
+在源码根使用项目指定的 Python 和已准备好依赖的 `.venv` 运行守卫测试。
 
 ```sh
 PYTHONDONTWRITEBYTECODE=1 PYTHONPATH=src .venv/bin/python -m unittest discover -s tests -p test_pi_agent.py -v
 ```
 
-- `tests/test_pi_agent.py`：用真实 Pi、随包守卫扩展和模拟 OpenAI 兼容服务验证工具报告、无全局 AGENTS.md、简体中文与提交主题约束、路径越界及链接拦截、活动日志最小化、Seatbelt 沙箱与环境白名单、4 种浏览器启动拦截、`NODE_PATH`/`PLAYWRIGHT_BROWSERS_PATH`、自定义 agent 目录隔离、超时与进程组清理、401 与无报告分类。
-- `tests/pi_stub.py`：提供 Pi 替身，供 `test_agents_api.py`、`test_worker.py`、`test_cli.py` 与浏览器验收隔离运行，不触碰真实 `~/.pi/agent`。
-- `tests/test_agent_isolation.py` 与 `tests/test_repair.py`：验证 `bash_profile`/`bash_env` 边界、本机保留端口、受保护清单、凭据扫描与多仓规范预算、沙箱内自提交折叠与提交主题清洗回退，以及合入后受管工作树与已合入分支自动回收边界。
-- `tests/test_apk.py`：发布复测附安装包——上传校验（替身工具带探针，证明沙箱内读不到被拒目录）、随发布入库、被拒、替换与移除、关闭打回的清理、下载鉴权与 Range、二维码内容、删除项目、校验期间不阻塞其他请求，以及 `bugpilot android set/show/remove`。
-- `tests/test_android_preview.py`：Android 隔离构建的执行器。构建命令是替身脚本，在真实 Seatbelt 沙箱里产出替身安装包（不真的执行 npm ci、Gradle 或联网）——就绪、下载与通知，依赖、Flutter `pubspec.lock` SHA-256/包源与 Gradle 控制面拒绝，按工程声明选择 JDK，产物与登记不符或不是恰好一个，挂回被忽略路径（真实临时 Git 仓库），步骤标记，依赖安装三次重试与超时，构建中停止、替换与关闭打回的清理，单轮超时，崩溃恢复与目录清理，执行器锁与唤醒，三种网络规则，命令行配方登记，安装脚本的忙碌检测与停服等待，以及修复完成后的自动入队钩子。
-- `tests/test_ipa.py` 与 `tests/test_ios_preview.py`：iOS 安装包断网校验与无线 OTA 分发（ZIP 穿越与越界符号链接拒绝、替身探针证明断网沙箱读不到数据库与业务仓库、App Store 与过期描述文件拒绝、单次发布同时附 APK + IPA 并按端独立撤回、5 分钟局域网 HTTPS OTA 令牌签发、`manifest.plist` 与 `Range` 拉取、回环 HTTP 与外网 `409` 拦截、`bugpilot ios set/show/remove`），以及 `ios-worker` 隔离构建执行器（就绪、控制面改动拒绝、构建中停止与清理、三端微信 + Android + iOS 并存互不干扰）。
-- `tests/test_mergeback.py`、`tests/test_preview.py`、`tests/test_preview_flow.py`、`tests/test_static_preview.py`、`tests/test_wechat_preview.py`、`tests/test_build_preview.py` 与 `tests/test_release_merge.py`：覆盖 fast-forward、无冲突漂移合并、冲突、草稿 `waiting` 自动重试、多仓库/无绑定转人工、合入成功后工作树与已合入分支自动清理及未合入旧分支保留、主分支改选与旧库迁移、Web/静态/微信预览隔离与生命周期、微信与 Android 按端并存（任一端就绪即可关闭、停掉一端不影响另一端、只登记微信的界面不变）、预览副本禁合入与禁 hooks。真实模型与真实构建闭环属独立验收项。
+- `tests/test_pi_agent.py` 用真实 Pi、随包守卫和模拟模型服务。其余需要隔离 Pi 的测试可用 `tests/pi_stub.py`，不触碰真实 `~/.pi/agent`。
+- 隔离与提交边界见 `tests/test_agent_isolation.py` 和 `tests/test_repair.py`。合入及清理见 `tests/test_mergeback.py` 和 `tests/test_release_merge.py`。
+- 预览与安装包用例见 `tests/test_*preview*.py`、`tests/test_apk.py` 和 `tests/test_ipa.py`。沙箱内的替身脚本与模拟产物只能验证执行器行为。真实模型、真实构建和设备安装须独立验收。

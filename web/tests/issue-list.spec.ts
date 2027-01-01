@@ -5,6 +5,7 @@ import { createMemoryHistory, createRouter } from 'vue-router'
 import { api } from '../src/api'
 import type { BugListItem, Project } from '../src/api'
 import FlowRail from '../src/components/FlowRail.vue'
+import IssueList from '../src/components/IssueList.vue'
 import { buildPageItems, paginationQuery, parsePage, parsePageSize } from '../src/pagination'
 import { useWorkspace } from '../src/stores/workspace'
 import IssuesView from '../src/views/IssuesView.vue'
@@ -51,6 +52,29 @@ afterEach(() => {
 })
 
 describe('问题列表', () => {
+  it('首次刷新也只闪烁状态变化的行，逐字盖章时保留完整读屏文本', async () => {
+    vi.useFakeTimers()
+    const other = { ...bug, project_id: otherProject.id }
+    const list = mount(IssueList, {
+      props: { issues: [bug, other] },
+      global: { stubs: { RouterLink: RouterLinkStub } },
+    })
+    expect(list.find('.is-flash, .stamp-chars').exists()).toBe(false)
+
+    const changed = { ...bug, status: 'retest' as const }
+    await list.setProps({ issues: [other, changed] })
+    expect(list.findAll('.is-flash')).toHaveLength(1)
+    const row = list.get('.is-flash')
+    expect(row.get('[role="status"]').attributes('aria-label')).toBe('待复测')
+    expect(row.get('.stamp-chars').attributes('aria-hidden')).toBe('true')
+    expect(row.findAll('.stamp-chars b').map((char) => char.text())).toEqual(['待', '复', '测'])
+
+    await vi.advanceTimersByTimeAsync(900)
+    expect(list.find('.is-flash, .stamp-chars').exists()).toBe(false)
+    await list.setProps({ issues: [changed, other] })
+    expect(list.find('.is-flash, .stamp-chars').exists()).toBe(false)
+  })
+
   it('仅在已关闭问题的提报人后显示合入提示，模块仍可搜索', async () => {
     const closed = { ...bug, status: 'closed' as const, module: '订单' }
     vi.spyOn(api, 'GET').mockResolvedValue({

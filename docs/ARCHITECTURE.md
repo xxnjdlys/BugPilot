@@ -9,24 +9,22 @@
 
 ## 入口与共享操作
 
-- CLI 保留 `python -m bugpilot` 入口与命令分发。`cli/parser.py` 负责参数，`cli/onboarding.py` 负责接入步骤，`cli/diagnostics.py` 负责状态、体检和清理。平台配置操作由主入口传给向导，导入模块不执行接入或授权。
+- CLI 在 [主入口](../src/bugpilot/__main__.py) 分发命令，将平台配置操作传给向导。导入 [CLI 模块](../src/bugpilot/cli) 不执行接入或授权。
 - HTTP 和 MCP 分别验证会话与 Bearer 凭据。`operations.py` 共用项目范围与角色检查、发布复测、关闭授权及预览操作，`project_views.py` 按角色组装项目与详情。`db.project` 保留原调用入口。项目撤权和团队授权变更通过 `projects.set_grants` 在同一事务内处理成员关系、令牌、待发通知和会话。
 - `attachments.py` 先核对身份、问题与数量，再在事务外读取、解码和重编码截图，独占写入私有暂存文件。取得写锁后重新验证身份、成员范围、状态与八张上限。附件、事件和 MCP 最后一张触发的重新排队同事务提交。提交前用硬链接发布文件，失败按文件身份回收。API 启动时只处理符合命名和权限要求的遗留暂存文件，跳过仍被占用的文件，保留已提交引用。请求结果不确定时先核对时间线，重复上传同一图片仍按多张处理。
 
 ## 列表与分页
 
-`lists.py` 在每次请求的读事务中按当前入口和用户重算可见范围、计数和筛选结果。保留原有 `GET /api/projects/{pid}/bugs` 和 `GET /api/runs`。问题列表默认每页 10 条（允许 1 至 100 条，网页提供 10、50、100 条/页切换），运行记录分页默认每页 50 条（允许 1 至 100 条）。
+[列表查询](../src/bugpilot/lists.py)在每次请求的读事务中重算可见范围、计数和筛选结果。提报人选项只来自可见问题，运行中数量按整个可见范围统计。保留旧版全量接口。分页参数、排序和边界用例见[列表测试](../tests/test_lists.py)。
 
-- `GET /api/bugs` 可按项目、状态、优先级、提报人和搜索词过滤。按更新时间降序、问题编号降序、项目编号升序排列。网页端按 `page`（1 至 10000）与 `limit` 翻页跳转，MCP 等增量调用方可继续传 `cursor=next_cursor`（末页为空字符串，`cursor` 与 `page>1` 互斥）。提报人选项限于可见范围。可见问题不超过当前每页条数时保留即时本地筛选，更多时由服务端筛选。
-- `GET /api/runs/page` 可按项目过滤，按运行编号倒序。下一页传 `before=next_before`，末页为 `null`。工作台只取最近四条，运行中数量按整个可见范围统计。
-- 游标只标识排序位置，不授予访问权。页面之间没有固定快照，问题更新后可能移到游标前方。更换筛选条件或核对最新情况时从第一页开始。
+网页用页码跳转，MCP 用游标续查。游标只标识排序位置，不授予访问权。页面间没有固定快照，更新过的问题可能移到游标之前。更换筛选条件或核对最新情况时从第一页开始。
 
-在源码根执行 `PYTHONPATH=src:tests .venv/bin/python -c 'from test_lists import benchmark; benchmark()'` 可用临时 SQLite 对比全量和分页首屏。两组样本分别为 2 个项目各 10 条、20 个项目各 500 条问题，每条有一次运行。使用 TestClient、最多 6 个并发请求，预热一次后取 7 次中位数。计入响应体字节与本地 API 耗时，项目目录加载、真实网络和浏览器渲染另计。
+在源码根执行 `PYTHONPATH=src:tests .venv/bin/python -c 'from test_lists import benchmark; benchmark()'`，可用临时 SQLite 对比全量和分页首屏。指标涵盖响应体字节与本地 API 耗时，项目目录加载、真实网络和浏览器渲染另计。
 
 ## 数据模型与成员权限
 
 - **持久化与项目删除**：项目、仓库、托管开发规范（`repo_guides`）、用户、成员、会话、Bug、事件、附件、运行记录分开持久化，以「项目编号 + 单内编号」定位，状态转换与事件同事务。项目编号单调递增，历史最高值保存在 `settings`，删除后不复用。删除项目在单写事务内按外键顺序清除事件、运行记录、附件记录、Bug、成员关系、待运行请求与托管开发规范（变更关联仓库时同步清理已解绑仓库的 `repo_guides`），删除不再属于任何项目的成员会话与身份（仍被其他项目 Bug 引用的提报人保留），提交后再删除截图和二维码文件；有运行中任务时拒绝。
-- **前端架构与设置中心**：前端只依赖 FastAPI 生成的 OpenAPI 契约。页面分为会话壳、工作台（`/`）、跨项目状态筛选列表（`/issues`）、项目列表（`/p/:pid`）、提报表单与图片选择器、详情时间线与复测操作、运行记录（`/runs`、`/p/:pid/runs`）、项目设置表单，以及按「个人 / 管理员」分区的设置中心（`/settings`：个人账号、企业微信通知与局域网证书 `/settings/cert` 对所有人开放；团队成员 `/settings/team`、全局通知 `/settings/global` 与 Agents `/settings/agents` 仅管理员可见，成员直达退回工作台，旧路径 `/agents` 跳转至 Agents 分类）。Pinia 管理共享登录与项目，子组件接收类型化 props 并 emit 意图。
+- **前端与设置中心**。页面通过 OpenAPI 契约访问服务。Pinia 管理共享登录与项目，子组件接收类型化 props 并 emit 意图。[设置中心路由](../web/src/router.ts)区分个人与管理功能。普通成员直达管理页时退回工作台，服务端仍独立鉴权。
 - **成员身份与团队管理**：成员身份按邮箱唯一：`users` 一行是一位成员、持唯一邀请码，`members` 记录其可访问项目。团队接口 `/api/team/*` 与 `/api/agents` 均要求 `Context.require_admin()`。团队名单只列仍保有项目授权的成员；移除收回全部授权并清会话（未被问题引用的身份随即删除，被引用的保留，同邮箱再次受邀沿用并换新码）；保存授权收回项目时清会话，只新增时不打断登录。项目邀请按邮箱复用已有身份。成员尚有其他项目授权时保留原码，所有授权均已收回时换新码。不填邮箱时各建一份。旧库升级时 `db.setup()` 在 `schema.lock` 内把同邮箱重复身份并到最早一份（授权取并集、提报改挂、企业微信绑定缺省时沿用），其余码作废。管理员码不经网页下发。仅正式实例的本机回环请求在无管理员时由 `GET /api/me` 返回首次创建提示头。换码需交互确认，写事务复查已有管理员，避免首次创建并发轮换。
 
 - **凭据与撤权**。项目成员关系同时约束 30 分钟安装链接与 5 分钟 OTA 令牌。签发与读取时核对项目和签发者，撤权、重新授权及身份合并时清理失去授权的令牌，其他成员和项目互不影响。管理员在项目成员列表按需查看单个邀请码。重置会撤销旧会话。便携插件将凭据绑定至已保存的服务端点，详见[插件手册](AGENT-PLUGIN.md)。
@@ -66,10 +64,10 @@
 
 ## 项目识别与工具链探测
 
-- **登记行为与多栈只读体检（`detect.py`、`inspect_env.py` 与 `projects.classify`）**：`detect(Path)` 只读识别，不执行仓库代码，拒绝非 Git 工作树、裸仓库与不可解析路径；识别纯静态 HTML（`static-html`）、uni-app（含根 `package.json` 声明的标准 `workspaces` 子包依赖，不重复归类为 Vue）、Vue、React、Go、Python、Android 多模块、Flutter（含内嵌 Android 与 iOS，不把内嵌 `ios/`/`macos/` 重复归类为独立 Swift 栈，也不把内嵌 `web/index.html` 误归类为 `static-html`）及 Swift/Xcode，收集从 Git 根到请求目录的 `AGENTS.override.md`、`AGENTS.md`、`CLAUDE.md` 与 `.github/copilot-instructions.md`。面向开源引导与外部 AI Agent 的 `inspect_env.inspect_project()`（`bugpilot inspect [--json]`）在此基础上只读扫描单栈、多栈同仓（Monorepo）与子目录工程，解析专用版本文件、`.tool-versions` 与 `(.)mise.toml`，对照多管理器受信任安装源（Node `n`/`nvm`/`fnm`/`Volta`/`mise`/`asdf`/Homebrew、Java/Gradle/Maven `SDKMAN`/`mise`/`asdf`/Homebrew OpenJDK/系统 JVM/Android Studio JBR、Python `pyenv`/`uv`/`mise`/`asdf`/Homebrew、Flutter `FVM`/独立 SDK、Go `GVM`/`mise`/`asdf`/Homebrew）及 Xcode / CocoaPods 输出 SDK 诊断，并按本机实际已装管理器自适应生成补齐动作；`guides.detect_validation_commands` 按 `npm`/`pnpm`/`yarn`/`bun` 锁文件生成验证命令。单值版本文件最多读 256 字节，非法声明仅输出诊断信息。仅对可验证的版本与固定工具生成参数数组，复杂声明与其他语言交给人工确认。扫描优先目标路径、工作区和常用子目录，最多选取 48 个目录，超限标记不完整。以只读连接查询已有登记，不改动业务仓库。
+- **只读识别与体检**。[项目识别](../src/bugpilot/detect.py)不执行仓库代码，拒绝非 Git 工作树、裸仓库与不可解析路径。沿 Git 根到目标目录收集规范。[环境体检](../src/bugpilot/inspect_env.py)按模块解析版本声明，结合受信任的本机工具给出补齐建议。注意区分同仓独立模块与框架内嵌目录，见[多栈识别用例](../tests/test_inspect_env.py)。单值版本文件最多读 256 字节，非法声明仅输出诊断。仅对可验证的版本与固定工具生成参数数组，复杂声明与其他语言交给人工确认。优先扫描目标路径、工作区和常用子目录，最多选取 48 个目录，超限标记不完整。以只读连接查询已有登记，不改动业务仓库。
 - **项目归属与接入授权**。体检与 CLI 按 Git 根匹配主仓和关联仓，优先主仓，仅多个关联项目时不代选。首次登记和实际新增仓库需取得模型数据授权，仓库跨项目共享另行确认。CLI 以 Git 元数据目录身份、真实目标目录和关联记录生成快照，写入前复核。网页提交新增路径与共享项目编号，写事务内按实际归属复核。两端通过 `projects.repository_settings` 统一检查共享、分支、预览和自动合入规则，外网项目禁止共享。保存原始规范目录，重复从根登记和恢复修复时沿用。接入诊断只报告就绪情况，SDK 缺失不改变项目开关。命令契约见[自动化接入](INSTALL.md#自动化接入)。
 - **主分支解析**：主分支即本地基线（修复起点与合入目标），默认依次取 `develop`、`master`、`main`，都没有时取 `git branch` 顺序首个本地分支（`bugpilot` 与 `bugpilot/*` 不参与，不看检出分支，不拉远端）。仓库若存在与 `bugpilot/` 命名空间冲突的本地分支 `bugpilot`（忽略大小写），预检直接记为阻塞且拒绝选为主分支。管理员可在项目设置通过 `GET /api/projects/{pid}/branches` 改选并要求各仓库均存在该分支；显式选择在 `resume` 与重复 `init` 时保留，未选择的项目在默认结果变化时 `resume` 暂停。只要存在本地基线分支，`projects.classify()` 一律记为 `verify="agent"` 并清空候选 `checks`/`unverified` 与工具链类 `blockers`，仅保留分支命名空间冲突等 Git 阻塞；缺少基线或 Git 异常时暂停自动修复。
-- **宿主机抽象与运行时安全探测（`host.py` 与 `tool_env`）**：`host.py` 集中封装平台探测、桌面服务会话核验、沙箱后端状态、多管理器（`n`/`nvm`/`fnm`/`Volta`/`mise`/`asdf`/`pyenv`/`uv`/`GVM`/`SDKMAN`/`FVM`/独立 Flutter SDK 与 Homebrew）的统一 `PATH` 与服务 Node 解析，以及严格限制在官方白名单（`pub.dev` 直连超时且未配置代理时自动切 `pub.flutter-io.cn`）的 Flutter Pub 包源探测，作为渐进跨平台边界（当前正式支持 macOS `launchd` + Seatbelt，非受支持环境显式报错而不降级裸跑）。`detect.py` 只采信固定安装布局（各受信任管理器、独立 Flutter 常见根、`/Library/Java/JavaVirtualMachines`、系统与 Homebrew），真实路径须留在对应安装范围内，拒绝指向仓库或外部目录的符号链接，环境变量不能扩大信任范围（`N_PREFIX` 仅优先 `~/.n`、`/usr/local`、`/opt/homebrew`，`FLUTTER_ROOT` 经合法目录与符号链接校验）。能静态识别时不启动程序（JDK 静态读取 `release` 文件）；必须执行 Node/Python `--version` 时在非项目目录通过 macOS `sandbox-exec` 无网无写沙箱运行，失败不降级裸执行。`tool_env(Path)` 不复制 `HOME`、凭据或代理配置，不切换全局版本，不自动安装或升级运行时与依赖。
+- **宿主机抽象与运行时安全探测（`host.py` 与 `tool_env`）**：`host.py` 集中封装平台探测、桌面服务会话核验、沙箱后端状态、多管理器的统一 `PATH` 与服务 Node 解析，以及严格限制在官方白名单（`pub.dev` 直连超时且未配置代理时自动切 `pub.flutter-io.cn`）的 Flutter Pub 包源探测，作为渐进跨平台边界（当前正式支持 macOS `launchd` + Seatbelt，非受支持环境显式报错而不降级裸跑）。`detect.py` 只采信固定安装布局（各受信任管理器、独立 Flutter 常见根、`/Library/Java/JavaVirtualMachines`、系统与 Homebrew），真实路径须留在对应安装范围内，拒绝指向仓库或外部目录的符号链接，环境变量不能扩大信任范围（`N_PREFIX` 仅优先 `~/.n`、`/usr/local`、`/opt/homebrew`，`FLUTTER_ROOT` 经合法目录与符号链接校验）。能静态识别时不启动程序（JDK 静态读取 `release` 文件）；必须执行 Node/Python `--version` 时在非项目目录通过 macOS `sandbox-exec` 无网无写沙箱运行，失败不降级裸执行。`tool_env(Path)` 不复制 `HOME`、凭据或代理配置，不切换全局版本，不自动安装或升级运行时与依赖。
 - **修复命令的版本选择与托管规范（`guides.py`）**：Pi 进程优先使用任一受信任管理器或 Homebrew 中的兼容 Node 24（`>=24.20.0 <25`）。每次修复在实际工作树按 `inspect_env` 的同一套规则选择工具（仓库自身缺少版本声明文件时，可采用 `bugpilot guide set --toolchain` 登记的受信任兜底版本；沙箱环境同时暴露只读的 `N_PREFIX`/`PYENV_ROOT`/`SDKMAN_DIR`），将唯一匹配的工具目录排在隔离命令 PATH 前，按需设置 `JAVA_HOME`、`FLUTTER_ROOT`、Android SDK 目录及 `GOTOOLCHAIN=local`。仓库主分支没有有效的非空规范文件（`AGENTS.override.md`、`AGENTS.md`、`CLAUDE.md`、`.github/copilot-instructions.md`）时，可通过本机 `bugpilot guide set` 在 SQLite `repo_guides` 保存托管开发规范（≤ 6000 字符、写入与注入双重凭据拦截，主分支新增规范后自动以主分支为准，隔离预览副本不复制），并用 `bugpilot guide verify` 在主分支 `git archive` 快照与同款 Seatbelt 沙箱中实测验证测试命令并预热包缓存。登记诊断复用跨仓工具选择逻辑，当前提交与登记基线不一致时标记待核对。实际工作树版本可能与当前工作区不同。多个模块要求不同版本、需手动指定深层子目录或扫描被截断时，不保证自动选中。
 
 - **只读诊断**。`inspect`、`doctor` 和其他只读命令不初始化数据库，不执行升级或写入 Pi 目录快照。诊断、修复与预览共用可信工具候选并按任务匹配版本。安装器预检和后台受管路径见[安装说明](INSTALL.md)，规范选择与截断见[修复流程](REPAIR.md)。

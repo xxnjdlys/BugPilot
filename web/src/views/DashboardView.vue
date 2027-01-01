@@ -60,7 +60,7 @@ async function checkEmpty(status: Bug['status']) {
       <div>
         <p class="section-caption">工作区 / 总览</p>
         <h1>工作台</h1>
-        <p class="quiet">查看项目缺陷、复测进度与 Agent 的处理记录。</p>
+        <p class="quiet">查看各项目的问题、复测进度与 Agent 的处理记录。</p>
       </div>
       <button
         class="button button-secondary"

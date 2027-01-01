@@ -37,6 +37,7 @@ watch(
       flashing.value = new Set()
     }, 900)
   },
+  { immediate: true },
 )
 </script>
 

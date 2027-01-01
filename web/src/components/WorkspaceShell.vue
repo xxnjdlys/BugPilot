@@ -192,7 +192,7 @@ function closeMenu() {
         </div>
       </header>
       <div v-if="user.preview" class="preview-banner" role="status">
-        隔离预览环境：此处操作仅修改预览数据，请回到正式工单确认验收和合并。
+        隔离预览环境：此处操作仅修改预览数据，请回到正式环境的问题详情页确认验收和合并。
       </div>
       <main id="main-content" class="main-area" tabindex="-1"><slot /></main>
     </div>
