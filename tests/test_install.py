@@ -307,6 +307,24 @@ class InstallerTests(unittest.TestCase):
             package.build(source, archive)
         self.assertEqual(archive.read_bytes(), before)
 
+    def test_package_includes_hashed_webp_referenced_by_the_entry(self):
+        source = self.release_source()
+        dist = source / "web/dist"
+        inventory = dist / "manifest.json"
+        manifest = json.loads(inventory.read_bytes())
+        avatar = "assets/admin-female-fixture1.webp"
+        (dist / avatar).write_bytes(b"avatar")
+        manifest["src/assets/admin-female.webp"] = {"file": avatar}
+        inventory.write_text(json.dumps(manifest))
+        with self.assertRaisesRegex(install.InstallError, "manifest"):
+            package.build(source)
+
+        manifest["index.html"]["assets"] = [avatar]
+        inventory.write_text(json.dumps(manifest))
+        with tarfile.open(package.build(source)) as tar:
+            name = f"bugpilot-{install.release_version(source)}-macos/web/dist/{avatar}"
+            self.assertEqual(tar.extractfile(name).read(), b"avatar")
+
     def test_package_verifiable_digest_and_no_overwrite_even_on_second_publish_failure(
         self,
     ):
@@ -344,6 +362,7 @@ class InstallerTests(unittest.TestCase):
             "src/bugpilot/untracked.py",
             "src/bugpilot/.env",
             "web/dist/assets/debug-private1.js",
+            "web/dist/assets/unlisted-fixture1.webp",
             "web/dist/extra.json",
         ):
             path = source / rel
@@ -369,6 +388,17 @@ class InstallerTests(unittest.TestCase):
                     install.validate_payload(source)
                 path.write_bytes(original)
         inventory = source / "web/dist/manifest.json"
+        manifest = json.loads(inventory.read_bytes())
+        for asset in (
+            "assets/admin-male.webp",
+            "assets/../admin-male-fixture1.webp",
+            "assets/admin-male-fixture1.webp.exe",
+        ):
+            with self.subTest(asset=asset):
+                manifest["index.html"]["assets"] = [asset]
+                inventory.write_text(json.dumps(manifest))
+                with self.assertRaisesRegex(install.InstallError, "manifest"):
+                    install.validate_payload(source)
         for data in (
             "[]",
             "{}",

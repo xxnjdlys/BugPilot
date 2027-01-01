@@ -353,7 +353,7 @@ def web_assets(path):
             )
         if any(
             not re.fullmatch(
-                r"assets/[A-Za-z0-9_.~-]+-[A-Za-z0-9_-]{8}\.(js|css|woff2)", name
+                r"assets/[A-Za-z0-9_.~-]+-[A-Za-z0-9_-]{8}\.(js|css|woff2|webp)", name
             )
             for name in files
         ) or any(chunk["file"] not in files for chunk in manifest.values()):
