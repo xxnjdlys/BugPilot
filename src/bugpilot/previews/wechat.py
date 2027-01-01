@@ -933,10 +933,9 @@ def _notify(run_id: int) -> None:
     command line are verified first; the executor also re-checks every two seconds anyway."""
     state = _lock_state()
     if executor_running(run_id):
-        try:
-            os.kill(state["pid"], signal.SIGUSR1)
-        except (OSError, KeyError, TypeError):
-            pass
+        pid = state.get("pid")
+        if isinstance(pid, int):
+            shared.signal_pid(pid, signal.SIGUSR1)
 
 
 def wake() -> subprocess.Popen | None:
@@ -1999,6 +1998,7 @@ class Executor(shared.BuildExecutor):
     def __init__(self):
         super().__init__(_run_row, _unauthorized, _stop)
         self.allowed = ()
+        self._stage = ""
 
     def _step(
         self,
@@ -2012,7 +2012,7 @@ class Executor(shared.BuildExecutor):
     ) -> None:
         log.write(f"\n== {name} ==\n".encode())
         try:
-            code, leader = shared.run_logged(
+            code, _ = shared.run_logged(
                 argv,
                 cwd=cwd,
                 env=env,
@@ -2027,9 +2027,6 @@ class Executor(shared.BuildExecutor):
             raise Cancelled(f"{name}{exc}") from None
         finally:
             _lock_update(self.run_id, 0)
-        # 尽力结束残留进程；进程组结束不是唯一安全凭证，产物仍由父进程重新校验。
-        if shared.end_processes(shared.session_members(leader), grace=3):
-            raise PreviewError("构建残留进程未退出")
         if code:
             raise _StepFailed(f"{name}失败（exit {code}）")
 
@@ -2044,35 +2041,53 @@ class Executor(shared.BuildExecutor):
         _lock_update(run_id)
         self.run_id, self.allowed = run_id, ("building", "uploading")
         run = run_dir(row["project_id"], run_id)
+        self._stage = "prepare"
         try:
-            shared.prepare_run(run)
-            _empty_npm_config(run / "home")
-            with shared.RunLog(log_path(run_id), _keys()) as log:
-                log.write(
-                    f"== 微信预览 #{run_id} {TARGET_LABEL[row['target']]} · "
-                    f"{ORIGIN_LABEL[row['origin']]} · 提交 {row['fix'][:8]}{_note()} ==\n".encode()
+            try:
+                with shared.RunLog(log_path(run_id), _keys()) as log:
+                    log.write(
+                        f"== 微信预览 #{run_id} {TARGET_LABEL[row['target']]} · "
+                        f"{ORIGIN_LABEL[row['origin']]} · 提交 {row['fix'][:8]}{_note()} ==\n".encode()
+                    )
+                    try:
+                        shared.prepare_run(run)
+                        _empty_npm_config(run / "home")
+                        self._pipeline(row, run, log)
+                    except Cancelled as exc:
+                        shared.log_exception(log, stage=self._stage, exc=exc)
+                        self._fail(run_id, run, str(exc) or "已取消", cancelled=True)
+                    except (
+                        PreviewError,
+                        repair.RepairError,
+                        isolation.IsolationError,
+                        OSError,
+                        sqlite3.Error,
+                        ValueError,
+                        subprocess.SubprocessError,
+                    ) as exc:
+                        shared.log_exception(log, stage=self._stage, exc=exc)
+                        self._fail(run_id, run, _reason(exc))
+            except (
+                PreviewError,
+                repair.RepairError,
+                isolation.IsolationError,
+                OSError,
+                sqlite3.Error,
+                ValueError,
+                subprocess.SubprocessError,
+            ) as exc:
+                shared.write_stderr_diagnostic(
+                    stage="log_open", exc=exc, private=(_keys(),)
                 )
-                try:
-                    self._pipeline(row, run, log)
-                except Cancelled as exc:
-                    self._fail(run_id, run, str(exc) or "已取消", cancelled=True)
-                except (
-                    PreviewError,
-                    repair.RepairError,
-                    isolation.IsolationError,
-                    OSError,
-                    sqlite3.Error,
-                    ValueError,
-                    subprocess.SubprocessError,
-                ) as exc:
-                    self._fail(run_id, run, _reason(exc))
+                self._fail(run_id, run, _reason(exc))
         finally:
-            self.run_id, self.allowed = 0, ()
+            self.run_id, self.allowed, self._stage = 0, (), ""
             _lock_update(0)
 
     def _pipeline(self, row: dict, run: Path, log) -> None:
         pid, target = row["project_id"], row["target"]
         started = time.monotonic()
+        self._stage = "snapshot"
 
         def budget(seconds: float) -> float:
             """The whole run is bounded by a monotonic clock, not by any wall-clock heartbeat."""
@@ -2126,6 +2141,7 @@ class Executor(shared.BuildExecutor):
         restored_nm = use_nm_cache and shared.restore_node_modules_snapshot(
             nm_scope, nm_key, work_root / "node_modules", source
         )
+        self._stage = "install"
         if restored_nm:
             log.write(
                 "\n== 依赖安装 ==\n== 已通过 APFS 写时复制复用受管锁文件依赖快照 ==\n".encode()
@@ -2186,6 +2202,7 @@ class Executor(shared.BuildExecutor):
             if cfg.get("build_network") in _BUILD_NETWORKS
             else "none"
         )
+        self._stage = "build"
         self._step(
             "受控联网编译" if build_network == "https" else "断网编译",
             [*command, "run", script],
@@ -2203,6 +2220,7 @@ class Executor(shared.BuildExecutor):
             log,
             budget(BUILD_SECONDS),
         )
+        self._stage = "sanitize"
         manifest = _sanitize(
             source.joinpath(*PurePosixPath(dist).parts), run / "dist", row["appid"]
         )
@@ -2232,7 +2250,9 @@ class Executor(shared.BuildExecutor):
                 (robot, row["id"]),
             )
         row = {**row, "robot": robot}
+        self._stage = "code"
         png = self._code(row, run, log, budget(UPLOAD_SECONDS))
+        self._stage = "bind"
         _replace_qr(run, png)
         for name in ("home", "tmp"):
             shutil.rmtree(run / name)
@@ -2367,33 +2387,58 @@ class Executor(shared.BuildExecutor):
         _lock_update(run_id, requested_at=row["qr_refresh_requested_at"])
         self.run_id, self.allowed = run_id, ("ready",)
         run = run_dir(row["project_id"], run_id)
+        self._stage = "refresh"
         try:
-            with shared.RunLog(log_path(run_id), _keys()) as log:
-                log.write(f"\n== 重新出码 微信预览 #{run_id}{_note()} ==\n".encode())
-                try:
-                    self._refresh(row, run, log)
-                except Cancelled as exc:
-                    self._refresh_error(
-                        run_id,
-                        f"重新出码{exc}",
-                        row["qr_refresh_requested_at"],
+            try:
+                with shared.RunLog(log_path(run_id), _keys()) as log:
+                    log.write(
+                        f"\n== 重新出码 微信预览 #{run_id}{_note()} ==\n".encode()
                     )
-                except (
-                    PreviewError,
-                    repair.RepairError,
-                    OSError,
-                    sqlite3.Error,
-                    ValueError,
-                ) as exc:
-                    self._refresh_error(
-                        run_id,
-                        _reason(exc),
-                        row["qr_refresh_requested_at"],
-                    )
-                finally:
-                    shutil.rmtree(run / "tmp", ignore_errors=True)
+                    try:
+                        self._refresh(row, run, log)
+                    except Cancelled as exc:
+                        shared.log_exception(log, stage=self._stage, exc=exc)
+                        self._refresh_error(
+                            run_id,
+                            f"重新出码{exc}",
+                            row["qr_refresh_requested_at"],
+                        )
+                    except (
+                        PreviewError,
+                        repair.RepairError,
+                        isolation.IsolationError,
+                        OSError,
+                        sqlite3.Error,
+                        ValueError,
+                        subprocess.SubprocessError,
+                    ) as exc:
+                        shared.log_exception(log, stage=self._stage, exc=exc)
+                        self._refresh_error(
+                            run_id,
+                            _reason(exc),
+                            row["qr_refresh_requested_at"],
+                        )
+                    finally:
+                        shutil.rmtree(run / "tmp", ignore_errors=True)
+            except (
+                PreviewError,
+                repair.RepairError,
+                isolation.IsolationError,
+                OSError,
+                sqlite3.Error,
+                ValueError,
+                subprocess.SubprocessError,
+            ) as exc:
+                shared.write_stderr_diagnostic(
+                    stage="refresh_log_open", exc=exc, private=(_keys(),)
+                )
+                self._refresh_error(
+                    run_id,
+                    _reason(exc),
+                    row["qr_refresh_requested_at"],
+                )
         finally:
-            self.run_id, self.allowed = 0, ()
+            self.run_id, self.allowed, self._stage = 0, (), ""
             _lock_update(0)
 
     def _refresh(self, row: dict, run: Path, log) -> None:

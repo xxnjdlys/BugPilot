@@ -385,6 +385,16 @@ def _render_header(row, ui: UI) -> None:
     ui.bar()
 
 
+def _render_failure(row, ui: UI) -> None:
+    if row["result"] != "failed" or not row["error"]:
+        return
+    line = f"失败原因: {safe_line(row['error'])}"
+    if ui.styled:
+        ui.bar(ui.red(line))
+    else:
+        print(line, flush=True)
+
+
 def _stream_run(row, *, follow: bool, ui: UI) -> int:
     _render_header(row, ui)
     if row["stage"] == "merge":
@@ -406,17 +416,21 @@ def _stream_run(row, *, follow: bool, ui: UI) -> int:
             msg = f"这次{_stage_label(row)}运行还没有日志文件，执行器认领后才会创建。"
             if ui.styled:
                 ui.note(msg)
+                _render_failure(row, ui)
                 ui.end()
             else:
                 print(msg)
+                _render_failure(row, ui)
             return 0
         if not (follow and row["result"] == "running"):
             msg = "这次运行还没有日志文件，Agent 开始执行后才会创建。"
             if ui.styled:
                 ui.note(msg)
+                _render_failure(row, ui)
                 ui.end()
             else:
                 print(msg)
+                _render_failure(row, ui)
             return 0
         wait_msg = "等待日志文件创建……（Ctrl+C 退出）"
         if ui.styled:
@@ -430,6 +444,7 @@ def _stream_run(row, *, follow: bool, ui: UI) -> int:
         emitter = _plain if preview else _emit
         emitter(handle, state, ui)
         if not follow:
+            _render_failure(row, ui)
             if ui.styled:
                 ui.end()
             return 0

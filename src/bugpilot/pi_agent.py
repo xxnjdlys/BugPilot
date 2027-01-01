@@ -12,7 +12,6 @@ from dataclasses import dataclass, field
 import json
 import os
 from pathlib import Path
-import signal
 import subprocess
 import tempfile
 import threading
@@ -296,16 +295,9 @@ def _drain(pipe, sink, log, errors):
 
 def _terminate(process):
     """SIGTERM lets Pi dispose its runtime; the group is swept afterwards either way."""
-    for sig, grace in ((signal.SIGTERM, _TERM_GRACE), (signal.SIGKILL, 5)):
-        try:
-            os.killpg(process.pid, sig)
-        except ProcessLookupError:
-            return
-        try:
-            process.wait(timeout=grace)
-            return
-        except subprocess.TimeoutExpired:
-            continue
+    from .previews import shared
+
+    shared.kill_group(process, grace=_TERM_GRACE)
 
 
 def invoke(
@@ -403,22 +395,29 @@ def invoke(
         )
         reader.start()
         try:
-            process.stdin.write(
-                (prompt if prompt.endswith("\n") else prompt + "\n").encode()
-            )
-            process.stdin.close()
+            try:
+                process.stdin.write(
+                    (prompt if prompt.endswith("\n") else prompt + "\n").encode()
+                )
+                process.stdin.close()
+            except BrokenPipeError:
+                pass
             process.wait(timeout=run_timeout)
         except subprocess.TimeoutExpired:
             timed_out = True
             _terminate(process)
         finally:
-            # Everything the Agent started shares Pi's process group: end it, then take out
-            # whatever a background process left behind.
-            try:
-                os.killpg(process.pid, signal.SIGKILL)
-            except ProcessLookupError:
-                pass
-            process.wait()
+            # Everything the Agent started shares Pi's process group or session: end it,
+            # then take out whatever a background process left behind.
+            from .previews import shared
+
+            shared.sweep_process_group(
+                process,
+                term_grace=_TERM_GRACE,
+                sweep_grace=1.0,
+                require_scan=False,
+                suppress_errors=True,
+            )
             reader.join(timeout=5)
             for pipe in (process.stdin, process.stdout):
                 if pipe is not None:

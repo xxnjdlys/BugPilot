@@ -10,6 +10,7 @@ import socket
 import subprocess
 import sys
 import tempfile
+import time
 from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
@@ -164,6 +165,188 @@ class RunLoggedTest(unittest.TestCase):
         finally:
             child.kill()
             child.wait(timeout=1)
+
+    def _require_real_sandbox(self):
+        if sys.platform != "darwin" or not os.access(shared.isolation.SANDBOX, os.X_OK):
+            self.skipTest("requires macOS sandbox-exec")
+        probe = subprocess.run(
+            [
+                shared.isolation.SANDBOX,
+                "-p",
+                "(version 1)(allow default)",
+                "/usr/bin/true",
+            ],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            timeout=5,
+            check=False,
+        )
+        if probe.returncode != 0:
+            self.skipTest("sandbox-exec unavailable (e.g. nested sandbox)")
+
+    def test_path_a_reparented_zombie_and_escaped_session_member_in_real_sandbox(self):
+        """Path A (run #182/#183): leader exits cleanly while a zombie grandchild stays
+        in pgrp=leader (making XNU killpg return EPERM) and a middle process M escapes
+        into its own process group within the same session."""
+        self._require_real_sandbox()
+        script = (
+            "import os, time\n"
+            "r, w = os.pipe()\n"
+            "m = os.fork()\n"
+            "if m == 0:\n"
+            "    os.close(r)\n"
+            "    devnull = os.open(os.devnull, os.O_RDWR)\n"
+            "    os.dup2(devnull, 1); os.dup2(devnull, 2); os.close(devnull)\n"
+            "    g = os.fork()\n"
+            "    if g == 0:\n"
+            "        os.close(w); os._exit(0)\n"
+            "    os.setpgid(0, 0)\n"
+            "    os.waitid(os.P_PID, g, os.WEXITED | os.WNOWAIT)\n"
+            "    os.write(w, b'1'); os.close(w)\n"
+            "    time.sleep(5)\n"
+            "    os._exit(0)\n"
+            "os.close(w); os.read(r, 1); os.close(r)\n"
+            "print(m, flush=True)\n"
+        )
+        log_path = self.root / "path-a.log"
+        m_pid = 0
+        try:
+            with shared.RunLog(log_path) as log:
+                code, leader = shared.run_logged(
+                    [sys.executable, "-IS", "-c", script],
+                    cwd=self.root,
+                    env={"HOME": str(self.root), "PATH": "/usr/bin:/bin"},
+                    profile="(version 1)(allow default)",
+                    log=log,
+                    timeout=5,
+                    cancel=lambda: False,
+                )
+            m_pid = int(log_path.read_text().strip().splitlines()[0])
+            self.assertEqual(code, 0)
+            self.assertFalse(shared.pid_exists(m_pid))
+            self.assertEqual(shared.session_members(leader), [])
+        finally:
+            if m_pid and shared.pid_exists(m_pid):
+                shared.end_processes([m_pid], grace=1)
+
+    def test_path_b_zombie_leader_reaped_by_kill_group_even_on_eperm(self):
+        """Path B: an unreaped zombie leader causes macOS killpg to return EPERM;
+        kill_group must still wait and reap the leader rather than returning early."""
+        child = subprocess.Popen(
+            ["/usr/bin/true"],
+            stdout=subprocess.PIPE,
+            start_new_session=True,
+        )
+        try:
+            assert child.stdout is not None
+            child.stdout.read()
+            child.stdout.close()
+            deadline = time.monotonic() + 2
+            while time.monotonic() < deadline and not shared._direct_child_zombie(
+                child.pid
+            ):
+                time.sleep(0.01)
+            if sys.platform == "darwin":
+                self.assertEqual(
+                    shared.signal_process_group(child.pid, signal.SIGKILL), "eperm"
+                )
+            shared.kill_group(child, grace=1)
+            self.assertEqual(child.returncode, 0)
+        finally:
+            if child.poll() is None:
+                child.kill()
+                child.wait(timeout=1)
+
+        # Even if killpg reports EPERM against a still-running child, kill_group falls
+        # back to SIGKILL on the leader PID and waits to reap it.
+        sleeper = subprocess.Popen(["/bin/sleep", "10"], start_new_session=True)
+        try:
+            with patch.object(shared, "signal_process_group", return_value="eperm"):
+                shared.kill_group(sleeper, grace=1)
+            self.assertIsNotNone(sleeper.returncode)
+        finally:
+            if sleeper.poll() is None:
+                sleeper.kill()
+                sleeper.wait(timeout=1)
+
+    def test_try_exception_is_not_masked_by_finally_sweep_failure(self):
+        log_path = self.root / "masked.log"
+        with (
+            patch.object(shared, "_ps", return_value=None),
+            shared.RunLog(log_path) as log,
+        ):
+            self.log = log
+            with self.assertRaisesRegex(shared.Cancelled, "已取消"):
+                self.step("import time; time.sleep(10)", cancel=lambda: True)
+        self.assertIn("无法检查构建残留进程", log_path.read_text())
+
+    def test_eperm_fault_injection_still_enforces_surviving_member_invariant(self):
+        log_path = self.root / "eperm-diag.log"
+        with (
+            patch.object(shared, "signal_process_group", return_value="eperm"),
+            shared.RunLog(log_path) as log,
+        ):
+            self.log = log
+            code, _ = self.step("print('ok')")
+        self.assertEqual(code, 0)
+        text = log_path.read_text()
+        self.assertIn("ok", text)
+        self.assertIn("EPERM", text)
+
+        with (
+            patch.object(shared, "signal_process_group", return_value="eperm"),
+            patch.object(shared, "session_members", return_value=[999999]),
+            patch.object(shared, "end_processes", return_value=[999999]),
+            self.assertRaisesRegex(shared.PreviewError, "构建残留进程未退出"),
+        ):
+            self.log = io.BytesIO()
+            self.step("pass")
+
+    def test_real_sandbox_four_process_models_exit_cleanly(self):
+        self._require_real_sandbox()
+        cases = (
+            ("fast-exit", "print('fast')"),
+            (
+                "fast-grandchild",
+                "import subprocess, sys; "
+                "p = subprocess.Popen([sys.executable, '-IS', '-c', 'pass'], "
+                "stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL); "
+                "p.wait(); print('gc-done')",
+            ),
+            (
+                "sigterm-ignoring-grandchild",
+                "import os, signal, subprocess, sys; "
+                "p = subprocess.Popen([sys.executable, '-IS', '-c', "
+                "'import signal, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); time.sleep(10)'], "
+                "stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL); "
+                "print(p.pid)",
+            ),
+            (
+                "new-pgrp-grandchild",
+                "import subprocess; "
+                "p = subprocess.Popen(['/bin/sleep', '10'], process_group=0, "
+                "stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL); "
+                "print(p.pid)",
+            ),
+        )
+        for name, script in cases:
+            with self.subTest(case=name):
+                log_path = self.root / f"model-{name}.log"
+                with shared.RunLog(log_path) as log:
+                    code, leader = shared.run_logged(
+                        [sys.executable, "-IS", "-c", script],
+                        cwd=self.root,
+                        env={"HOME": str(self.root), "PATH": "/usr/bin:/bin"},
+                        profile="(version 1)(allow default)",
+                        log=log,
+                        timeout=5,
+                        cancel=lambda: False,
+                    )
+                self.assertEqual(code, 0)
+                self.assertEqual(shared.session_members(leader), [])
+                if name in ("sigterm-ignoring-grandchild", "new-pgrp-grandchild"):
+                    pid = int(log_path.read_text().strip())
+                    self.assertFalse(shared.pid_exists(pid))
 
 
 class PreviewTest(unittest.TestCase):

@@ -17,6 +17,108 @@ import tempfile
 from PIL import Image
 
 
+_RELEASE_SANDBOX_PROBE = """\
+import os, sys, tempfile
+from pathlib import Path
+from bugpilot.previews import shared
+
+child = '''
+import os, time
+r, w = os.pipe()
+m = os.fork()
+if m == 0:
+    os.close(r)
+    devnull = os.open(os.devnull, os.O_RDWR)
+    os.dup2(devnull, 1)
+    os.dup2(devnull, 2)
+    os.close(devnull)
+    g = os.fork()
+    if g == 0:
+        os.close(w)
+        os._exit(0)
+    os.setpgid(0, 0)
+    os.waitid(os.P_PID, g, os.WEXITED | os.WNOWAIT)
+    os.write(w, b"1")
+    os.close(w)
+    time.sleep(2)
+    os._exit(0)
+os.close(w)
+os.read(r, 1)
+os.close(r)
+os._exit(0)
+'''
+
+profile = "(version 1)(allow default)"
+with tempfile.TemporaryDirectory(prefix="bp-release-probe-") as tmp:
+    probe_dir = Path(tmp).resolve()
+    with shared.RunLog(probe_dir / "path_a.log") as log:
+        rc, leader = shared.run_logged(
+            [sys.executable, "-S", "-c", child],
+            cwd=probe_dir,
+            env={"PATH": "/usr/bin:/bin", "LANG": "en_US.UTF-8"},
+            profile=profile,
+            log=log,
+            timeout=5,
+            cancel=lambda: False,
+        )
+    assert rc == 0, f"Path A sandbox probe exited {rc}"
+    assert shared.session_members(leader) == [], "escaped session member survived"
+
+    qr_out = probe_dir / "placeholder.png"
+    placeholder_src = Path(shared.__file__).with_name("placeholder_qr.py").read_text(
+        encoding="utf-8"
+    )
+    with shared.RunLog(probe_dir / "placeholder.log") as log:
+        rc, _leader = shared.run_logged(
+            [sys.executable, "-I", "-c", placeholder_src, str(qr_out)],
+            cwd=probe_dir,
+            env={"PATH": "/usr/bin:/bin", "LANG": "en_US.UTF-8"},
+            profile=profile,
+            log=log,
+            timeout=15,
+            cancel=lambda: False,
+        )
+    assert rc == 0, f"placeholder QR sandbox probe exited {rc}"
+    raw = shared.read_regular(qr_out, shared.QR_BYTES)
+    png = shared.qr_png(raw)
+    assert png.startswith(b"\\x89PNG\\r\\n\\x1a\\n"), "invalid placeholder QR PNG"
+"""
+
+
+def verify_sandbox_probe(release: Path, data: Path, env: dict, cwd: Path):
+    precheck = subprocess.run(
+        ["/usr/bin/sandbox-exec", "-p", "(version 1)(allow default)", "/usr/bin/true"],
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        text=True,
+        timeout=5,
+        check=False,
+    )
+    if precheck.returncode != 0:
+        raise RuntimeError(
+            "release verification requires working macOS /usr/bin/sandbox-exec"
+        )
+    probe_env = env | {
+        "BUGPILOT_HOME": str(data),
+        "PYTHONPATH": str(release / "src"),
+        "PYTHONNOUSERSITE": "1",
+    }
+    result = subprocess.run(
+        [release / ".venv/bin/python", "-P", "-c", _RELEASE_SANDBOX_PROBE],
+        env=probe_env,
+        cwd=cwd,
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=False,
+    )
+    if result.returncode != 0:
+        raise RuntimeError(
+            f"release sandbox probe failed (exit {result.returncode}): "
+            f"{(result.stderr or result.stdout)[:300]}"
+        )
+
+
 def verify(archive: Path, directory: Path):
     with archive.open("rb") as stream:
         digest = hashlib.file_digest(stream, "sha256").hexdigest()
@@ -121,6 +223,8 @@ def verify(archive: Path, directory: Path):
                         "--no-auto-merge",
                     )
                 )
+        verify_sandbox_probe(data / "current", data, env, directory)
+        print(action, "sandbox-exec Path A & placeholder QR probe passed", flush=True)
 
     run("git", "init", "-qb", "main")
     (repo / "README.md").write_text("# Release smoke test\n")

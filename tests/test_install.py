@@ -2671,6 +2671,156 @@ class InstallerTests(unittest.TestCase):
         self.assertIn("重绑临时失败", err.getvalue())
         scan.assert_called_once_with(None, True)
 
+    def _stage_release(self, root, old, suffix, *, caddy_text="new"):
+        release = (
+            root / "versions" / f"{install.release_version(install.SOURCE)}-{suffix}"
+        )
+        shutil.copytree(old / ".install", release / ".install")
+        shutil.copytree(
+            install.SOURCE / "src/bugpilot",
+            release / "src/bugpilot",
+            ignore=shutil.ignore_patterns("__pycache__"),
+        )
+        (release / "scripts").mkdir()
+        shutil.copyfile(
+            install.SOURCE / "scripts/install.py", release / "scripts/install.py"
+        )
+        (release / ".venv/bin").mkdir(parents=True)
+        install.atomic_write(
+            release / ".venv/bin/python",
+            f'#!/bin/sh\nexec {shlex.quote(sys.executable)} "$@"\n'.encode(),
+            0o700,
+        )
+        (release / "Caddyfile").write_text(caddy_text)
+        return release
+
+    def test_rollback_switches_back_on_same_schema_and_updates_db_release(self):
+        root, old, v1, conn, args = self.legacy_upgrade(services=True)
+        wrapper = args[4]["bugpilot"]
+        agents = args[6]
+        with (
+            patch.object(install, "wait_for_services"),
+            patch.object(install, "probe_upgrade_sandbox", return_value=True),
+        ):
+            install.activate(*args)
+        self.assertEqual(install.current_release(root), v1)
+
+        # Perform a second same-schema upgrade (v1 -> v2), then roll back to v1.
+        v2 = self._stage_release(root, v1, "same2", caddy_text="v2-caddy")
+        targets = {"bugpilot": wrapper}
+        with (
+            patch.object(install, "wait_for_services"),
+            patch.object(install, "probe_upgrade_sandbox", return_value=True),
+        ):
+            install.activate(
+                root,
+                v1,
+                v2,
+                {"bugpilot": wrapper.read_bytes()},
+                targets,
+                install.owned_files(v1, targets),
+                agents,
+                list(install.LABELS),
+                None,
+            )
+        self.assertEqual(install.current_release(root), v2)
+        with (
+            patch.object(install, "wait_for_services") as wait,
+            redirect_stdout(StringIO()),
+        ):
+            rolled = install.rollback(root, targets, agents, services=True)
+        self.assertEqual(rolled, v1)
+        self.assertEqual(install.current_release(root), v1)
+        self.assertEqual(
+            conn.execute(
+                "SELECT value FROM settings WHERE key='db_release'"
+            ).fetchone()[0],
+            v1.name,
+        )
+        self.assertEqual(
+            conn.execute("SELECT id,number FROM runs").fetchall(), [(7, 1)]
+        )
+        self.assertEqual((root / install.CADDYFILE).read_text(), "new")
+        self.assertEqual(wait.call_args.kwargs["expected_release"], v1.name)
+
+    def test_rollback_rejects_cross_schema_upgrade_without_modifying_state(self):
+        root, old, v1, conn, args = self.legacy_upgrade(services=True)
+        targets = args[4]
+        agents = args[6]
+        with (
+            patch.object(install, "wait_for_services"),
+            patch.object(install, "probe_upgrade_sandbox", return_value=True),
+        ):
+            install.activate(*args)
+        self.assertEqual(install.current_release(root), v1)
+        agents.stop.reset_mock()
+        agents.start.reset_mock()
+        with self.assertRaisesRegex(install.InstallError, "离线恢复指引"):
+            install.rollback(root, targets, agents, services=True)
+        agents.stop.assert_not_called()
+        agents.start.assert_not_called()
+        self.assertEqual(install.current_release(root), v1)
+        self.assertEqual(
+            conn.execute(
+                "SELECT value FROM settings WHERE key='db_release'"
+            ).fetchone()[0],
+            v1.name,
+        )
+
+    def test_upgrade_sandbox_probe_skips_when_unavailable_and_rolls_back_on_failure(
+        self,
+    ):
+        root, old, release, conn, args = self.legacy_upgrade(services=True)
+        # Nested sandbox / unavailable sandbox-exec skips cleanly without rolling back.
+        out = StringIO()
+        with (
+            patch.object(install, "sandbox_exec_usable", return_value=False),
+            redirect_stdout(out),
+        ):
+            self.assertFalse(install.probe_upgrade_sandbox(root, release))
+        self.assertIn("已跳过", out.getvalue())
+
+        # Preview copy skips cleanly without touching sandbox-exec.
+        with patch.dict(os.environ, {"BUGPILOT_PREVIEW_ID": "42"}):
+            self.assertFalse(install.probe_upgrade_sandbox(root, release))
+
+        # Probe failure during activate() triggers automatic rollback to `old`.
+        with (
+            patch.object(install, "wait_for_services"),
+            patch.object(
+                install,
+                "probe_upgrade_sandbox",
+                side_effect=install.InstallError("沙箱清扫探针失败"),
+            ),
+            self.assertRaisesRegex(install.InstallError, "沙箱清扫探针失败"),
+        ):
+            install.activate(*args)
+        self.assertEqual(install.current_release(root), old)
+        self.assertFalse((root / ".upgrade.json").exists())
+        self.assertEqual(conn.execute("PRAGMA user_version").fetchone()[0], 0)
+
+    def test_doctor_sandbox_sweep_probe_skips_in_nested_sandbox_and_passes_on_host(
+        self,
+    ):
+        from bugpilot.cli import diagnostics
+
+        nested = subprocess.CompletedProcess(
+            args=["/usr/bin/sandbox-exec"], returncode=71, stdout="", stderr="denied"
+        )
+        with (
+            patch.object(diagnostics.sys, "platform", "darwin"),
+            patch.object(diagnostics.os, "access", return_value=True),
+            patch.object(diagnostics.subprocess, "run", return_value=nested),
+        ):
+            skipped = diagnostics.probe_sandbox_sweep()
+        self.assertEqual(skipped["status"], "skipped")
+        self.assertTrue(skipped["ok"])
+
+        if sys.platform == "darwin" and install.sandbox_exec_usable():
+            passed = diagnostics.probe_sandbox_sweep()
+            self.assertEqual(passed["status"], "passed")
+            self.assertTrue(passed["ok"])
+
 
 if __name__ == "__main__":
     unittest.main()

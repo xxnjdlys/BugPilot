@@ -669,6 +669,14 @@ class PiAgentTest(unittest.TestCase):
         self.assertIn("3 秒", result.detail)
         self.assert_no_leftover("sleep 987.655")
 
+    def test_invoke_handles_eperm_during_process_group_sweep(self):
+        with patch(
+            "bugpilot.previews.shared.signal_process_group", return_value="eperm"
+        ):
+            result = self.invoke("report")
+        self.assertEqual(result.error, "")
+        self.assertEqual(result.report, REPORT)
+
     def test_broken_extension_is_a_crash_with_the_exit_code(self):
         with patch.object(pi_agent, "GUARD", self.home / "missing-guard.ts"):
             result = self.invoke("report")

@@ -75,6 +75,7 @@ _L2_FOUNDATION_FILES = frozenset(
         "src/bugpilot/isolation.py",
         "src/bugpilot/host.py",
         "src/bugpilot/repair.py",
+        "src/bugpilot/runlog.py",
         "src/bugpilot/previews/shared.py",
         "src/bugpilot/previews/placeholder_qr.py",
         "requirements.txt",
@@ -278,23 +279,37 @@ def _kill_group(proc: subprocess.Popen) -> bool:
     try:
         os.killpg(proc.pid, signal.SIGKILL)
         killed = True
-    except ProcessLookupError:
-        pass
+    except (ProcessLookupError, PermissionError):
+        if proc.poll() is None:
+            try:
+                proc.kill()
+                killed = True
+            except ProcessLookupError:
+                pass
     proc.wait(timeout=3)
     # A job can start another process group without leaving our session. Use
     # getsid rather than ps's session column, which is unreliable on macOS.
     if sys.platform == "linux":
         pids = [p for p in os.listdir("/proc") if p.isdecimal()]
     else:
-        pids = subprocess.check_output(
-            ["/bin/ps", "-U", str(os.getuid()), "-o", "pid="], timeout=3
-        ).split()
+        ps_out = subprocess.check_output(
+            ["/bin/ps", "-U", str(os.getuid()), "-o", "pid=,stat="],
+            text=True,
+            timeout=3,
+        )
+        pids = [
+            parts[0]
+            for line in ps_out.splitlines()
+            if len(parts := line.split()) >= 2
+            and parts[0].isdecimal()
+            and not parts[1].startswith("Z")
+        ]
     for pid in map(int, pids):
         try:
             if os.getsid(pid) == proc.pid:
                 os.kill(pid, signal.SIGKILL)
                 killed = True
-        except ProcessLookupError:
+        except (ProcessLookupError, PermissionError):
             continue
     return killed
 

@@ -8,6 +8,7 @@ WeChat and no model quota is used."""
 import atexit
 import base64
 import contextlib
+import errno
 import fcntl
 import io
 import json
@@ -4626,6 +4627,114 @@ class BoundaryTest(WechatCase):
         self.assertEqual(str(raised.exception), "二维码不是尺寸合规的静态图片")
         self.assertEqual(
             shared.qr_png(self.image("PNG", width=2048))[:8], b"\x89PNG\r\n\x1a\n"
+        )
+
+    def test_unexpected_permission_error_writes_scrubbed_diagnostic_without_leaking_key(
+        self,
+    ):
+        self.enable()
+        self.start()
+        run_id = self.queued()
+        secret_body = self.key.read_text().strip().splitlines()[1]
+        leaked = (
+            f"denied {wechat.key_path(PID, APPID)} under {Path.home()} "
+            f"-----BEGIN PRIVATE KEY-----\n{secret_body}\n-----END PRIVATE KEY-----"
+        )
+        with patch.object(
+            Executor,
+            "_pipeline",
+            side_effect=PermissionError(errno.EPERM, leaked),
+        ):
+            self.assertEqual(wechat.run(), 0)
+        run, _ = self.state(run_id)
+        self.assertEqual(run["result"], "failed")
+        self.assertEqual(
+            run["error"], "本机执行异常（PermissionError），请查看 bugpilot log"
+        )
+        text = self.log(run_id)
+        self.assertIn("== 异常诊断", text)
+        self.assertIn("PermissionError", text)
+        self.assertIn("EPERM", text)
+        self.assertIn("bugpilot/previews/wechat.py", text)
+        self.assertNotIn(secret_body, text)
+        self.assertNotIn("PRIVATE KEY", text)
+        self.assertNotIn(str(wechat._keys()), text)
+        self.assertNotIn(str(Path.home()), text)
+
+    def test_prepare_run_failure_does_not_strand_building_run_and_logs_diagnostic(self):
+        self.enable()
+        self.start()
+        run_id = self.queued()
+        with patch.object(
+            shared,
+            "prepare_run",
+            side_effect=PermissionError(errno.EPERM, "cannot mkdir"),
+        ):
+            self.assertEqual(wechat.run(), 0)
+        run, _ = self.state(run_id)
+        self.assertEqual(run["result"], "failed")
+        self.assertEqual(
+            run["error"], "本机执行异常（PermissionError），请查看 bugpilot log"
+        )
+        text = self.log(run_id)
+        self.assertIn("== 异常诊断", text)
+        self.assertIn("PermissionError", text)
+        self.assertIn("EPERM", text)
+
+    def test_refresh_catches_isolation_and_subprocess_errors_and_logs_diagnostic(self):
+        self.enable()
+        run_id = self.ready()
+        before_qr = wechat.read_qr(PID, run_id)
+        for exc, expected_name in (
+            (isolation.IsolationError("sandbox denied"), "IsolationError"),
+            (subprocess.SubprocessError("pipe broken"), "SubprocessError"),
+        ):
+            with self.subTest(exc=expected_name):
+                self.backdate(run_id)
+                requested = self.client.post(
+                    self.transition,
+                    json={"action": "refresh_qr", "expected_run_id": run_id},
+                )
+                self.assertEqual(requested.status_code, 200, requested.text)
+                with patch.object(shared, "run_logged", side_effect=exc):
+                    self.assertEqual(wechat.run(), 0)
+                run, detail = self.state(run_id)
+                self.assertEqual(run["result"], "ready")
+                self.assertEqual(detail["qr_refreshing"], 0)
+                self.assertIn(expected_name, detail["qr_error"])
+                self.assertEqual(wechat.read_qr(PID, run_id), before_qr)
+                text = self.log(run_id)
+                self.assertIn("== 异常诊断", text)
+                self.assertIn(expected_name, text)
+
+    def test_run_log_write_diagnostic_appends_on_same_fd_after_truncation_limit(self):
+        path = self.root / "truncated-diag.log"
+        secret_body = self.key.read_text().strip().splitlines()[1]
+        with shared.RunLog(path, wechat._keys(), limit=2000) as log:
+            for _ in range(100):
+                log.write(b"x" * 99 + b"\n")
+            self.assertTrue(log.truncated)
+            self.assertIsNotNone(log.handle)
+            log.write(b"SHOULD_BE_DROPPED\n")
+            log.write_diagnostic(
+                f"== 异常诊断 [code] ==\n类型: PermissionError (errno=1 EPERM)\n"
+                f"路径: {wechat.key_path(PID, APPID)} {Path.home()}\n"
+                f"-----BEGIN PRIVATE KEY-----\n{secret_body}\n-----END PRIVATE KEY-----\n"
+            )
+            # Budget is capped at DIAG_LIMIT so runaway diagnostics stay bounded.
+            log.write_diagnostic("D" * (shared.DIAG_LIMIT * 2))
+        data = path.read_bytes()
+        text = data.decode("utf-8", "replace")
+        self.assertIn(shared.LOG_TRUNCATED.decode(), text)
+        self.assertNotIn("SHOULD_BE_DROPPED", text)
+        self.assertIn("== 异常诊断 [code] ==", text)
+        self.assertIn("PermissionError (errno=1 EPERM)", text)
+        self.assertNotIn(secret_body, text)
+        self.assertNotIn("PRIVATE KEY", text)
+        self.assertNotIn(str(wechat._keys()), text)
+        self.assertNotIn(str(Path.home()), text)
+        self.assertLessEqual(
+            len(data), 2000 + len(shared.LOG_TRUNCATED) + shared.DIAG_LIMIT
         )
 
 

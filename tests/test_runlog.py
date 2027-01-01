@@ -233,6 +233,38 @@ class CommandTest(unittest.TestCase):
             self.assertEqual(runlog._pick(conn, None, False)["id"], 4)
             self.assertEqual(runlog._pick(conn, 1, True)["id"], 1)
 
+    def test_failed_preview_run_displays_error_line_after_log_content(self):
+        with db.connect(write=True) as conn:
+            conn.execute(
+                "INSERT INTO runs(id,project_id,number,stage,result,started_at,"
+                "heartbeat,branch,error) VALUES(182,'P0001',7,'wechat','failed',"
+                "'2026-12-31T10:00:00+00:00',1,'bugpilot/bug-P0001-1',"
+                "'本机执行异常（PermissionError），请查看 bugpilot log')"
+            )
+        log = self.home / "logs/wechat/run-182.log"
+        log.parent.mkdir(mode=0o700, parents=True)
+        log.write_text("Qrcode image saved\n", encoding="utf-8")
+        code, output = self.cli("182")
+        self.assertEqual(code, 0)
+        self.assertIn("Qrcode image saved", output)
+        self.assertIn(
+            "失败原因: 本机执行异常（PermissionError），请查看 bugpilot log", output
+        )
+
+    def test_failed_run_without_log_file_still_displays_sanitized_error_reason(self):
+        with db.connect(write=True) as conn:
+            conn.execute(
+                "INSERT INTO runs(id,project_id,number,stage,result,started_at,"
+                "heartbeat,branch,error) VALUES(183,'P0001',7,'wechat','failed',"
+                "'2026-12-31T10:05:00+00:00',1,'bugpilot/bug-P0001-1',"
+                "'执行失败 token=super-secret-value')"
+            )
+        code, output = self.cli("183")
+        self.assertEqual(code, 0)
+        self.assertIn("还没有日志文件", output)
+        self.assertIn("失败原因: ", output)
+        self.assertNotIn("super-secret-value", output)
+
 
 if __name__ == "__main__":
     unittest.main()

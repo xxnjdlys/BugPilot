@@ -1808,9 +1808,8 @@ class Executor(shared.BuildExecutor):
 
     def _step(self, name, argv, cwd, env, profile, log, timeout: float) -> None:
         log.write(f"\n== {name} ==\n".encode())
-        leader = 0
         try:
-            code, leader = shared.run_logged(
+            code, _ = shared.run_logged(
                 argv,
                 cwd=cwd,
                 env=env,
@@ -1825,12 +1824,8 @@ class Executor(shared.BuildExecutor):
             raise Cancelled(f"{name}{exc}") from None
         finally:
             _guard.update(self.run_id, 0)
-            if leader:
-                shared.end_processes(shared.session_members(leader), grace=2)
             if self.run_path is not None:
                 _cleanup_daemons(self.run_path, grace=2)
-        if leader and shared.end_processes(shared.session_members(leader), grace=1):
-            raise PreviewError("构建残留进程未退出")
         if code:
             raise StepFailed(f"{name}失败（exit {code}）")
 
@@ -1842,27 +1837,43 @@ class Executor(shared.BuildExecutor):
         self.run_id = run_id
         run = run_dir(row["project_id"], run_id)
         self.run_path = run
+        stage = "prepare"
         try:
-            shared.prepare_run(run)
-            with shared.RunLog(log_path(run_id)) as log:
-                log.write(
-                    f"== iOS 构建 #{run_id} · {ORIGIN_LABEL[row['origin']]} · "
-                    f"提交 {row['fix'][:8]} ==\n".encode()
-                )
-                try:
-                    self._pipeline(row, run, log)
-                except Cancelled as exc:
-                    self._fail(run_id, run, str(exc) or "已取消", cancelled=True)
-                except (
-                    PreviewError,
-                    repair.RepairError,
-                    isolation.IsolationError,
-                    OSError,
-                    sqlite3.Error,
-                    ValueError,
-                    subprocess.SubprocessError,
-                ) as exc:
-                    self._fail(run_id, run, _reason(exc))
+            try:
+                with shared.RunLog(log_path(run_id)) as log:
+                    log.write(
+                        f"== iOS 构建 #{run_id} · {ORIGIN_LABEL[row['origin']]} · "
+                        f"提交 {row['fix'][:8]} ==\n".encode()
+                    )
+                    try:
+                        shared.prepare_run(run)
+                        stage = "build"
+                        self._pipeline(row, run, log)
+                    except Cancelled as exc:
+                        shared.log_exception(log, stage=stage, exc=exc)
+                        self._fail(run_id, run, str(exc) or "已取消", cancelled=True)
+                    except (
+                        PreviewError,
+                        repair.RepairError,
+                        isolation.IsolationError,
+                        OSError,
+                        sqlite3.Error,
+                        ValueError,
+                        subprocess.SubprocessError,
+                    ) as exc:
+                        shared.log_exception(log, stage=stage, exc=exc)
+                        self._fail(run_id, run, _reason(exc))
+            except (
+                PreviewError,
+                repair.RepairError,
+                isolation.IsolationError,
+                OSError,
+                sqlite3.Error,
+                ValueError,
+                subprocess.SubprocessError,
+            ) as exc:
+                shared.write_stderr_diagnostic(stage="log_open", exc=exc)
+                self._fail(run_id, run, _reason(exc))
         finally:
             _cleanup_daemons(run, grace=1)
             self.run_path = None

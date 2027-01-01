@@ -1510,15 +1510,8 @@ def _run_step(
     if cancel():
         raise Cancelled("已取消")
     run_log.write(f"\n== {name} ==\n".encode())
-    leader = 0
-
-    def started(pid: int) -> None:
-        nonlocal leader
-        leader = pid
-        on_start(pid)
-
     try:
-        code, leader = shared.run_logged(
+        code, _ = shared.run_logged(
             argv,
             cwd=cwd,
             env=env,
@@ -1526,18 +1519,10 @@ def _run_step(
             log=run_log,
             timeout=timeout,
             cancel=cancel,
-            on_start=started,
+            on_start=on_start,
         )
     except Cancelled as exc:
-        if leader:
-            shared.end_processes(shared.session_members(leader), grace=3)
         raise Cancelled(f"{name}{exc}") from None
-    except BaseException:
-        if leader:
-            shared.end_processes(shared.session_members(leader), grace=3)
-        raise
-    if shared.end_processes(shared.session_members(leader), grace=3):
-        raise PreviewError("构建残留进程未退出")
     if code:
         raise PreviewError(f"{name}失败（exit {code}）")
 
@@ -1579,64 +1564,68 @@ def _build_legacy_vite(
         deny = shared.default_deny(repos)
         before = wechat._control_hashes(source)
         with shared.RunLog(log) as run_log:
-            run_log.write(
-                f"== 静态预览构建 · Node.js {version} · Vite {vite_version} ==\n".encode()
-            )
-            _run_step(
-                run_log,
-                "依赖安装",
-                [node, npm, "ci", "--offline", "--ignore-scripts"],
-                source,
-                wechat._env(node, home, tmp, cache),
-                shared.sandbox_profile(
-                    deny=deny,
-                    read=[source, home, tmp, runtime, cache],
-                    write=[source, home, tmp, cache],
-                    network="none",
-                ),
-                INSTALL_SECONDS,
-                cancel=cancel,
-                on_start=on_start,
-            )
-            if wechat._control_hashes(source) != before:
-                raise PreviewError(
-                    "安装阶段改写了 package.json、锁文件或构建配置，已停止"
+            try:
+                run_log.write(
+                    f"== 静态预览构建 · Node.js {version} · Vite {vite_version} ==\n".encode()
                 )
-            for name in (*_ENV_FILES, "dist"):
-                if os.path.lexists(source / name):
-                    raise PreviewError(f"安装阶段产生了不允许的 {name}")
-            vite = _vite_entry(source, vite_version)
-            if cancel():
-                raise Cancelled("已取消")
-            _run_step(
-                run_log,
-                "断网编译",
-                [node, str(vite), "build"],
-                source,
-                {
-                    **wechat._env(node, home, tmp, tmp / "npm-cache"),
-                    "npm_config_registry": "https://registry.invalid",
-                },
-                shared.sandbox_profile(
-                    deny=deny,
-                    read=[source, home, tmp, runtime],
-                    write=[source, home, tmp],
-                    network="none",
-                ),
-                BUILD_SECONDS,
-                cancel=cancel,
-                on_start=on_start,
-            )
-            if cancel():
-                raise Cancelled("已取消")
-            shared.private_dir(dist.parent)
-            staging = dist.parent / f".{dist.name}.{secrets.token_hex(6)}.tmp"
-            wechat._copy_tree(source / "dist", staging)
-            _require_index(staging)
-            if os.path.lexists(dist):
-                os.rmdir(dist)
-            os.replace(staging, dist)
-            staging = None
+                _run_step(
+                    run_log,
+                    "依赖安装",
+                    [node, npm, "ci", "--offline", "--ignore-scripts"],
+                    source,
+                    wechat._env(node, home, tmp, cache),
+                    shared.sandbox_profile(
+                        deny=deny,
+                        read=[source, home, tmp, runtime, cache],
+                        write=[source, home, tmp, cache],
+                        network="none",
+                    ),
+                    INSTALL_SECONDS,
+                    cancel=cancel,
+                    on_start=on_start,
+                )
+                if wechat._control_hashes(source) != before:
+                    raise PreviewError(
+                        "安装阶段改写了 package.json、锁文件或构建配置，已停止"
+                    )
+                for name in (*_ENV_FILES, "dist"):
+                    if os.path.lexists(source / name):
+                        raise PreviewError(f"安装阶段产生了不允许的 {name}")
+                vite = _vite_entry(source, vite_version)
+                if cancel():
+                    raise Cancelled("已取消")
+                _run_step(
+                    run_log,
+                    "断网编译",
+                    [node, str(vite), "build"],
+                    source,
+                    {
+                        **wechat._env(node, home, tmp, tmp / "npm-cache"),
+                        "npm_config_registry": "https://registry.invalid",
+                    },
+                    shared.sandbox_profile(
+                        deny=deny,
+                        read=[source, home, tmp, runtime],
+                        write=[source, home, tmp],
+                        network="none",
+                    ),
+                    BUILD_SECONDS,
+                    cancel=cancel,
+                    on_start=on_start,
+                )
+                if cancel():
+                    raise Cancelled("已取消")
+                shared.private_dir(dist.parent)
+                staging = dist.parent / f".{dist.name}.{secrets.token_hex(6)}.tmp"
+                wechat._copy_tree(source / "dist", staging)
+                _require_index(staging)
+                if os.path.lexists(dist):
+                    os.rmdir(dist)
+                os.replace(staging, dist)
+                staging = None
+            except Exception as exc:
+                shared.log_exception(run_log, stage="static_legacy", exc=exc)
+                raise
     finally:
         if staging is not None:
             _remove_tree(staging)
@@ -1699,28 +1688,32 @@ def build(
 
         if mode == "direct":
             with shared.RunLog(log) as run_log:
-                run_log.write(
-                    f"== 静态预览打包 · 模式 direct · 目录 {config['dir']} · 产物 {rel_dist} ==\n".encode()
-                )
-                origin = (
-                    project_dir
-                    if rel_dist == "."
-                    else project_dir.joinpath(*PurePosixPath(rel_dist).parts)
-                )
-                if not origin.is_dir() or origin.is_symlink():
-                    raise PreviewError(f"静态目录不存在或无效：{rel_dist}")
-                shared.private_dir(dist.parent)
-                staging = dist.parent / f".{dist.name}.{secrets.token_hex(6)}.tmp"
-                if rel_dist == ".":
-                    _copy_direct_tree(origin, staging, root_mode=True)
-                else:
-                    wechat._copy_tree(origin, staging)
-                _require_index(staging)
-                if os.path.lexists(dist):
-                    os.rmdir(dist)
-                os.replace(staging, dist)
-                staging = None
-                run_log.write("== 直接复制静态文件完成 ==\n".encode())
+                try:
+                    run_log.write(
+                        f"== 静态预览打包 · 模式 direct · 目录 {config['dir']} · 产物 {rel_dist} ==\n".encode()
+                    )
+                    origin = (
+                        project_dir
+                        if rel_dist == "."
+                        else project_dir.joinpath(*PurePosixPath(rel_dist).parts)
+                    )
+                    if not origin.is_dir() or origin.is_symlink():
+                        raise PreviewError(f"静态目录不存在或无效：{rel_dist}")
+                    shared.private_dir(dist.parent)
+                    staging = dist.parent / f".{dist.name}.{secrets.token_hex(6)}.tmp"
+                    if rel_dist == ".":
+                        _copy_direct_tree(origin, staging, root_mode=True)
+                    else:
+                        wechat._copy_tree(origin, staging)
+                    _require_index(staging)
+                    if os.path.lexists(dist):
+                        os.rmdir(dist)
+                    os.replace(staging, dist)
+                    staging = None
+                    run_log.write("== 直接复制静态文件完成 ==\n".encode())
+                except Exception as exc:
+                    shared.log_exception(run_log, stage="static_direct", exc=exc)
+                    raise
             return
 
         deny = shared.default_deny(repos)
@@ -1761,42 +1754,46 @@ def build(
                 header = f"== 静态预览构建 · 模式 script · {script_rel} ==\n"
 
             with shared.RunLog(log) as run_log:
-                run_log.write(header.encode())
-                if config.get("restore") and repo_source and git_home:
-                    restored_reads = shared.link_restored(
-                        repo_source,
-                        source,
-                        git_home,
-                        config["restore"],
+                try:
+                    run_log.write(header.encode())
+                    if config.get("restore") and repo_source and git_home:
+                        restored_reads = shared.link_restored(
+                            repo_source,
+                            source,
+                            git_home,
+                            config["restore"],
+                        )
+                        read_paths.extend(restored_reads)
+                    _run_step(
+                        run_log,
+                        f"执行脚本 {script_rel}",
+                        argv,
+                        project_dir,
+                        env,
+                        shared.sandbox_profile(
+                            deny=deny,
+                            read=read_paths,
+                            write=[source, home, tmp],
+                            network=config["build_network"],
+                        ),
+                        BUILD_SECONDS,
+                        cancel=cancel,
+                        on_start=on_start,
                     )
-                    read_paths.extend(restored_reads)
-                _run_step(
-                    run_log,
-                    f"执行脚本 {script_rel}",
-                    argv,
-                    project_dir,
-                    env,
-                    shared.sandbox_profile(
-                        deny=deny,
-                        read=read_paths,
-                        write=[source, home, tmp],
-                        network=config["build_network"],
-                    ),
-                    BUILD_SECONDS,
-                    cancel=cancel,
-                    on_start=on_start,
-                )
-                out_dir = project_dir.joinpath(*PurePosixPath(rel_dist).parts)
-                if not out_dir.is_dir() or out_dir.is_symlink():
-                    raise PreviewError(f"构建完成但未找到产物目录：{rel_dist}")
-                shared.private_dir(dist.parent)
-                staging = dist.parent / f".{dist.name}.{secrets.token_hex(6)}.tmp"
-                wechat._copy_tree(out_dir, staging)
-                _require_index(staging)
-                if os.path.lexists(dist):
-                    os.rmdir(dist)
-                os.replace(staging, dist)
-                staging = None
+                    out_dir = project_dir.joinpath(*PurePosixPath(rel_dist).parts)
+                    if not out_dir.is_dir() or out_dir.is_symlink():
+                        raise PreviewError(f"构建完成但未找到产物目录：{rel_dist}")
+                    shared.private_dir(dist.parent)
+                    staging = dist.parent / f".{dist.name}.{secrets.token_hex(6)}.tmp"
+                    wechat._copy_tree(out_dir, staging)
+                    _require_index(staging)
+                    if os.path.lexists(dist):
+                        os.rmdir(dist)
+                    os.replace(staging, dist)
+                    staging = None
+                except Exception as exc:
+                    shared.log_exception(run_log, stage="static_script", exc=exc)
+                    raise
             return
 
         # mode == "node"
@@ -1832,103 +1829,107 @@ def build(
         nm_scope = f"static-{pid or 'shared'}"
         nm_key = shared.node_modules_snapshot_key(version, before, extra=scope)
         with shared.RunLog(log) as run_log:
-            run_log.write(
-                f"== 静态预览构建 · Node.js {version} · npm run {script_name} · 产物 {rel_dist} ==\n".encode()
-            )
-            restored_nm = use_nm_cache and shared.restore_node_modules_snapshot(
-                nm_scope, nm_key, install_root / "node_modules", source
-            )
-            if restored_nm:
+            try:
                 run_log.write(
-                    "\n== 依赖安装 ==\n== 已通过 APFS 写时复制复用受管锁文件依赖快照 ==\n".encode()
+                    f"== 静态预览构建 · Node.js {version} · npm run {script_name} · 产物 {rel_dist} ==\n".encode()
                 )
-            else:
-                install_profile = shared.sandbox_profile(
-                    deny=deny,
-                    read=[source, home, tmp, runtime, cache],
-                    write=[source, home, tmp, cache],
-                    network=install_net,
-                )
-                attempts = 1 if install_net == "none" else INSTALL_ATTEMPTS
-                last_error: PreviewError | None = None
-                for attempt in range(1, attempts + 1):
-                    try:
-                        label = (
-                            "依赖安装"
-                            if attempt == 1
-                            else f"依赖安装（第 {attempt} 次重试）"
-                        )
-                        _run_step(
-                            run_log,
-                            label,
-                            install_argv,
-                            install_root,
-                            wechat._env(node, home, tmp, cache),
-                            install_profile,
-                            INSTALL_SECONDS,
-                            cancel=cancel,
-                            on_start=on_start,
-                        )
-                        last_error = None
-                        break
-                    except PreviewError as exc:
-                        last_error = exc
-                        if attempt == attempts:
-                            raise
-                if last_error is not None:
-                    raise last_error
-
-            if _node_control_hashes(source) != before:
-                raise PreviewError(
-                    "安装阶段改写了 package.json、锁文件或构建配置，已停止"
-                )
-            if use_nm_cache and not restored_nm:
-                shared.save_node_modules_snapshot(
+                restored_nm = use_nm_cache and shared.restore_node_modules_snapshot(
                     nm_scope, nm_key, install_root / "node_modules", source
                 )
+                if restored_nm:
+                    run_log.write(
+                        "\n== 依赖安装 ==\n== 已通过 APFS 写时复制复用受管锁文件依赖快照 ==\n".encode()
+                    )
+                else:
+                    install_profile = shared.sandbox_profile(
+                        deny=deny,
+                        read=[source, home, tmp, runtime, cache],
+                        write=[source, home, tmp, cache],
+                        network=install_net,
+                    )
+                    attempts = 1 if install_net == "none" else INSTALL_ATTEMPTS
+                    last_error: PreviewError | None = None
+                    for attempt in range(1, attempts + 1):
+                        try:
+                            label = (
+                                "依赖安装"
+                                if attempt == 1
+                                else f"依赖安装（第 {attempt} 次重试）"
+                            )
+                            _run_step(
+                                run_log,
+                                label,
+                                install_argv,
+                                install_root,
+                                wechat._env(node, home, tmp, cache),
+                                install_profile,
+                                INSTALL_SECONDS,
+                                cancel=cancel,
+                                on_start=on_start,
+                            )
+                            last_error = None
+                            break
+                        except PreviewError as exc:
+                            last_error = exc
+                            if attempt == attempts:
+                                raise
+                    if last_error is not None:
+                        raise last_error
 
-            build_reads = [source, home, tmp, runtime]
-            if config.get("restore") and repo_source and git_home:
-                restored_reads = shared.link_restored(
-                    repo_source,
-                    source,
-                    git_home,
-                    config["restore"],
+                if _node_control_hashes(source) != before:
+                    raise PreviewError(
+                        "安装阶段改写了 package.json、锁文件或构建配置，已停止"
+                    )
+                if use_nm_cache and not restored_nm:
+                    shared.save_node_modules_snapshot(
+                        nm_scope, nm_key, install_root / "node_modules", source
+                    )
+
+                build_reads = [source, home, tmp, runtime]
+                if config.get("restore") and repo_source and git_home:
+                    restored_reads = shared.link_restored(
+                        repo_source,
+                        source,
+                        git_home,
+                        config["restore"],
+                    )
+                    build_reads.extend(restored_reads)
+
+                build_env = wechat._env(node, home, tmp, tmp / "npm-cache")
+                if config["build_network"] == "none":
+                    build_env["npm_config_registry"] = "https://registry.invalid"
+                _run_step(
+                    run_log,
+                    f"编译构建（npm run {script_name}）",
+                    [*command, "run", script_name],
+                    project_dir,
+                    build_env,
+                    shared.sandbox_profile(
+                        deny=deny,
+                        read=build_reads,
+                        write=[source, home, tmp],
+                        network=config["build_network"],
+                    ),
+                    BUILD_SECONDS,
+                    cancel=cancel,
+                    on_start=on_start,
                 )
-                build_reads.extend(restored_reads)
-
-            build_env = wechat._env(node, home, tmp, tmp / "npm-cache")
-            if config["build_network"] == "none":
-                build_env["npm_config_registry"] = "https://registry.invalid"
-            _run_step(
-                run_log,
-                f"编译构建（npm run {script_name}）",
-                [*command, "run", script_name],
-                project_dir,
-                build_env,
-                shared.sandbox_profile(
-                    deny=deny,
-                    read=build_reads,
-                    write=[source, home, tmp],
-                    network=config["build_network"],
-                ),
-                BUILD_SECONDS,
-                cancel=cancel,
-                on_start=on_start,
-            )
-            if cancel():
-                raise Cancelled("已取消")
-            out_dir = project_dir.joinpath(*PurePosixPath(rel_dist).parts)
-            if not out_dir.is_dir() or out_dir.is_symlink():
-                raise PreviewError(f"构建完成但未找到产物目录：{rel_dist}")
-            shared.private_dir(dist.parent)
-            staging = dist.parent / f".{dist.name}.{secrets.token_hex(6)}.tmp"
-            wechat._copy_tree(out_dir, staging)
-            _require_index(staging)
-            if os.path.lexists(dist):
-                os.rmdir(dist)
-            os.replace(staging, dist)
-            staging = None
+                if cancel():
+                    raise Cancelled("已取消")
+                out_dir = project_dir.joinpath(*PurePosixPath(rel_dist).parts)
+                if not out_dir.is_dir() or out_dir.is_symlink():
+                    raise PreviewError(f"构建完成但未找到产物目录：{rel_dist}")
+                shared.private_dir(dist.parent)
+                staging = dist.parent / f".{dist.name}.{secrets.token_hex(6)}.tmp"
+                wechat._copy_tree(out_dir, staging)
+                _require_index(staging)
+                if os.path.lexists(dist):
+                    os.rmdir(dist)
+                os.replace(staging, dist)
+                staging = None
+            except Exception as exc:
+                shared.log_exception(run_log, stage="static_node", exc=exc)
+                raise
     except (PreviewError, Cancelled):
         raise
     except (

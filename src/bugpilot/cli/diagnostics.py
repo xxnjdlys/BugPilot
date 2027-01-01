@@ -10,6 +10,7 @@ import sqlite3
 import stat
 import subprocess
 import sys
+import tempfile
 from collections.abc import Callable
 from contextlib import contextmanager, nullcontext
 from pathlib import Path
@@ -23,6 +24,113 @@ _NODE_HINT = "Pi 优先使用受信任的 Node 24.20.0 及以上的 24 系版本
 
 # README 5.5: the tunnel job is scoped to the current login session.
 TUNNEL_START = 'launchctl submit -l local.bugpilot.tunnel -- "$HOME/.local/bin/bugpilot" site --connect'
+
+_SANDBOX_ALLOW_PROFILE = "(version 1)(allow default)"
+_SANDBOX_SWEEP_PROBE_SCRIPT = """
+import os, time
+r, w = os.pipe()
+m = os.fork()
+if m == 0:
+    os.close(r)
+    devnull = os.open(os.devnull, os.O_RDWR)
+    os.dup2(devnull, 1)
+    os.dup2(devnull, 2)
+    os.close(devnull)
+    g = os.fork()
+    if g == 0:
+        os.close(w)
+        os._exit(0)
+    os.setpgid(0, 0)
+    os.waitid(os.P_PID, g, os.WEXITED | os.WNOWAIT)
+    os.write(w, b"1")
+    os.close(w)
+    time.sleep(2)
+    os._exit(0)
+os.close(w)
+os.read(r, 1)
+os.close(r)
+os._exit(0)
+"""
+
+
+def probe_sandbox_sweep() -> dict[str, object]:
+    """Offline macOS Seatbelt process-group sweep probe (Path A, ~50ms).
+
+    Prechecks whether `/usr/bin/sandbox-exec` accepts `(version 1)(allow default)`;
+    when unavailable (non-Darwin, missing binary, or nested sandbox), marks skipped
+    instead of falsely failing `doctor`.
+    """
+    from .. import isolation
+    from ..previews import shared
+
+    if sys.platform != "darwin":
+        return {
+            "status": "skipped",
+            "ok": True,
+            "detail": "仅 macOS 支持 Seatbelt 沙箱清扫探针，已跳过",
+        }
+    if not os.access(isolation.SANDBOX, os.X_OK):
+        return {
+            "status": "skipped",
+            "ok": True,
+            "detail": "缺少 /usr/bin/sandbox-exec，已跳过离线清扫探针",
+        }
+    try:
+        precheck = subprocess.run(
+            [isolation.SANDBOX, "-p", _SANDBOX_ALLOW_PROFILE, "/usr/bin/true"],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return {
+            "status": "skipped",
+            "ok": True,
+            "detail": "当前环境无法运行 Seatbelt 预检，已跳过离线清扫探针",
+        }
+    if precheck.returncode != 0:
+        return {
+            "status": "skipped",
+            "ok": True,
+            "detail": "当前处于受限或嵌套沙箱环境，已跳过离线清扫探针",
+        }
+    try:
+        with tempfile.TemporaryDirectory(prefix="bp-sandbox-probe-") as tmp:
+            probe_dir = Path(tmp).resolve()
+            with shared.RunLog(probe_dir / "probe.log") as log:
+                rc, _leader = shared.run_logged(
+                    [sys.executable, "-S", "-c", _SANDBOX_SWEEP_PROBE_SCRIPT],
+                    cwd=probe_dir,
+                    env={"PATH": "/usr/bin:/bin", "LANG": "en_US.UTF-8"},
+                    profile=_SANDBOX_ALLOW_PROFILE,
+                    log=log,
+                    timeout=5,
+                    cancel=lambda: False,
+                )
+    except (
+        OSError,
+        subprocess.SubprocessError,
+        shared.PreviewError,
+        shared.Cancelled,
+    ) as exc:
+        return {
+            "status": "failed",
+            "ok": False,
+            "detail": f"Seatbelt 进程清扫探针异常（{type(exc).__name__}）",
+        }
+    if rc != 0:
+        return {
+            "status": "failed",
+            "ok": False,
+            "detail": f"Seatbelt 进程清扫探针异常退出（exit {rc}）",
+        }
+    return {
+        "status": "passed",
+        "ok": True,
+        "detail": "已通过（同组僵尸与同会话进程清扫正常）",
+    }
 
 
 def write_qr(info: Project):
@@ -661,6 +769,18 @@ def _doctor_plain(report):
             if pw.get("ready")
             else "未就绪（Web UI 自动化验证可选）",
         )
+    sweep = report.get("sandbox_sweep") or {}
+    if sweep:
+        sweep_status = sweep.get("status")
+        sweep_label = (
+            "通过"
+            if sweep_status == "passed"
+            else "跳过"
+            if sweep_status == "skipped"
+            else "失败"
+        )
+        detail = sweep.get("detail") or ""
+        print(f"Seatbelt 进程清扫：{sweep_label}" + (f"（{detail}）" if detail else ""))
     print("SQLite：", report["sqlite"]["quick_check"], report["sqlite"]["journal_mode"])
     _show_storage(report["storage"], UI(plain=True))
     external = report["external"]
@@ -778,6 +898,10 @@ def _doctor_report(
         if tool != "cloudflared":
             ok = ok and bool(found)
 
+    sandbox_sweep = probe_sandbox_sweep()
+    if not sandbox_sweep["ok"]:
+        ok = False
+
     stale = binding_stale()
     if stale:
         ok = False
@@ -845,6 +969,7 @@ def _doctor_report(
         "host": host_status.to_dict(),
         "agent": agent_payload,
         "tools": tools,
+        "sandbox_sweep": sandbox_sweep,
         "playwright": guides.probe_playwright(),
         "sqlite": {"quick_check": quick, "journal_mode": journal},
         "lan": {
@@ -1196,6 +1321,32 @@ def doctor(
                 "playwright",
                 ui.yellow("未就绪（Web UI 自动化验证可选）"),
                 status="warn",
+                label_width=12,
+            )
+    sweep = report.get("sandbox_sweep") or {}
+    if sweep:
+        sweep_status = sweep.get("status")
+        detail = str(sweep.get("detail") or "")
+        if sweep_status == "passed":
+            ui.kv(
+                "沙箱清扫",
+                ui.green(detail or "已通过"),
+                status="ok",
+                label_width=12,
+            )
+        elif sweep_status == "skipped":
+            ui.kv(
+                "沙箱清扫",
+                ui.yellow(detail or "已跳过"),
+                status="warn",
+                label_width=12,
+            )
+        else:
+            issues += 1
+            ui.kv(
+                "沙箱清扫",
+                ui.red(detail or "失败"),
+                status="err",
                 label_width=12,
             )
 

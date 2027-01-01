@@ -141,6 +141,55 @@ SYSTEM_PATH = (
 DEFAULT_LAN_PORT = 8443
 DEFAULT_API_PORT = 18761
 DEFAULT_EXTERNAL_PORT = 18762
+SANDBOX_EXEC = "/usr/bin/sandbox-exec"
+SANDBOX_ALLOW_PROFILE = "(version 1)(allow default)"
+_PREVIEW_MARKER = ".bugpilot-preview"
+_SANDBOX_SWEEP_PROBE_CODE = """\
+import os, sys, tempfile
+from pathlib import Path
+from bugpilot.previews import shared
+
+child = '''
+import os, time
+r, w = os.pipe()
+m = os.fork()
+if m == 0:
+    os.close(r)
+    devnull = os.open(os.devnull, os.O_RDWR)
+    os.dup2(devnull, 1)
+    os.dup2(devnull, 2)
+    os.close(devnull)
+    g = os.fork()
+    if g == 0:
+        os.close(w)
+        os._exit(0)
+    os.setpgid(0, 0)
+    os.waitid(os.P_PID, g, os.WEXITED | os.WNOWAIT)
+    os.write(w, b"1")
+    os.close(w)
+    time.sleep(2)
+    os._exit(0)
+os.close(w)
+os.read(r, 1)
+os.close(r)
+os._exit(0)
+'''
+
+with tempfile.TemporaryDirectory(prefix="bp-upgrade-probe-") as tmp:
+    probe_dir = Path(tmp).resolve()
+    with shared.RunLog(probe_dir / "probe.log") as log:
+        rc, _leader = shared.run_logged(
+            [sys.executable, "-S", "-c", child],
+            cwd=probe_dir,
+            env={"PATH": "/usr/bin:/bin", "LANG": "en_US.UTF-8"},
+            profile="(version 1)(allow default)",
+            log=log,
+            timeout=5,
+            cancel=lambda: False,
+        )
+    if rc != 0:
+        raise SystemExit(f"sandbox sweep probe exited {rc}")
+"""
 
 
 def trusted_developer_dir(path: Path) -> bool:
@@ -2044,6 +2093,356 @@ def recover_upgrade(root, targets, agents):
     )
 
 
+def sandbox_exec_usable():
+    """Return True when `/usr/bin/sandbox-exec` accepts a minimal allow-default profile."""
+    if sys.platform != "darwin" or not os.access(SANDBOX_EXEC, os.X_OK):
+        return False
+    try:
+        result = command(
+            [SANDBOX_EXEC, "-p", SANDBOX_ALLOW_PROFILE, "/usr/bin/true"],
+            timeout=5,
+        )
+    except InstallError:
+        return False
+    return result.returncode == 0
+
+
+def probe_upgrade_sandbox(root, release):
+    """Run a ~50ms Path A Seatbelt process-sweep probe on the newly installed release.
+
+    Skipped (never falsely rolling back) in preview copies or nested-sandbox environments
+    where `/usr/bin/sandbox-exec` precheck cannot run. Raises InstallError on failure
+    so `activate()` automatically rolls back to the previous release.
+    """
+    if os.environ.get("BUGPILOT_PREVIEW_ID") or present(root / _PREVIEW_MARKER):
+        return False
+    if not sandbox_exec_usable():
+        print(
+            "提示：当前环境不支持 Seatbelt sandbox-exec 预检（如嵌套沙箱），"
+            "已跳过升级后离线沙箱清扫探针（不触发回滚）。"
+        )
+        return False
+    python = root / "current/.venv/bin/python"
+    if not python.is_file() or not os.access(python, os.X_OK):
+        raise InstallError("升级后沙箱探针失败：未找到新版本 Python 解释器。")
+    env = {
+        **os.environ,
+        "BUGPILOT_HOME": str(root),
+        "PYTHONPATH": str(root / "current/src"),
+        "PYTHONNOUSERSITE": "1",
+    }
+    result = command(
+        [python, "-P", "-c", _SANDBOX_SWEEP_PROBE_CODE],
+        env=env,
+        cwd=release,
+        timeout=15,
+    )
+    if result.returncode != 0:
+        lines = (result.stderr or result.stdout or "").strip().splitlines()
+        summary = lines[-1][:200] if lines else f"exit {result.returncode}"
+        raise InstallError(
+            f"升级后 Seatbelt 离线沙箱清扫探针失败（{summary}），将自动回滚升级。"
+        )
+    return True
+
+
+def _offline_restore_guidance(root, current, previous, reason):
+    backup = root / "backups" / current.name / DATABASE
+    manifest = root / "backups" / current.name / "manifest.json"
+    return (
+        f"{reason}，已拒绝直接回滚切换。\n"
+        "离线恢复指引（切勿直接覆盖现库）：\n"
+        f"  1. 先运行 bugpilot stop 停止全部服务，并另行完整备份当前 {root / DATABASE}、attachments、certs 与配置。\n"
+        f"  2. 在隔离副本核对升级前快照 {backup} 与清单 {manifest} 的 SHA-256 摘要，并执行 PRAGMA integrity_check 与 PRAGMA foreign_key_check。\n"
+        f"  3. 用上一版本 {previous} 在隔离目录核验数据无误后，再按 docs/INSTALL.md 的离线恢复流程处理。"
+    )
+
+
+def _version_tuple(version_str):
+    if not isinstance(version_str, str) or not re.fullmatch(
+        r"[0-9]+\.[0-9]+\.[0-9]+", version_str
+    ):
+        raise InstallError(f"无法解析版本号：{version_str!r}")
+    return tuple(map(int, version_str.split(".")))
+
+
+def rollback(root, targets, agents, *, services=None, dry_run=False):
+    """Switch `current` back to the previous release recorded in backups/<current>/manifest.json.
+
+    Permits instant same-schema rollback when `previous` exists, schema matches, and
+    `previous >= db_min_version`. Rejects cross-schema downgrades with offline restore guidance.
+    """
+    current = current_release(root)
+    if not current:
+        raise InstallError("未找到当前已安装版本，无法执行回滚。")
+    installed_identity(root, current)
+
+    backups = root / "backups"
+    folder = backups / current.name
+    manifest_path = folder / "manifest.json"
+    if (
+        backups.is_symlink()
+        or folder.is_symlink()
+        or not folder.is_dir()
+        or folder.resolve() != root.resolve() / "backups" / current.name
+        or not present(manifest_path)
+    ):
+        raise InstallError(
+            f"未找到当前版本的升级备份清单（{manifest_path}），无法定位上一版本。"
+        )
+    try:
+        state = json.loads(regular_bytes(manifest_path))
+    except (ValueError, UnicodeDecodeError) as exc:
+        raise InstallError(f"升级清单格式无效：{manifest_path}") from exc
+    if not isinstance(state, dict):
+        raise InstallError(f"升级清单内容无效：{manifest_path}")
+    prev_name = state.get("previous")
+    if (
+        state.get("candidate") != current.name
+        or not isinstance(prev_name, str)
+        or not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+-[\w-]+", prev_name)
+        or prev_name == current.name
+    ):
+        raise InstallError("升级清单中的版本记录不匹配或无效，拒绝回滚。")
+
+    previous = root / "versions" / prev_name
+    if previous.is_symlink() or not previous.is_dir():
+        raise InstallError(f"无法回滚：上一版本目录不存在或无效（{previous}）。")
+    prev_version = installed_identity(root, previous)
+    prev_schema = release_constant(previous, "db.py", "SCHEMA_VERSION", legacy=True)
+
+    from_schema = state.get("from_schema")
+    to_schema = state.get("to_schema")
+    has_db = database_present(root)
+
+    def check_schema_compat(conn):
+        live_schema = database_identity(conn, current)
+        db_min_row = conn.execute(
+            "SELECT value FROM settings WHERE key='db_min_version'"
+        ).fetchone()
+        db_min = db_min_row[0] if db_min_row else ""
+        if (
+            prev_schema <= 0
+            or from_schema != to_schema
+            or live_schema != from_schema
+            or live_schema != prev_schema
+        ):
+            raise InstallError(
+                _offline_restore_guidance(
+                    root,
+                    current,
+                    previous,
+                    f"数据库 Schema 不兼容（当前库版本 {live_schema}，升级前 {from_schema}，目标版本 {prev_name} 要求 {prev_schema}）",
+                )
+            )
+        prev_min = release_constant(previous, "db.py", "SCHEMA_MIN_VERSION")
+        if not db_min or _version_tuple(prev_version) < _version_tuple(db_min):
+            raise InstallError(
+                _offline_restore_guidance(
+                    root,
+                    current,
+                    previous,
+                    f"目标版本 {prev_version} 低于数据库最低兼容版本 db_min_version={db_min or '未知'}",
+                )
+            )
+        if prev_min != db_min:
+            raise InstallError(
+                _offline_restore_guidance(
+                    root,
+                    current,
+                    previous,
+                    f"目标版本声明的最低兼容版本（{prev_min}）与当前数据库要求（{db_min}）不一致",
+                )
+            )
+
+    if has_db:
+        with closing(
+            sqlite3.connect((root / DATABASE).as_uri() + "?mode=ro", uri=True)
+        ) as conn:
+            check_schema_compat(conn)
+    else:
+        if (
+            prev_schema <= 0
+            or from_schema != to_schema
+            or (isinstance(from_schema, int) and from_schema != prev_schema)
+        ):
+            raise InstallError(
+                _offline_restore_guidance(
+                    root,
+                    current,
+                    previous,
+                    f"跨 Schema 升级（{from_schema} -> {to_schema}）不支持直接回滚",
+                )
+            )
+        min_ver = state.get("minimum_version")
+        if isinstance(min_ver, str) and min_ver:
+            if _version_tuple(prev_version) < _version_tuple(min_ver):
+                raise InstallError(
+                    _offline_restore_guidance(
+                        root,
+                        current,
+                        previous,
+                        f"目标版本 {prev_version} 低于升级清单最低兼容版本 {min_ver}",
+                    )
+                )
+
+    use_services = (agents is not None) if services is None else bool(services)
+    if state.get("services") is not None and bool(state["services"]) != use_services:
+        raise InstallError(
+            "回滚的服务模式与原安装方式不匹配，请确认是否需要加或去掉 --no-services。"
+        )
+    active_targets = targets if use_services else {"bugpilot": targets["bugpilot"]}
+    snapshots = owned_files(current, active_targets)
+    hashes = state.get("hashes") if isinstance(state.get("hashes"), dict) else {}
+    old_contents = {}
+    for key in active_targets:
+        template = previous / ".install" / key
+        if not present(template):
+            raise InstallError(f"上一版本缺少受管安装模板：{template}")
+        data = regular_bytes(template)
+        if key in hashes and hashlib.sha256(data).hexdigest() != hashes[key]:
+            raise InstallError(f"上一版本的安装模板校验失败：{key}")
+        old_contents[key] = data
+
+    caddy_digest = state.get("caddy")
+    if caddy_digest:
+        saved_caddy = folder / "Caddyfile"
+        if not present(saved_caddy) or checksum(saved_caddy) != caddy_digest:
+            raise InstallError("上一版本的 Caddy 配置备份校验失败。")
+        prev_caddy = regular_bytes(saved_caddy)
+    elif present(previous / "Caddyfile"):
+        prev_caddy = regular_bytes(previous / "Caddyfile")
+    else:
+        prev_caddy = None
+
+    if dry_run:
+        print(
+            f"Would rollback BugPilot from {current.name} to {previous.name} "
+            f"at {root} (DB schema {from_schema}, compatible)"
+        )
+        return previous
+
+    check_preview_jobs(root)
+    live = root / CADDYFILE
+    before_caddy = regular_bytes(live) if present(live) else None
+    loaded = agents.loaded(snapshots) if agents else []
+    stopped = []
+    started = []
+    changed = []
+    switched = False
+    configured = False
+    db_updated = False
+    conn = None
+
+    try:
+        if agents:
+            for label in reversed(loaded):
+                agents.stop(label)
+                stopped.append(label)
+        if has_db:
+            conn = sqlite3.connect((root / DATABASE).as_uri() + "?mode=rw", uri=True)
+            conn.execute("BEGIN IMMEDIATE")
+            verify_database(conn)
+            check_schema_compat(conn)
+        for key, content in old_contents.items():
+            mode = (
+                0o700
+                if key == "bugpilot" or key in SERVICE_WRAPPERS.values()
+                else 0o600
+            )
+            atomic_write(active_targets[key], content, mode)
+            changed.append(key)
+        if prev_caddy is not None:
+            atomic_write(live, prev_caddy)
+            configured = True
+        atomic_link(root / "current", previous.relative_to(root))
+        switched = True
+        if has_db and conn is not None:
+            conn.execute(
+                "INSERT OR REPLACE INTO settings(key, value) VALUES('db_release', ?)",
+                (previous.name,),
+            )
+            conn.commit()
+            db_updated = True
+            conn.close()
+            conn = None
+        if agents:
+            for label in LABELS:
+                agents.start(label)
+                started.append(label)
+            wait_for_services(
+                root / CADDY_CERT,
+                exported(previous, "BUGPILOT_LAN_IP") or None,
+                lan_port=int(
+                    exported(previous, "BUGPILOT_LAN_PORT") or DEFAULT_LAN_PORT
+                ),
+                api_port=int(
+                    exported(previous, "BUGPILOT_API_PORT") or DEFAULT_API_PORT
+                ),
+                external_port=int(
+                    exported(previous, "BUGPILOT_EXTERNAL_PORT")
+                    or DEFAULT_EXTERNAL_PORT
+                ),
+                expected_release=previous.name,
+            )
+    except (Exception, KeyboardInterrupt):
+        if conn is not None:
+            try:
+                conn.rollback()
+            finally:
+                conn.close()
+        errors = []
+
+        def undo(op, *op_args, **op_kwargs):
+            try:
+                op(*op_args, **op_kwargs)
+            except (Exception, KeyboardInterrupt):
+                errors.append(getattr(op, "__name__", "step"))
+
+        if agents:
+            for label in reversed(started):
+                undo(agents.stop, label)
+        if db_updated and has_db:
+
+            def restore_db_release():
+                with closing(
+                    sqlite3.connect((root / DATABASE).as_uri() + "?mode=rw", uri=True)
+                ) as restore_conn:
+                    restore_conn.execute("BEGIN IMMEDIATE")
+                    restore_conn.execute(
+                        "INSERT OR REPLACE INTO settings(key, value) VALUES('db_release', ?)",
+                        (current.name,),
+                    )
+                    restore_conn.commit()
+
+            undo(restore_db_release)
+        if switched:
+            undo(atomic_link, root / "current", current.relative_to(root))
+        if configured:
+            if before_caddy is None:
+                undo(live.unlink, missing_ok=True)
+            else:
+                undo(atomic_write, live, before_caddy)
+        for key in reversed(changed):
+            if key in snapshots:
+                undo(atomic_write, active_targets[key], *snapshots[key])
+            else:
+                undo(active_targets[key].unlink, missing_ok=True)
+        if agents and not errors:
+            for label in reversed(stopped):
+                undo(agents.start, label)
+        if errors:
+            print(
+                f"Automatic rollback recovery incomplete ({', '.join(errors)}); "
+                "inspect BugPilot's current link, services and logs.",
+                file=sys.stderr,
+            )
+        raise
+
+    print(f"已将 BugPilot 从 {current.name} 回滚至 {previous.name}，数据库保留现状。")
+    return previous
+
+
 def activate(
     root,
     previous,
@@ -2112,6 +2511,8 @@ def activate(
                 agents.start(label)
                 started.append(label)
             probe_services()
+            if previous:
+                probe_upgrade_sandbox(root, release)
         if guard:
             if checksum(root / "backups" / release.name / DATABASE) != digest:
                 raise InstallError("数据库备份校验失败。")
@@ -2195,6 +2596,7 @@ def main(argv=None):
         choices=(
             "install",
             "upgrade",
+            "rollback",
             "start",
             "restart",
             "rebind",
@@ -2306,6 +2708,26 @@ def main(argv=None):
                     "backups、current 和服务日志，勿覆盖数据库或手动切换版本。"
                 ) from exc
         print("本次仅处理上一次中断的升级，请核对当前版本和服务。")
+        return
+    if args.action == "rollback":
+        if not (root / ".installed-by-bugpilot").is_file():
+            raise InstallError(f"No managed installation at {root}.")
+        if args.dry_run:
+            rollback(
+                root,
+                targets,
+                None,
+                services=not args.no_services,
+                dry_run=True,
+            )
+            return
+        with installation_lock(root), idle_worker(root):
+            rollback(
+                root,
+                targets,
+                None if args.no_services else LaunchAgents(plists),
+                services=not args.no_services,
+            )
         return
     starting = args.action in ("start", "restart", "rebind")
     if starting or args.action in ("stop", "uninstall-services"):

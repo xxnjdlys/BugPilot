@@ -123,15 +123,7 @@ def _save(root: Path, **changes) -> dict:
 
 
 def _pid_exists(pid) -> bool:
-    if not isinstance(pid, int) or pid <= 0:
-        return False
-    try:
-        os.kill(pid, 0)
-        return True
-    except ProcessLookupError:
-        return False
-    except PermissionError:
-        return True
+    return shared.pid_exists(pid)
 
 
 def _command(pid: int) -> str:
@@ -1809,13 +1801,8 @@ class Supervisor:
         self.stopping = True
         for process in (self.child, self.app, self.caddy):
             if process and process.poll() is None:
-                try:
-                    os.killpg(process.pid, signal.SIGTERM)
-                except (OSError, ProcessLookupError):
-                    try:
-                        process.terminate()
-                    except OSError:
-                        pass
+                if shared.signal_process_group(process.pid, signal.SIGTERM) != "sent":
+                    shared.signal_pid(process.pid, signal.SIGTERM)
 
     def _command(self, argv, cwd, env, log, timeout=900):
         with log.open("ab") as out:
@@ -1832,8 +1819,14 @@ class Supervisor:
             try:
                 code = self.child.wait(timeout=timeout)
             except subprocess.TimeoutExpired:
-                os.killpg(self.child.pid, signal.SIGKILL)
-                self.child.wait()
+                shared.signal_process_group(self.child.pid, signal.SIGKILL)
+                shared.sweep_process_group(
+                    self.child,
+                    term_grace=0.5,
+                    sweep_grace=1.0,
+                    require_scan=False,
+                    suppress_errors=True,
+                )
                 raise PreviewError("预览构建超时")
             finally:
                 self.child = None
@@ -2340,16 +2333,31 @@ class Supervisor:
         finally:
             for process in (self.child, self.app, self.caddy):
                 if process and process.poll() is None:
-                    try:
-                        os.killpg(process.pid, signal.SIGTERM)
-                    except OSError:
-                        process.terminate()
+                    if (
+                        shared.signal_process_group(process.pid, signal.SIGTERM)
+                        != "sent"
+                    ):
+                        shared.signal_pid(process.pid, signal.SIGTERM)
             for process in (self.child, self.app, self.caddy):
                 if process:
                     try:
                         process.wait(timeout=10)
                     except subprocess.TimeoutExpired:
-                        process.kill()
+                        shared.sweep_process_group(
+                            process,
+                            term_grace=1.0,
+                            sweep_grace=1.0,
+                            require_scan=False,
+                            suppress_errors=True,
+                        )
+                    else:
+                        shared.sweep_process_group(
+                            process,
+                            term_grace=0.0,
+                            sweep_grace=1.0,
+                            require_scan=False,
+                            suppress_errors=True,
+                        )
             if result == "stopped":
                 _mark(self.req.run_id, "stopped")
             try:
@@ -2452,13 +2460,13 @@ def stop(*, expected_run_id: int | None = None) -> bool:
         if not alive and current.get("status") in {"starting", "ready"}:
             raise PreviewError("预览进程标识已变化，请人工核查")
         if alive:
-            os.killpg(pid, signal.SIGTERM)
+            shared.signal_process_group(pid, signal.SIGTERM)
             for _ in range(100):
                 if not _supervisor_alive(current):
                     break
                 time.sleep(0.1)
             if _supervisor_alive(current):
-                os.killpg(pid, signal.SIGKILL)
+                shared.signal_process_group(pid, signal.SIGKILL)
     latest = state()
     if (
         expected_run_id is not None
@@ -2473,10 +2481,8 @@ def stop(*, expected_run_id: int | None = None) -> bool:
             continue
         if str(_root()) not in _command(child):
             raise PreviewError(f"预览子进程 {child} 身份无法确认，请人工核查")
-        try:
-            os.killpg(child, signal.SIGTERM)
-        except OSError:
-            os.kill(child, signal.SIGTERM)
+        if shared.signal_process_group(child, signal.SIGTERM) != "sent":
+            shared.signal_pid(child, signal.SIGTERM)
     for _ in range(50):
         if not any(
             _pid_exists(current.get(key))
@@ -2486,8 +2492,9 @@ def stop(*, expected_run_id: int | None = None) -> bool:
         time.sleep(0.1)
     for key in ("child_pid", "app_pid", "caddy_pid"):
         child = current.get(key)
-        if _pid_exists(child):
-            os.kill(child, signal.SIGKILL)
+        if _pid_exists(child) and str(_root()) in _command(child):
+            if shared.signal_process_group(child, signal.SIGKILL) != "sent":
+                shared.signal_pid(child, signal.SIGKILL)
     parent = _parent()
     _private(parent)
     with (parent / "lock").open("a") as lock:

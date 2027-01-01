@@ -7,6 +7,7 @@ see and reach, and is not a hard boundary."""
 from collections.abc import Callable
 from contextlib import contextmanager
 from dataclasses import dataclass, field
+import errno
 import fcntl
 from functools import partial
 import hashlib
@@ -26,6 +27,7 @@ import tarfile
 import tempfile
 import threading
 import time
+import traceback
 import unicodedata
 from urllib.parse import urlparse
 
@@ -38,6 +40,7 @@ MARKER = ".bugpilot-preview"
 # The hidden subcommand that runs the WeChat executor; its name is part of the identity check.
 WORKER = "wechat-worker"
 LOG_LIMIT = 8 * 1024 * 1024
+DIAG_LIMIT = 4096
 LOG_TRUNCATED = "\n[日志超过 8 MiB，已停止写入]\n".encode()
 # Commands the build sandbox refuses outright: they reach other apps or the host itself.
 _HOST_TOOLS = (
@@ -471,13 +474,37 @@ def json_write(path: Path, value: dict) -> None:
 def pid_exists(pid) -> bool:
     if not isinstance(pid, int) or pid <= 0:
         return False
+    return signal_pid(pid, 0) in ("sent", "eperm")
+
+
+def signal_pid(pid: int, signum: int) -> str:
+    """Send `signum` to one PID; returns 'sent', 'missing' (ESRCH) or 'eperm' (EPERM)."""
+    if not isinstance(pid, int) or pid <= 0:
+        return "missing"
     try:
-        os.kill(pid, 0)
-        return True
+        os.kill(pid, signum)
+        return "sent"
     except ProcessLookupError:
-        return False
+        return "missing"
     except PermissionError:
-        return True
+        return "eperm"
+
+
+def signal_process_group(pgid: int, signum: int) -> str:
+    """Send `signum` to a process group; returns 'sent', 'missing' (ESRCH) or 'eperm' (EPERM).
+
+    On macOS (XNU), `killpg(pgid, sig)` returns EPERM when the process group still exists
+    in the kernel table but every remaining member is exiting/zombie (or un-signalable).
+    """
+    if not isinstance(pgid, int) or pgid <= 0:
+        return "missing"
+    try:
+        os.killpg(pgid, signum)
+        return "sent"
+    except ProcessLookupError:
+        return "missing"
+    except PermissionError:
+        return "eperm"
 
 
 def process_identity(pid) -> str:
@@ -517,19 +544,18 @@ def command_line(pid) -> str:
     return line if line.startswith(f"{os.getuid()} ") else ""
 
 
-def kill_group(process: subprocess.Popen, grace=5) -> None:
-    """End a process and everything it started; each build step runs in its own session."""
+def kill_group(process: subprocess.Popen, grace: float = 5) -> None:
+    """End a process and everything it started; each build step runs in its own session.
+
+    Always waits to reap `process` before returning, including when `killpg` reports
+    ESRCH/EPERM on an already-exiting or zombie leader.
+    """
     for signum, wait in ((signal.SIGTERM, grace), (signal.SIGKILL, grace)):
         if process.poll() is not None:
             return
-        try:
-            os.killpg(process.pid, signum)
-        except (OSError, ProcessLookupError):
-            try:
-                process.kill()
-            except OSError:
-                pass
-            return
+        outcome = signal_process_group(process.pid, signum)
+        if outcome != "sent":
+            signal_pid(process.pid, signal.SIGKILL)
         try:
             process.wait(timeout=wait)
             return
@@ -594,6 +620,13 @@ def _related(needle: bytes) -> list[int]:
     ]
 
 
+def _in_leader_session(pid: int, leader: int) -> bool:
+    try:
+        return os.getpgid(pid) == leader or os.getsid(pid) == leader
+    except OSError:
+        return False
+
+
 def _direct_child_zombie(pid: int) -> bool:
     if not (hasattr(os, "waitid") and hasattr(os, "WNOWAIT")):
         return False
@@ -605,27 +638,122 @@ def _direct_child_zombie(pid: int) -> bool:
         return False
 
 
-def end_processes(pids: list[int], grace=5) -> list[int]:
-    """Terminate then kill; returns the PIDs that are still alive afterwards."""
+def _reparented_zombie(pid: int) -> bool:
+    """Whether `pid` is a zombie already reparented to PID 1 (launchd/init)."""
+    try:
+        proc = subprocess.run(
+            ["/bin/ps", "-p", str(pid), "-o", "ppid=,stat="],
+            capture_output=True,
+            text=True,
+            env={"PATH": "/usr/bin:/bin", "LC_ALL": "C"},
+            timeout=2,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return False
+    parts = proc.stdout.strip().split()
+    return len(parts) >= 2 and parts[0] == "1" and parts[1].startswith("Z")
+
+
+def end_processes(
+    pids: list[int], grace: float = 5, *, leader: int | None = None
+) -> list[int]:
+    """Terminate then kill; returns the PIDs that are still alive afterwards.
+
+    When `leader` is provided, every signal and liveness check re-verifies that the PID
+    still belongs to `leader`'s process group or session, preventing PID-reuse mis-kills
+    and foreign-UID false positives.
+    """
     if not pids:
         return []
+
+    def alive(pid: int, *, check_reparented: bool = False) -> bool:
+        if leader is not None and not _in_leader_session(pid, leader):
+            return False
+        if not pid_exists(pid) or _direct_child_zombie(pid):
+            return False
+        if check_reparented and _reparented_zombie(pid):
+            return False
+        return True
+
     for signum in (signal.SIGTERM, signal.SIGKILL):
         for pid in pids:
-            try:
-                os.kill(pid, signum)
-            except (OSError, ProcessLookupError):
-                pass
+            if leader is not None and not _in_leader_session(pid, leader):
+                continue
+            signal_pid(pid, signum)
         deadline = time.monotonic() + grace
         while time.monotonic() < deadline:
-            pids = [
-                pid for pid in pids if pid_exists(pid) and not _direct_child_zombie(pid)
-            ]
+            pids = [pid for pid in pids if alive(pid)]
             if not pids:
                 return []
             remain = deadline - time.monotonic()
             if remain > 0:
                 time.sleep(min(0.02, remain))
-    return [pid for pid in pids if pid_exists(pid) and not _direct_child_zombie(pid)]
+    return [pid for pid in pids if alive(pid, check_reparented=True)]
+
+
+def _emit_diagnostic(log, text: str) -> None:
+    if log is None:
+        return
+    writer = getattr(log, "write_diagnostic", None)
+    if callable(writer):
+        writer(text)
+
+
+def sweep_process_group(
+    process: subprocess.Popen,
+    *,
+    term_grace: float = 5.0,
+    sweep_grace: float = 3.0,
+    require_scan: bool = True,
+    log=None,
+    suppress_errors: bool = False,
+) -> list[int]:
+    """Terminate `process`, sweep its private group and session, and reap the leader.
+
+    Handles macOS XNU `killpg(..., SIGKILL)` returning EPERM when only exiting/zombie
+    descendants remain in the group, while still enforcing session-wide verification via
+    `session_members()` + `end_processes(..., leader=process.pid)`.
+    """
+    if process.poll() is None:
+        kill_group(process, grace=term_grace)
+    # kill_group stops waiting when the leader exits. Sweep its private group even on
+    # success, including children that ignored the leader's SIGTERM.
+    saw_eperm = signal_process_group(process.pid, signal.SIGKILL) == "eperm"
+    if process.poll() is None:
+        try:
+            process.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            signal_pid(process.pid, signal.SIGKILL)
+            try:
+                process.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                pass
+    # A child can close its pipes and create another process group without leaving this
+    # session. A missing or EPERM leader group does not rule that out.
+    try:
+        members = session_members(process.pid, required=require_scan)
+    except PreviewError as exc:
+        if suppress_errors:
+            _emit_diagnostic(log, f"[诊断] 进程清扫检查受限：{exc}\n")
+            return []
+        raise
+    survivors = end_processes(members, grace=sweep_grace, leader=process.pid)
+    if saw_eperm and not survivors:
+        if signal_process_group(process.pid, 0) == "eperm":
+            _emit_diagnostic(
+                log,
+                f"[诊断] 进程组 {process.pid} 清扫时曾返回 EPERM 且结束瞬间仍存在不可信号化成员（同 UID 存活残留为 0）\n",
+            )
+    if survivors:
+        if suppress_errors:
+            _emit_diagnostic(
+                log,
+                f"[诊断] 异常退场后仍有残留进程未退出（共 {len(survivors)} 个）\n",
+            )
+            return survivors
+        raise PreviewError("构建残留进程未退出")
+    return []
 
 
 def fold(path: str) -> str:
@@ -878,10 +1006,9 @@ class Guard:
         and command line are verified first; the executor also re-checks every two seconds."""
         state = self.state()
         if self.running(run_id):
-            try:
-                os.kill(state["pid"], signal.SIGUSR1)
-            except (OSError, KeyError, TypeError):
-                pass
+            pid = state.get("pid")
+            if isinstance(pid, int):
+                signal_pid(pid, signal.SIGUSR1)
 
 
 def wake_executor(platform: str, worker: str) -> subprocess.Popen | None:
@@ -1141,6 +1268,9 @@ class RunLog:
         self.private = private
         self.limit = limit
         self.size = 0
+        self.truncated = False
+        self.diag_size = 0
+        self.diag_limit = DIAG_LIMIT
         self.buffer = b""
         self.in_key = False
         self.skip_line = False
@@ -1152,7 +1282,7 @@ class RunLog:
         if not chunk:
             return
         with self.lock:
-            if self.handle is None:
+            if self.handle is None or self.truncated:
                 return
             lines = (self.buffer + chunk).split(b"\n")
             self.buffer = lines.pop()
@@ -1162,7 +1292,7 @@ class RunLog:
                     self.skip_line = False
                 else:
                     self._emit(line + b"\n")
-                if self.handle is None:
+                if self.handle is None or self.truncated:
                     return
             if self.skip_line or len(self.buffer) > _LOG_LINE_LIMIT:
                 self._discard_line(self.buffer)
@@ -1191,13 +1321,40 @@ class RunLog:
         self._track_keys(data)
         if self.size + len(clean) >= self.limit:
             # The mark is always last: whatever is still buffered is dropped with the rest.
+            # Keep the pinned FD open so `write_diagnostic` can still append a bounded tail
+            # without reopening the path.
             clean = clean[: max(self.limit - self.size, 0)] + LOG_TRUNCATED
             self.buffer = b""
+            self.truncated = True
         self.size += len(clean)
         os.write(self.handle, clean)
-        if self.size >= self.limit:
-            os.close(self.handle)
-            self.handle = None
+
+    def write_diagnostic(self, text: str) -> None:
+        """Append scrubbed diagnostic lines using an independent 4 KiB budget on the same FD."""
+        if not text:
+            return
+        with self.lock:
+            if self.handle is None or self.diag_size >= self.diag_limit:
+                return
+            if self.buffer and not self.skip_line and not self.truncated:
+                tail, self.buffer = self.buffer, b""
+                self._emit(tail + b"\n")
+            scrubbed = scrub(text.encode("utf-8", "replace"), *self.private).decode(
+                "utf-8", "replace"
+            )
+            safe = "\n".join(runlog.safe_line(line) for line in scrubbed.splitlines())
+            payload = (safe + "\n").encode("utf-8", "replace")
+            remaining = self.diag_limit - self.diag_size
+            if len(payload) > remaining:
+                clipped = payload[: max(remaining - 1, 0)].decode("utf-8", "ignore")
+                payload = (clipped + "\n").encode("utf-8")[:remaining]
+            if not payload:
+                return
+            try:
+                os.write(self.handle, payload)
+                self.diag_size += len(payload)
+            except OSError:
+                pass
 
     def close(self) -> None:
         with self.lock:
@@ -1208,7 +1365,7 @@ class RunLog:
         if self.handle is None:
             return
         try:
-            if self.buffer and not self.skip_line:
+            if self.buffer and not self.skip_line and not self.truncated:
                 tail, self.buffer = self.buffer, b""
                 self._emit(tail)
         finally:
@@ -1221,6 +1378,72 @@ class RunLog:
 
     def __exit__(self, *exc):
         self.close()
+
+
+def _compact_frame_path(filename: str) -> str:
+    """Keep only `bugpilot/...` relative paths or stdlib basenames; never host absolute paths."""
+    normalized = filename.replace("\\", "/")
+    if "/bugpilot/" in normalized:
+        return "bugpilot/" + normalized.rsplit("/bugpilot/", 1)[1]
+    return Path(filename).name
+
+
+def format_exception_diagnostic(
+    *, stage: str, exc: BaseException, private: tuple[Path, ...] = ()
+) -> str:
+    """Format a credential-free diagnostic block (stage, type+errno, summary, compact frames)."""
+    if isinstance(exc, OSError) and exc.errno is not None:
+        code_name = errno.errorcode.get(exc.errno, "UNKNOWN")
+        head = f"{type(exc).__name__} (errno={exc.errno} {code_name})"
+    else:
+        head = type(exc).__name__
+    raw_summary = " ".join(str(exc).splitlines()).strip()
+    scrubbed = scrub(raw_summary.encode("utf-8", "replace"), *private).decode(
+        "utf-8", "replace"
+    )
+    summary = runlog.safe_line(scrubbed)[:512]
+    frames = traceback.extract_tb(exc.__traceback__)[-12:] if exc.__traceback__ else []
+    lines = [
+        f"\n== 异常诊断 [{stage}] ==",
+        f"类型: {head}",
+        f"摘要: {summary or '(空)'}",
+    ]
+    if frames:
+        lines.append("栈帧:")
+        for frame in frames:
+            lines.append(
+                f"  at {_compact_frame_path(frame.filename)}:{frame.lineno} in {frame.name}"
+            )
+    return "\n".join(lines) + "\n"
+
+
+def log_exception(log, *, stage: str, exc: BaseException) -> str:
+    """Write a scrubbed, credential-free exception diagnostic to `log` and return it."""
+    private = tuple(getattr(log, "private", ())) if log is not None else ()
+    text = format_exception_diagnostic(stage=stage, exc=exc, private=private)
+    _emit_diagnostic(log, text)
+    return text
+
+
+def write_stderr_diagnostic(
+    *, stage: str, exc: BaseException, private: tuple[Path, ...] = ()
+) -> None:
+    """Fallback single-line scrubbed diagnostic to stderr when RunLog itself cannot open."""
+    if isinstance(exc, OSError) and exc.errno is not None:
+        code_name = errno.errorcode.get(exc.errno, "UNKNOWN")
+        head = f"{type(exc).__name__} (errno={exc.errno} {code_name})"
+    else:
+        head = type(exc).__name__
+    raw_summary = " ".join(str(exc).splitlines()).strip()
+    scrubbed = scrub(raw_summary.encode("utf-8", "replace"), *private).decode(
+        "utf-8", "replace"
+    )
+    summary = runlog.safe_line(scrubbed)[:300]
+    try:
+        sys.stderr.write(f"[bugpilot-diag] stage={stage} {head}: {summary}\n")
+        sys.stderr.flush()
+    except OSError:
+        pass
 
 
 def run_logged(
@@ -1252,6 +1475,7 @@ def run_logged(
     )
     stream = process.stdout
     assert stream is not None
+    succeeded = False
     try:
         if on_start is not None:
             on_start(process.pid)
@@ -1312,24 +1536,20 @@ def run_logged(
                             process.stdin.close()
         if pending and not process.returncode:
             raise PreviewError("构建子进程未接收完整输入")
+        succeeded = True
         return process.returncode, process.pid
     finally:
         stream.close()
         if process.stdin is not None:
             process.stdin.close()
-        if process.poll() is None:
-            kill_group(process)
-        # kill_group stops waiting when the leader exits. Sweep its private group
-        # even on success, including children that ignored the leader's SIGTERM.
-        try:
-            os.killpg(process.pid, signal.SIGKILL)
-        except ProcessLookupError:
-            pass
-        process.wait(timeout=5)
-        # A child can close its pipes and create another process group without
-        # leaving this session. A missing leader group does not rule that out.
-        if end_processes(session_members(process.pid, required=True), grace=1):
-            raise PreviewError("构建残留进程未退出")
+        sweep_process_group(
+            process,
+            term_grace=5.0,
+            sweep_grace=3.0,
+            require_scan=True,
+            log=log,
+            suppress_errors=not succeeded,
+        )
 
 
 def read_regular(path: Path | str, limit: int, *, dir_fd: int | None = None) -> bytes:
