@@ -11,9 +11,11 @@ import os
 from pathlib import Path, PurePosixPath
 import re
 import shutil
+import signal
 import stat
 import subprocess
 import tempfile
+import threading
 import time
 from typing import Literal
 import unicodedata
@@ -1873,16 +1875,48 @@ def repair(
 
 
 _TASK_DIR_RE = re.compile(r"^bug-([A-Za-z0-9][A-Za-z0-9._-]{0,31})-(\d+)\Z")
+_ACTIVE_CLEAN_RUN_RESULTS = frozenset(
+    {"running", "queued", "building", "uploading", "starting", "waiting"}
+)
 
 
-def _dir_size_bytes(directory: Path) -> int:
+@dataclass(frozen=True)
+class CleanProgress:
+    """Structured progress event emitted during clean_worktrees plan/apply."""
+
+    phase: str
+    current: int = 0
+    total: int = 0
+    item: str = ""
+    bytes_done: int = 0
+    bytes_total: int = 0
+
+
+def _emit_clean_progress(
+    on_progress: Callable[[CleanProgress], None] | None,
+    event: CleanProgress,
+) -> None:
+    if on_progress is not None:
+        on_progress(event)
+
+
+def _dir_size_bytes(
+    directory: Path,
+    *,
+    on_update: Callable[[int], None] | None = None,
+    min_interval: float = 0.08,
+) -> int:
     total = 0
+    seen_inodes: set[tuple[int, int]] = set()
     stack = [directory]
+    entries_seen = 0
+    last_emit = time.monotonic()
     while stack:
         current = stack.pop()
         try:
             with os.scandir(current) as it:
                 for entry in it:
+                    entries_seen += 1
                     try:
                         st = entry.stat(follow_symlinks=False)
                     except OSError:
@@ -1890,22 +1924,26 @@ def _dir_size_bytes(directory: Path) -> int:
                     if stat.S_ISDIR(st.st_mode):
                         stack.append(Path(entry.path))
                     elif stat.S_ISREG(st.st_mode):
-                        total += st.st_size
+                        if st.st_ino and st.st_nlink > 1:
+                            inode_key = (st.st_dev, st.st_ino)
+                            if inode_key in seen_inodes:
+                                continue
+                            seen_inodes.add(inode_key)
+                        blocks = getattr(st, "st_blocks", None)
+                        total += (
+                            int(blocks) * 512 if blocks is not None else int(st.st_size)
+                        )
+                    if on_update is not None and (entries_seen & 0x3FF) == 0:
+                        now = time.monotonic()
+                        if now - last_emit >= min_interval:
+                            last_emit = now
+                            on_update(total)
         except OSError:
             continue
     return total
 
 
-def clean_worktrees(
-    *,
-    project_id: str | None = None,
-    include_branches: bool = False,
-    dry_run: bool = True,
-) -> dict[str, object]:
-    """Inspect or remove historical repair worktrees (and optionally merged branches)
-    belonging strictly to closed bugs (or removed projects) with zero active/waiting runs."""
-    from . import db
-
+def _resolve_clean_worktree_root() -> tuple[Path, Path]:
     configured = os.environ.get("BUGPILOT_WORKTREES")
     root = (
         Path(configured if configured else str(Path.home() / ".bugpilot" / "worktrees"))
@@ -1916,9 +1954,29 @@ def clean_worktrees(
         raise ValueError("worktree 根目录是符号链接，已拒绝访问")
     if not configured and root.parent.exists() and root.parent.is_symlink():
         raise ValueError("worktree 上级目录是符号链接，已拒绝访问")
+    if root.is_dir():
+        st_root = root.stat()
+        if not stat.S_ISDIR(st_root.st_mode) or st_root.st_uid != os.getuid():
+            raise ValueError("worktree 根目录必须归当前用户所有")
+        return root, root.resolve(strict=True)
+    return root, root
+
+
+def _load_clean_db_state(
+    project_id: str | None,
+    root: Path,
+    *,
+    verify_project_exists: bool = False,
+) -> tuple[
+    dict[str, dict[str, object]],
+    dict[tuple[str, int], str],
+    dict[str, list[dict[str, object]]],
+    set[tuple[str, int]],
+]:
+    from . import db
 
     with db.connect(write=False) as conn:
-        if project_id:
+        if verify_project_exists and project_id:
             proj_row = conn.execute(
                 "SELECT id FROM projects WHERE id=?", (project_id,)
             ).fetchone()
@@ -1934,7 +1992,7 @@ def clean_worktrees(
                 ):
                     raise ValueError(f"未找到项目：{project_id}")
 
-        projects_map: dict[str, dict] = {}
+        projects_map: dict[str, dict[str, object]] = {}
         for row in conn.execute("SELECT id, name, repos FROM projects"):
             projects_map[str(row["id"])] = {
                 "name": str(row["name"]),
@@ -1968,278 +2026,663 @@ def clean_worktrees(
         ):
             active_bug_keys.add((str(r["project_id"]), int(r["number"])))
 
-    candidates: list[dict[str, object]] = []
-    skipped: list[dict[str, object]] = []
+    return projects_map, bugs_status, branch_runs, active_bug_keys
 
-    if root.is_dir():
-        st_root = root.stat()
-        if not stat.S_ISDIR(st_root.st_mode) or st_root.st_uid != os.getuid():
-            raise ValueError("worktree 根目录必须归当前用户所有")
-        resolved_root = root.resolve(strict=True)
-        entries = sorted(resolved_root.iterdir(), key=lambda p: p.name)
-    else:
-        resolved_root = root
-        entries = []
 
-    for entry in entries:
-        try:
-            info = entry.lstat()
-        except OSError:
-            continue
-        if stat.S_ISLNK(info.st_mode) or not stat.S_ISDIR(info.st_mode):
-            continue
-        m = _TASK_DIR_RE.fullmatch(entry.name)
-        if not m:
-            continue
-        pid_part = m.group(1)
-        if project_id and pid_part != project_id:
-            continue
-        if info.st_uid != os.getuid():
-            skipped.append(
-                {
-                    "task": entry.name,
-                    "path": str(entry),
-                    "reason": "目录所有者不是当前用户",
-                }
-            )
-            continue
-
-        branch_name = f"{BRANCH_PREFIX}{entry.name}"
-        runs_for_branch = branch_runs.get(branch_name, [])
-        if any(
-            r["result"]
-            in {"running", "queued", "building", "uploading", "starting", "waiting"}
-            for r in runs_for_branch
-        ):
-            skipped.append(
-                {
-                    "task": entry.name,
-                    "project_id": pid_part,
-                    "path": str(entry),
-                    "reason": "关联运行仍在进行或等待中",
-                }
-            )
-            continue
-
-        bug_numbers = sorted(
+def _evaluate_worktree_entry(
+    entry: Path,
+    *,
+    project_id: str | None,
+    projects_map: dict[str, dict[str, object]],
+    bugs_status: dict[tuple[str, int], str],
+    branch_runs: dict[str, list[dict[str, object]]],
+    active_bug_keys: set[tuple[str, int]],
+) -> tuple[bool, dict[str, object] | None, dict[str, object] | None]:
+    try:
+        info = entry.lstat()
+    except OSError:
+        return False, None, None
+    if stat.S_ISLNK(info.st_mode) or not stat.S_ISDIR(info.st_mode):
+        return False, None, None
+    m = _TASK_DIR_RE.fullmatch(entry.name)
+    if not m:
+        return False, None, None
+    pid_part = m.group(1)
+    if project_id and pid_part != project_id:
+        return False, None, None
+    if info.st_uid != os.getuid():
+        return (
+            False,
+            None,
             {
-                int(r["number"])
-                for r in runs_for_branch
-                if r["number"] is not None and r["project_id"] == pid_part
-            }
+                "task": entry.name,
+                "path": str(entry),
+                "reason": "目录所有者不是当前用户",
+            },
         )
-        project_exists = pid_part in projects_map
-        eligible = False
-        reason = ""
-        bug_no: int | None = bug_numbers[-1] if bug_numbers else None
 
-        if not project_exists:
-            eligible = True
-            reason = "所属项目已移除"
-        elif bug_no is None:
-            skipped.append(
+    branch_name = f"{BRANCH_PREFIX}{entry.name}"
+    runs_for_branch = branch_runs.get(branch_name, [])
+    if any(r["result"] in _ACTIVE_CLEAN_RUN_RESULTS for r in runs_for_branch):
+        return (
+            False,
+            None,
+            {
+                "task": entry.name,
+                "project_id": pid_part,
+                "path": str(entry),
+                "reason": "关联运行仍在进行或等待中",
+            },
+        )
+
+    bug_numbers = sorted(
+        {
+            int(r["number"])
+            for r in runs_for_branch
+            if r["number"] is not None and r["project_id"] == pid_part
+        }
+    )
+    project_exists = pid_part in projects_map
+    bug_no: int | None = bug_numbers[-1] if bug_numbers else None
+
+    if not project_exists:
+        reason = "所属项目已移除"
+    elif bug_no is None:
+        return (
+            False,
+            None,
+            {
+                "task": entry.name,
+                "project_id": pid_part,
+                "path": str(entry),
+                "reason": "未找到关联的已关闭问题记录，已保留现场",
+            },
+        )
+    else:
+        key = (pid_part, bug_no)
+        status = bugs_status.get(key, "")
+        if key in active_bug_keys:
+            return (
+                False,
+                None,
                 {
                     "task": entry.name,
-                    "project_id": pid_part,
-                    "path": str(entry),
-                    "reason": "未找到关联的已关闭问题记录，已保留现场",
-                }
-            )
-            continue
-        else:
-            key = (pid_part, bug_no)
-            status = bugs_status.get(key, "")
-            if key in active_bug_keys:
-                skipped.append(
-                    {
-                        "task": entry.name,
-                        "project_id": pid_part,
-                        "number": bug_no,
-                        "path": str(entry),
-                        "reason": "该问题仍有活跃或等待合入的任务",
-                    }
-                )
-                continue
-            if status != "closed":
-                skipped.append(
-                    {
-                        "task": entry.name,
-                        "project_id": pid_part,
-                        "number": bug_no,
-                        "path": str(entry),
-                        "reason": f"问题当前状态为 {status or '未知'}（未关闭）",
-                    }
-                )
-                continue
-            eligible = True
-            reason = f"问题 #{bug_no} 已关闭"
-
-        if eligible:
-            size_bytes = _dir_size_bytes(entry)
-            candidates.append(
-                {
-                    "task": entry.name,
-                    "branch": branch_name,
                     "project_id": pid_part,
                     "number": bug_no,
                     "path": str(entry),
-                    "size_bytes": size_bytes,
-                    "reason": reason,
-                }
+                    "reason": "该问题仍有活跃或等待合入的任务",
+                },
+            )
+        if status != "closed":
+            return (
+                False,
+                None,
+                {
+                    "task": entry.name,
+                    "project_id": pid_part,
+                    "number": bug_no,
+                    "path": str(entry),
+                    "reason": f"问题当前状态为 {status or '未知'}（未关闭）",
+                },
+            )
+        reason = f"问题 #{bug_no} 已关闭"
+
+    return (
+        True,
+        {
+            "task": entry.name,
+            "branch": branch_name,
+            "project_id": pid_part,
+            "number": bug_no,
+            "path": str(entry),
+            "reason": reason,
+        },
+        None,
+    )
+
+
+def _is_branch_deletable(
+    r_path: Path,
+    main_br: str,
+    pid_cur: str,
+    br: str,
+    *,
+    resolved_root: Path,
+    planned_task_names: set[str] | None,
+    git_home: Path,
+    bugs_status: dict[tuple[str, int], str],
+    branch_runs: dict[str, list[dict[str, object]]],
+    active_bug_keys: set[tuple[str, int]],
+) -> bool:
+    if not br.startswith(BRANCH_PREFIX):
+        return False
+    task_part = br.removeprefix(BRANCH_PREFIX)
+    if (resolved_root / task_part).exists():
+        # During dry-run plan, allow reporting if the worktree is already slated for removal.
+        if planned_task_names is None or task_part not in planned_task_names:
+            return False
+    runs_b = branch_runs.get(br, [])
+    if any(r["result"] in _ACTIVE_CLEAN_RUN_RESULTS for r in runs_b):
+        return False
+    b_nums = [
+        int(r["number"])
+        for r in runs_b
+        if r["number"] is not None and r["project_id"] == pid_cur
+    ]
+    if not b_nums or any(
+        bugs_status.get((pid_cur, n)) != "closed" or (pid_cur, n) in active_bug_keys
+        for n in set(b_nums)
+    ):
+        return False
+    anc = subprocess.run(
+        [
+            _GIT,
+            "-c",
+            "core.hooksPath=/dev/null",
+            "-C",
+            str(r_path),
+            "merge-base",
+            "--is-ancestor",
+            f"refs/heads/{br}",
+            f"refs/heads/{main_br}",
+        ],
+        env=_git_env(git_home),
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        timeout=10,
+        check=False,
+    )
+    return anc.returncode == 0
+
+
+def plan_clean_worktrees(
+    *,
+    project_id: str | None = None,
+    include_branches: bool = False,
+    on_progress: Callable[[CleanProgress], None] | None = None,
+) -> dict[str, object]:
+    """Read-only plan phase: discover eligible closed-bug worktrees, compute allocated
+    disk usage once, and optionally inspect merged repair branches."""
+    _emit_clean_progress(
+        on_progress,
+        CleanProgress(phase="scan", item=project_id or "全部项目"),
+    )
+    root, resolved_root = _resolve_clean_worktree_root()
+    projects_map, bugs_status, branch_runs, active_bug_keys = _load_clean_db_state(
+        project_id,
+        root,
+        verify_project_exists=True,
+    )
+
+    entries = (
+        sorted(resolved_root.iterdir(), key=lambda p: p.name) if root.is_dir() else []
+    )
+    eligible_meta: list[dict[str, object]] = []
+    skipped: list[dict[str, object]] = []
+
+    for entry in entries:
+        eligible, meta, skip_entry = _evaluate_worktree_entry(
+            entry,
+            project_id=project_id,
+            projects_map=projects_map,
+            bugs_status=bugs_status,
+            branch_runs=branch_runs,
+            active_bug_keys=active_bug_keys,
+        )
+        if skip_entry is not None:
+            skipped.append(skip_entry)
+        elif eligible and meta is not None:
+            eligible_meta.append(meta)
+
+    candidates: list[dict[str, object]] = []
+    running_bytes = 0
+    total_eligible = len(eligible_meta)
+    for idx, meta in enumerate(eligible_meta, 1):
+        task_name = str(meta["task"])
+        _emit_clean_progress(
+            on_progress,
+            CleanProgress(
+                phase="size",
+                current=idx,
+                total=total_eligible,
+                item=task_name,
+                bytes_done=running_bytes,
+            ),
+        )
+        base_bytes = running_bytes
+
+        def _on_dir_bytes(
+            partial: int,
+            *,
+            _idx: int = idx,
+            _task: str = task_name,
+            _base: int = base_bytes,
+        ) -> None:
+            _emit_clean_progress(
+                on_progress,
+                CleanProgress(
+                    phase="size",
+                    current=_idx,
+                    total=total_eligible,
+                    item=_task,
+                    bytes_done=_base + partial,
+                ),
             )
 
-    removed_worktrees: list[str] = []
-    reclaimed_bytes = 0
-    pruned_repos: set[Path] = set()
+        size_bytes = _dir_size_bytes(
+            Path(str(meta["path"])),
+            on_update=_on_dir_bytes if on_progress is not None else None,
+        )
+        running_bytes += size_bytes
+        candidates.append({**meta, "size_bytes": size_bytes})
+        _emit_clean_progress(
+            on_progress,
+            CleanProgress(
+                phase="size",
+                current=idx,
+                total=total_eligible,
+                item=task_name,
+                bytes_done=running_bytes,
+            ),
+        )
 
-    import shutil
-
-    with tempfile.TemporaryDirectory(prefix="bugpilot-clean-git-") as tmp_git:
-        git_home = Path(tmp_git).resolve()
-        if not dry_run and candidates:
-            for item in candidates:
-                target_dir = Path(str(item["path"]))
-                try:
-                    if (
-                        target_dir.is_symlink()
-                        or not target_dir.resolve(strict=True).is_relative_to(
-                            resolved_root
-                        )
-                        or target_dir.resolve(strict=True) == resolved_root
-                    ):
-                        continue
-                    shutil.rmtree(target_dir)
-                    removed_worktrees.append(str(item["task"]))
-                    reclaimed_bytes += int(item["size_bytes"])  # type: ignore[arg-type]
-                    proj_meta = projects_map.get(str(item["project_id"]))
-                    if proj_meta:
-                        for repo_cfg in proj_meta["repos"]:
-                            r_path = Path(str(repo_cfg.get("path") or ""))
-                            if r_path.is_dir() and not r_path.is_symlink():
-                                pruned_repos.add(r_path)
-                except OSError:
+    merged_branches: list[dict[str, str]] = []
+    if include_branches:
+        planned_task_names = {str(c["task"]) for c in candidates}
+        target_pids = (
+            [project_id]
+            if project_id and project_id in projects_map
+            else sorted(projects_map)
+        )
+        repo_targets: list[tuple[str, str, Path, str]] = []
+        for pid_cur in target_pids:
+            proj_meta = projects_map[pid_cur]
+            for repo_cfg in proj_meta["repos"]:  # type: ignore[union-attr]
+                r_path = Path(str(repo_cfg.get("path") or ""))
+                main_br = str(repo_cfg.get("branch") or "")
+                r_name = str(repo_cfg.get("name") or r_path.name)
+                if (
+                    not main_br
+                    or main_br.startswith("-")
+                    or not r_path.is_dir()
+                    or r_path.is_symlink()
+                ):
                     continue
+                repo_targets.append((pid_cur, r_name, r_path, main_br))
 
-            for repo_path in sorted(pruned_repos):
+        with tempfile.TemporaryDirectory(prefix="bugpilot-clean-git-") as tmp_git:
+            git_home = Path(tmp_git).resolve()
+            total_repos = len(repo_targets)
+            for r_idx, (pid_cur, r_name, r_path, main_br) in enumerate(repo_targets, 1):
+                _emit_clean_progress(
+                    on_progress,
+                    CleanProgress(
+                        phase="branches",
+                        current=r_idx,
+                        total=total_repos,
+                        item=r_name,
+                        bytes_done=running_bytes,
+                    ),
+                )
                 try:
-                    _git(repo_path, git_home, "worktree", "prune")
+                    raw_refs = _git(
+                        r_path,
+                        git_home,
+                        "for-each-ref",
+                        "--format=%(refname:short)",
+                        f"refs/heads/{BRANCH_PREFIX}bug-{pid_cur}-*",
+                    ).decode("utf-8", "replace")
                 except RepairError:
-                    pass
-
-        merged_branches: list[dict[str, str]] = []
-        deleted_branches: list[str] = []
-        if include_branches:
-            target_pids = (
-                [project_id]
-                if project_id and project_id in projects_map
-                else sorted(projects_map)
-            )
-            for pid_cur in target_pids:
-                proj_meta = projects_map[pid_cur]
-                for repo_cfg in proj_meta["repos"]:
-                    r_path = Path(str(repo_cfg.get("path") or ""))
-                    main_br = str(repo_cfg.get("branch") or "")
-                    r_name = str(repo_cfg.get("name") or r_path.name)
-                    if (
-                        not main_br
-                        or main_br.startswith("-")
-                        or not r_path.is_dir()
-                        or r_path.is_symlink()
+                    continue
+                for br in raw_refs.splitlines():
+                    br = br.strip()
+                    if not _is_branch_deletable(
+                        r_path,
+                        main_br,
+                        pid_cur,
+                        br,
+                        resolved_root=resolved_root,
+                        planned_task_names=planned_task_names,
+                        git_home=git_home,
+                        bugs_status=bugs_status,
+                        branch_runs=branch_runs,
+                        active_bug_keys=active_bug_keys,
                     ):
                         continue
-                    try:
-                        raw_refs = _git(
-                            r_path,
-                            git_home,
-                            "for-each-ref",
-                            "--format=%(refname:short)",
-                            f"refs/heads/{BRANCH_PREFIX}bug-{pid_cur}-*",
-                        ).decode("utf-8", "replace")
-                    except RepairError:
-                        continue
-                    for br in raw_refs.splitlines():
-                        br = br.strip()
-                        if not br.startswith(BRANCH_PREFIX):
-                            continue
-                        task_part = br.removeprefix(BRANCH_PREFIX)
-                        if (resolved_root / task_part).exists():
-                            # Worktree still on disk (e.g. dry-run before delete or skipped);
-                            # during dry-run allow reporting if it's already slated for removal.
-                            if dry_run and not any(
-                                c["task"] == task_part for c in candidates
-                            ):
-                                continue
-                            if not dry_run:
-                                continue
-                        runs_b = branch_runs.get(br, [])
-                        if any(
-                            r["result"]
-                            in {
-                                "running",
-                                "queued",
-                                "building",
-                                "uploading",
-                                "starting",
-                                "waiting",
-                            }
-                            for r in runs_b
-                        ):
-                            continue
-                        b_nums = [
-                            int(r["number"])
-                            for r in runs_b
-                            if r["number"] is not None and r["project_id"] == pid_cur
-                        ]
-                        if not b_nums or any(
-                            bugs_status.get((pid_cur, n)) != "closed"
-                            or (pid_cur, n) in active_bug_keys
-                            for n in set(b_nums)
-                        ):
-                            continue
-                        anc = subprocess.run(
-                            [
-                                _GIT,
-                                "-c",
-                                "core.hooksPath=/dev/null",
-                                "-C",
-                                str(r_path),
-                                "merge-base",
-                                "--is-ancestor",
-                                f"refs/heads/{br}",
-                                f"refs/heads/{main_br}",
-                            ],
-                            env=_git_env(git_home),
-                            stdin=subprocess.DEVNULL,
-                            capture_output=True,
-                            timeout=10,
-                            check=False,
-                        )
-                        if anc.returncode != 0:
-                            continue
-                        merged_branches.append(
-                            {"repo": r_name, "branch": br, "main_branch": main_br}
-                        )
-                        if not dry_run:
-                            try:
-                                _git(r_path, git_home, "branch", "-d", "--", br)
-                                deleted_branches.append(f"{r_name}:{br}")
-                            except RepairError:
-                                pass
+                    merged_branches.append(
+                        {"repo": r_name, "branch": br, "main_branch": main_br}
+                    )
 
-    planned_bytes = sum(int(c["size_bytes"]) for c in candidates)  # type: ignore[arg-type]
     return {
         "ok": True,
-        "dry_run": dry_run,
+        "dry_run": True,
+        "interrupted": False,
         "worktree_root": str(resolved_root),
         "project_id": project_id or "",
         "candidates": candidates,
         "skipped": skipped,
+        "planned_bytes": running_bytes,
+        "removed_worktrees": [],
+        "reclaimed_bytes": 0,
+        "remaining_worktrees": [],
+        "merged_branches": merged_branches,
+        "deleted_branches": [],
+    }
+
+
+def apply_clean_plan(
+    plan: dict[str, object],
+    *,
+    project_id: str | None = None,
+    include_branches: bool = False,
+    on_progress: Callable[[CleanProgress], None] | None = None,
+) -> dict[str, object]:
+    """Apply a previously computed clean plan without rescanning directory sizes.
+
+    Re-validates TOCTOU safety preconditions (DB eligibility, non-symlink, containment
+    under worktree_root, uid ownership) immediately before each deletion, and always
+    prunes Git worktree metadata for already-removed repos on interruption."""
+    root, resolved_root = _resolve_clean_worktree_root()
+    planned_candidates = list(plan.get("candidates") or [])  # type: ignore[arg-type]
+    planned_branches = list(plan.get("merged_branches") or [])  # type: ignore[arg-type]
+    skipped = list(plan.get("skipped") or [])  # type: ignore[arg-type]
+    planned_bytes = sum(int(c.get("size_bytes", 0)) for c in planned_candidates)  # type: ignore[arg-type]
+
+    removed_worktrees: list[str] = []
+    deleted_branches: list[str] = []
+    reclaimed_bytes = 0
+    pruned_repos: set[Path] = set()
+    processed_tasks: set[str] = set()
+    interrupted = False
+    cancel_requested = False
+    current_task = ""
+    current_idx = 0
+    total_candidates = len(planned_candidates)
+
+    in_main_thread = threading.current_thread() is threading.main_thread()
+    prev_sigint = signal.getsignal(signal.SIGINT) if in_main_thread else None
+
+    def _handle_sigint(signum, frame):
+        nonlocal cancel_requested
+        if cancel_requested:
+            # Second Ctrl+C: escalate immediately so cleanup can never hang.
+            if callable(prev_sigint):
+                prev_sigint(signum, frame)
+            raise KeyboardInterrupt
+        cancel_requested = True
+        _emit_clean_progress(
+            on_progress,
+            CleanProgress(
+                phase="cancelling",
+                current=current_idx,
+                total=total_candidates,
+                item=current_task,
+                bytes_done=reclaimed_bytes,
+                bytes_total=planned_bytes,
+            ),
+        )
+
+    if in_main_thread:
+        signal.signal(signal.SIGINT, _handle_sigint)
+
+    try:
+        with tempfile.TemporaryDirectory(prefix="bugpilot-clean-git-") as tmp_git:
+            git_home = Path(tmp_git).resolve()
+            try:
+                for idx, item in enumerate(planned_candidates, 1):
+                    if cancel_requested:
+                        interrupted = True
+                        break
+                    task = str(item.get("task") or "")
+                    current_idx = idx
+                    current_task = task
+                    _emit_clean_progress(
+                        on_progress,
+                        CleanProgress(
+                            phase="remove",
+                            current=idx,
+                            total=total_candidates,
+                            item=task,
+                            bytes_done=reclaimed_bytes,
+                            bytes_total=planned_bytes,
+                        ),
+                    )
+                    target_dir = Path(str(item.get("path") or ""))
+                    try:
+                        # TOCTOU re-validation against fresh DB and filesystem state.
+                        (
+                            projects_map,
+                            bugs_status,
+                            branch_runs,
+                            active_bug_keys,
+                        ) = _load_clean_db_state(
+                            project_id,
+                            root,
+                            verify_project_exists=False,
+                        )
+                        if (
+                            target_dir.is_symlink()
+                            or not target_dir.exists()
+                            or not target_dir.resolve(strict=True).is_relative_to(
+                                resolved_root
+                            )
+                            or target_dir.resolve(strict=True) == resolved_root
+                        ):
+                            processed_tasks.add(task)
+                            continue
+                        eligible, _, skip_entry = _evaluate_worktree_entry(
+                            target_dir,
+                            project_id=project_id,
+                            projects_map=projects_map,
+                            bugs_status=bugs_status,
+                            branch_runs=branch_runs,
+                            active_bug_keys=active_bug_keys,
+                        )
+                        if not eligible:
+                            if skip_entry is not None:
+                                skipped.append(skip_entry)
+                            processed_tasks.add(task)
+                            continue
+                        # Re-check containment immediately before rmtree.
+                        if (
+                            target_dir.is_symlink()
+                            or not target_dir.resolve(strict=True).is_relative_to(
+                                resolved_root
+                            )
+                            or target_dir.resolve(strict=True) == resolved_root
+                        ):
+                            processed_tasks.add(task)
+                            continue
+                        shutil.rmtree(target_dir)
+                        processed_tasks.add(task)
+                        removed_worktrees.append(task)
+                        reclaimed_bytes += int(item.get("size_bytes", 0))  # type: ignore[arg-type]
+                        proj_meta = projects_map.get(str(item.get("project_id") or ""))
+                        if proj_meta:
+                            for repo_cfg in proj_meta["repos"]:  # type: ignore[union-attr]
+                                r_path = Path(str(repo_cfg.get("path") or ""))
+                                if r_path.is_dir() and not r_path.is_symlink():
+                                    pruned_repos.add(r_path)
+                    except OSError:
+                        processed_tasks.add(task)
+                        continue
+                    _emit_clean_progress(
+                        on_progress,
+                        CleanProgress(
+                            phase="remove",
+                            current=idx,
+                            total=total_candidates,
+                            item=task,
+                            bytes_done=reclaimed_bytes,
+                            bytes_total=planned_bytes,
+                        ),
+                    )
+                    if cancel_requested:
+                        interrupted = True
+                        break
+            except KeyboardInterrupt:
+                interrupted = True
+            finally:
+                repos_to_prune = sorted(pruned_repos)
+                for p_idx, repo_path in enumerate(repos_to_prune, 1):
+                    _emit_clean_progress(
+                        on_progress,
+                        CleanProgress(
+                            phase="prune",
+                            current=p_idx,
+                            total=len(repos_to_prune),
+                            item=repo_path.name,
+                            bytes_done=reclaimed_bytes,
+                            bytes_total=planned_bytes,
+                        ),
+                    )
+                    try:
+                        _git(repo_path, git_home, "worktree", "prune")
+                    except (RepairError, OSError):
+                        pass
+
+            if include_branches and not interrupted and planned_branches:
+                (
+                    projects_map,
+                    bugs_status,
+                    branch_runs,
+                    active_bug_keys,
+                ) = _load_clean_db_state(
+                    project_id,
+                    root,
+                    verify_project_exists=False,
+                )
+                target_pids = (
+                    [project_id]
+                    if project_id and project_id in projects_map
+                    else sorted(projects_map)
+                )
+                repo_lookup: dict[tuple[str, str, str], Path] = {}
+                for pid_cur in target_pids:
+                    proj_meta = projects_map[pid_cur]
+                    for repo_cfg in proj_meta["repos"]:  # type: ignore[union-attr]
+                        r_path = Path(str(repo_cfg.get("path") or ""))
+                        main_br = str(repo_cfg.get("branch") or "")
+                        r_name = str(repo_cfg.get("name") or r_path.name)
+                        if (
+                            not main_br
+                            or main_br.startswith("-")
+                            or not r_path.is_dir()
+                            or r_path.is_symlink()
+                        ):
+                            continue
+                        repo_lookup[(pid_cur, r_name, main_br)] = r_path
+
+                total_branches = len(planned_branches)
+                try:
+                    for b_idx, br_item in enumerate(planned_branches, 1):
+                        if cancel_requested:
+                            interrupted = True
+                            break
+                        r_name = str(br_item.get("repo") or "")
+                        br = str(br_item.get("branch") or "")
+                        main_br = str(br_item.get("main_branch") or "")
+                        if not br.startswith(BRANCH_PREFIX):
+                            continue
+                        task_part = br.removeprefix(BRANCH_PREFIX)
+                        m = _TASK_DIR_RE.fullmatch(task_part)
+                        if not m:
+                            continue
+                        pid_cur = m.group(1)
+                        r_path = repo_lookup.get((pid_cur, r_name, main_br))
+                        if r_path is None:
+                            continue
+                        _emit_clean_progress(
+                            on_progress,
+                            CleanProgress(
+                                phase="delete_branches",
+                                current=b_idx,
+                                total=total_branches,
+                                item=f"{r_name}:{br}",
+                                bytes_done=reclaimed_bytes,
+                                bytes_total=planned_bytes,
+                            ),
+                        )
+                        if not _is_branch_deletable(
+                            r_path,
+                            main_br,
+                            pid_cur,
+                            br,
+                            resolved_root=resolved_root,
+                            planned_task_names=None,
+                            git_home=git_home,
+                            bugs_status=bugs_status,
+                            branch_runs=branch_runs,
+                            active_bug_keys=active_bug_keys,
+                        ):
+                            continue
+                        try:
+                            _git(r_path, git_home, "branch", "-d", "--", br)
+                            deleted_branches.append(f"{r_name}:{br}")
+                        except RepairError:
+                            pass
+                        if cancel_requested:
+                            interrupted = True
+                            break
+                except KeyboardInterrupt:
+                    interrupted = True
+    finally:
+        if in_main_thread and prev_sigint is not None:
+            signal.signal(signal.SIGINT, prev_sigint)
+
+    remaining_worktrees = [
+        str(c.get("task") or "")
+        for c in planned_candidates
+        if str(c.get("task") or "") not in processed_tasks
+    ]
+    return {
+        "ok": not interrupted,
+        "dry_run": False,
+        "interrupted": interrupted,
+        "worktree_root": str(resolved_root),
+        "project_id": project_id or "",
+        "candidates": planned_candidates,
+        "skipped": skipped,
         "planned_bytes": planned_bytes,
         "removed_worktrees": removed_worktrees,
         "reclaimed_bytes": reclaimed_bytes,
-        "merged_branches": merged_branches,
+        "remaining_worktrees": remaining_worktrees,
+        "merged_branches": planned_branches,
         "deleted_branches": deleted_branches,
     }
+
+
+def clean_worktrees(
+    *,
+    project_id: str | None = None,
+    include_branches: bool = False,
+    dry_run: bool = True,
+    plan: dict[str, object] | None = None,
+    on_progress: Callable[[CleanProgress], None] | None = None,
+) -> dict[str, object]:
+    """Inspect or remove historical repair worktrees (and optionally merged branches)
+    belonging strictly to closed bugs (or removed projects) with zero active/waiting runs."""
+    if dry_run:
+        return plan_clean_worktrees(
+            project_id=project_id,
+            include_branches=include_branches,
+            on_progress=on_progress,
+        )
+    effective_plan = (
+        plan
+        if plan is not None
+        else plan_clean_worktrees(
+            project_id=project_id,
+            include_branches=include_branches,
+            on_progress=on_progress,
+        )
+    )
+    return apply_clean_plan(
+        effective_plan,
+        project_id=project_id,
+        include_branches=include_branches,
+        on_progress=on_progress,
+    )
 
 
 _ACTIVE_RUN_RESULTS = frozenset(

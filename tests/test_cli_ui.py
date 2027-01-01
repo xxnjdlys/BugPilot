@@ -267,6 +267,91 @@ class PromptInteractionTest(unittest.TestCase):
         ):
             self.assertFalse(ui.confirm("确认继续？", default=True))
 
+    def test_progress_and_spinner_write_only_to_stderr_and_degrade_when_disabled(self):
+        import time
+
+        out = _TTYBuffer()
+        err = _TTYBuffer()
+        with (
+            patch.dict(os.environ, {}, clear=True),
+            patch.object(cli_ui, "_has_raw_tty", return_value=True),
+        ):
+            ui = UI(stdin=_TTYBuffer(), stdout=out, stderr=err)
+            self.assertTrue(ui.can_animate)
+            with ui.progress("正在扫描…", min_interval=0.05) as prog:
+                time.sleep(0.06)
+                prog.update("清理工作树：bug-P0001-1", current=1, total=2, force=True)
+                time.sleep(0.06)
+            self.assertEqual(out.getvalue(), "")
+            rendered = strip_ansi(err.getvalue())
+            self.assertIn("正在扫描…", rendered)
+            self.assertIn("1/2", rendered)
+            self.assertIn("bug-P0001-1", rendered)
+            self.assertIn("\033[2K\033[?25h", err.getvalue())
+
+            # Spinner also renders strictly to stderr.
+            err_spin = _TTYBuffer()
+            out_spin = _TTYBuffer()
+            ui_spin = UI(stdin=_TTYBuffer(), stdout=out_spin, stderr=err_spin)
+            with ui_spin.spinner("检测中…"):
+                time.sleep(0.06)
+            self.assertEqual(out_spin.getvalue(), "")
+            self.assertIn("检测中…", strip_ansi(err_spin.getvalue()))
+
+            # --plain / enabled=False / non-TTY stderr emit zero animation bytes.
+            for label, kwargs, enabled in (
+                ("plain", dict(plain=True, stderr=_TTYBuffer()), True),
+                ("disabled", dict(plain=False, stderr=_TTYBuffer()), False),
+                ("non_tty_err", dict(plain=False, stderr=io.StringIO()), True),
+            ):
+                with self.subTest(label=label):
+                    err_buf = kwargs["stderr"]
+                    ui_off = UI(stdin=_TTYBuffer(), stdout=_TTYBuffer(), **kwargs)
+                    with ui_off.progress("静默测试", enabled=enabled) as p:
+                        p.update("步骤 1", current=1, total=3, force=True)
+                        time.sleep(0.02)
+                    self.assertEqual(err_buf.getvalue(), "")
+
+    def test_progress_suppresses_echo_and_flushes_buffered_keys_on_real_pty(self):
+        import select
+        import time
+
+        master, slave = os.openpty()
+        try:
+            with (
+                os.fdopen(slave, "r", closefd=False) as inp,
+                _TTYBuffer() as out,
+                _TTYBuffer() as err,
+                patch.dict(os.environ, BUGPILOT_NO_PROMPT="0", TERM="xterm-256color"),
+            ):
+                before = cli_ui.termios.tcgetattr(slave)
+                real_has_raw = cli_ui._has_raw_tty
+
+                def _allow_err_tty(stream):
+                    return True if stream is err else real_has_raw(stream)
+
+                with patch.object(cli_ui, "_has_raw_tty", side_effect=_allow_err_tty):
+                    ui = UI(stdin=inp, stdout=out, stderr=err)
+                    self.assertTrue(ui.can_confirm)
+                    self.assertTrue(ui.can_animate)
+                    with ui.progress("正在清理…", min_interval=0.05):
+                        during = cli_ui.termios.tcgetattr(slave)
+                        # ECHO disabled while ISIG stays enabled for Ctrl+C.
+                        self.assertEqual(during[3] & cli_ui.termios.ECHO, 0)
+                        self.assertNotEqual(during[3] & cli_ui.termios.ISIG, 0)
+                        # Simulate impatient keystrokes pressed during wait.
+                        os.write(master, b"yy\n")
+                        time.sleep(0.06)
+                after = cli_ui.termios.tcgetattr(slave)
+                after[3] &= ~getattr(cli_ui.termios, "PENDIN", 0)
+                self.assertEqual(after, before)
+                # Buffered impatient input must have been flushed.
+                ready, _, _ = select.select([slave], [], [], 0.0)
+                self.assertEqual(ready, [])
+        finally:
+            os.close(master)
+            os.close(slave)
+
 
 class CLIEnhancedFlowTest(unittest.TestCase):
     def setUp(self):
@@ -2221,6 +2306,69 @@ class CLIEnhancedFlowTest(unittest.TestCase):
             _init_step_guides_and_verify(
                 info, static_repo, {"stacks": [{"stack": "static-html"}]}, ui
             )
+
+    def test_clean_cli_json_stays_pure_on_tty_and_interrupt_reports_partial_result(
+        self,
+    ):
+        from bugpilot import repair
+
+        code, _, err = self.run_cli(["init", "--no-input", "--allow-model-data"])
+        self.assertEqual(code, 0, err)
+        wt_root = Path(self.env["BUGPILOT_WORKTREES"])
+        wt_root.mkdir(mode=0o700, exist_ok=True)
+        for idx in (1, 2):
+            d = wt_root / f"bug-P0001-{idx}"
+            d.mkdir(mode=0o700)
+            (d / "f.bin").write_bytes(b"z" * 4096)
+        with patch.dict(os.environ, self.env, clear=True):
+            with db.connect(write=True) as conn:
+                uid = conn.execute(
+                    "INSERT INTO users(name,code_hash,admin) VALUES('Admin','h',1)"
+                ).lastrowid
+                for idx in (1, 2):
+                    conn.execute(
+                        "INSERT INTO bugs(project_id,number,reporter_id,reporter,description,priority,"
+                        "module,device,version,steps,expected,status,created_at,updated_at) "
+                        "VALUES('P0001',?,?,'Admin','desc',2,'','','','','','closed','2026-01-01','2026-01-01')",
+                        (idx, uid),
+                    )
+                    conn.execute(
+                        "INSERT INTO runs(id,project_id,number,stage,result,started_at,finished_at,heartbeat,branch) "
+                        "VALUES(?,'P0001',?,'finished','modified','2026-01-01','2026-01-01',0,?)",
+                        (idx, idx, f"bugpilot/bug-P0001-{idx}"),
+                    )
+
+        # 1. --dry-run --json on TTY keeps stdout pure JSON and stderr completely clean.
+        code, out, err = self.run_cli(
+            ["clean", "--dry-run", "--json"], tty_mode=True, raw_tty=True
+        )
+        self.assertEqual(code, 0, err)
+        self.assertEqual(err, "")
+        dry_payload = json.loads(out)
+        self.assertEqual(
+            [c["task"] for c in dry_payload["candidates"]],
+            ["bug-P0001-1", "bug-P0001-2"],
+        )
+
+        # 2. Interrupt during apply exits 130 and prints partial completion summary.
+        import shutil as shutil_mod
+
+        real_rmtree = shutil_mod.rmtree
+
+        def _interrupt_second(path, *a, **kw):
+            if Path(path).name == "bug-P0001-2":
+                raise KeyboardInterrupt
+            return real_rmtree(path, *a, **kw)
+
+        with patch.object(repair.shutil, "rmtree", side_effect=_interrupt_second):
+            code, out, err = self.run_cli(
+                ["clean", "--yes"], tty_mode=True, raw_tty=True
+            )
+        self.assertEqual(code, 130, out + err)
+        plain_out = strip_ansi(out)
+        self.assertIn("已中断历史工作树清理", plain_out)
+        self.assertIn("1/2", plain_out)
+        self.assertIn("剩余 1 个未处理", plain_out)
 
 
 if __name__ == "__main__":

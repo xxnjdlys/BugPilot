@@ -1471,6 +1471,223 @@ class CleanWorktreesTests(unittest.TestCase):
             self.assertNotIn("bugpilot/bug-P0001-1", remaining_branches)
             self.assertIn("bugpilot/bug-P0001-2", remaining_branches)
 
+    def test_clean_plan_apply_scans_size_once_dedups_hardlinks_and_emits_progress(self):
+        import io
+        from contextlib import redirect_stderr, redirect_stdout
+        from bugpilot import db, repair as repair_module
+        from bugpilot.__main__ import main
+
+        base = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        data_home = base / "data"
+        wt_root = base / "worktrees"
+        wt_root.mkdir(mode=0o700)
+        repo_dir = base / "repo"
+        repo_dir.mkdir()
+        git(repo_dir, "init", "-q", "-b", "main")
+        (repo_dir / "app.txt").write_text("base\n", encoding="utf-8")
+        git(repo_dir, "add", ".")
+        git(repo_dir, "commit", "-qm", "init")
+
+        d1 = wt_root / "bug-P0001-1"
+        d1.mkdir(mode=0o700)
+        payload = d1 / "blob.bin"
+        payload.write_bytes(b"a" * 8192)
+        os.link(payload, d1 / "blob-hardlink.bin")
+        expected_blocks = payload.stat().st_blocks * 512
+
+        # Hardlink deduplication + st_blocks*512 allocated disk usage.
+        self.assertEqual(repair_module._dir_size_bytes(d1), expected_blocks)
+
+        with patch.dict(
+            os.environ,
+            {"BUGPILOT_HOME": str(data_home), "BUGPILOT_WORKTREES": str(wt_root)},
+        ):
+            db.setup()
+            with db.connect(write=True) as conn:
+                conn.execute(
+                    "INSERT INTO users(id,name,admin,code_hash,code) VALUES(1,'Admin',1,'h','c')"
+                )
+                conn.execute(
+                    "INSERT INTO projects(id,name,access,root,repos) VALUES('P0001','Demo','lan',?,?)",
+                    (
+                        str(repo_dir),
+                        json.dumps(
+                            [{"name": "repo", "path": str(repo_dir), "branch": "main"}]
+                        ),
+                    ),
+                )
+                conn.execute(
+                    "INSERT INTO bugs(project_id,number,reporter_id,reporter,description,priority,"
+                    "module,device,version,steps,expected,status,created_at,updated_at) "
+                    "VALUES('P0001',1,1,'Admin','desc',2,'','','','','','closed','2026-01-01','2026-01-01')"
+                )
+                conn.execute(
+                    "INSERT INTO runs(id,project_id,number,stage,result,started_at,finished_at,heartbeat,branch) "
+                    "VALUES(1,'P0001',1,'finished','modified','2026-01-01','2026-01-01',0,'bugpilot/bug-P0001-1')"
+                )
+
+            events: list[repair_module.CleanProgress] = []
+            with patch.object(
+                repair_module,
+                "_dir_size_bytes",
+                wraps=repair_module._dir_size_bytes,
+            ) as size_spy:
+                plan = repair_module.clean_worktrees(
+                    dry_run=True, on_progress=events.append
+                )
+                self.assertEqual(size_spy.call_count, 1)
+                self.assertEqual(plan["planned_bytes"], expected_blocks)
+                executed = repair_module.clean_worktrees(
+                    dry_run=False, plan=plan, on_progress=events.append
+                )
+                # Apply consumes the plan without re-walking directory sizes.
+                self.assertEqual(size_spy.call_count, 1)
+                self.assertEqual(executed["removed_worktrees"], ["bug-P0001-1"])
+                self.assertEqual(executed["reclaimed_bytes"], expected_blocks)
+                phases = [e.phase for e in events]
+                self.assertIn("scan", phases)
+                self.assertIn("size", phases)
+                self.assertIn("remove", phases)
+                self.assertIn("prune", phases)
+
+            # CLI --yes also scans size only once end-to-end.
+            d2 = wt_root / "bug-P0001-2"
+            d2.mkdir(mode=0o700)
+            (d2 / "x.bin").write_bytes(b"b" * 4096)
+            with db.connect(write=True) as conn:
+                conn.execute(
+                    "INSERT INTO runs(id,project_id,number,stage,result,started_at,finished_at,heartbeat,branch) "
+                    "VALUES(2,'P0001',1,'finished','modified','2026-01-01','2026-01-01',0,'bugpilot/bug-P0001-2')"
+                )
+            out_buf = io.StringIO()
+            err_buf = io.StringIO()
+            with (
+                patch.object(
+                    repair_module,
+                    "_dir_size_bytes",
+                    wraps=repair_module._dir_size_bytes,
+                ) as cli_size_spy,
+                redirect_stdout(out_buf),
+                redirect_stderr(err_buf),
+            ):
+                rc = main(["clean", "--yes", "--json"])
+            self.assertEqual(rc, 0, err_buf.getvalue())
+            self.assertEqual(cli_size_spy.call_count, 1)
+            self.assertEqual(
+                json.loads(out_buf.getvalue())["removed_worktrees"], ["bug-P0001-2"]
+            )
+            self.assertEqual(err_buf.getvalue(), "")
+
+    def test_clean_apply_revalidates_toctou_and_prunes_on_interrupt(self):
+        import shutil as shutil_mod
+        from bugpilot import db, repair as repair_module
+
+        base = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        data_home = base / "data"
+        wt_root = base / "worktrees"
+        wt_root.mkdir(mode=0o700)
+        outside = base / "outside"
+        outside.mkdir()
+        (outside / "keep.txt").write_text("safe\n", encoding="utf-8")
+
+        repo_dir = base / "repo"
+        repo_dir.mkdir()
+        git(repo_dir, "init", "-q", "-b", "main")
+        (repo_dir / "app.txt").write_text("base\n", encoding="utf-8")
+        git(repo_dir, "add", ".")
+        git(repo_dir, "commit", "-qm", "init")
+
+        # Create 4 real git worktrees for closed bugs #1..#4.
+        for idx in (1, 2, 3, 4):
+            wt_dir = wt_root / f"bug-P0001-{idx}"
+            git(
+                repo_dir,
+                "worktree",
+                "add",
+                "-q",
+                "-b",
+                f"bugpilot/bug-P0001-{idx}",
+                str(wt_dir),
+                "main",
+            )
+
+        with patch.dict(
+            os.environ,
+            {"BUGPILOT_HOME": str(data_home), "BUGPILOT_WORKTREES": str(wt_root)},
+        ):
+            db.setup()
+            with db.connect(write=True) as conn:
+                conn.execute(
+                    "INSERT INTO users(id,name,admin,code_hash,code) VALUES(1,'Admin',1,'h','c')"
+                )
+                conn.execute(
+                    "INSERT INTO projects(id,name,access,root,repos) VALUES('P0001','Demo','lan',?,?)",
+                    (
+                        str(repo_dir),
+                        json.dumps(
+                            [{"name": "repo", "path": str(repo_dir), "branch": "main"}]
+                        ),
+                    ),
+                )
+                for idx in (1, 2, 3, 4):
+                    conn.execute(
+                        "INSERT INTO bugs(project_id,number,reporter_id,reporter,description,priority,"
+                        "module,device,version,steps,expected,status,created_at,updated_at) "
+                        "VALUES('P0001',?,1,'Admin','desc',2,'','','','','','closed','2026-01-01','2026-01-01')",
+                        (idx,),
+                    )
+                    conn.execute(
+                        "INSERT INTO runs(id,project_id,number,stage,result,started_at,finished_at,heartbeat,branch) "
+                        "VALUES(?,'P0001',?,'finished','modified','2026-01-01','2026-01-01',0,?)",
+                        (idx, idx, f"bugpilot/bug-P0001-{idx}"),
+                    )
+
+            # Plan while all 4 are closed and valid.
+            plan = repair_module.clean_worktrees(dry_run=True)
+            self.assertEqual(
+                [c["task"] for c in plan["candidates"]],
+                ["bug-P0001-1", "bug-P0001-2", "bug-P0001-3", "bug-P0001-4"],
+            )
+
+            # TOCTOU mutations after Plan and before Apply:
+            # 1) Bug #1 is reopened to retest.
+            with db.connect(write=True) as conn:
+                conn.execute(
+                    "UPDATE bugs SET status='retest' WHERE project_id='P0001' AND number=1"
+                )
+            # 2) Bug #2 directory is swapped for a symlink pointing outside worktree_root.
+            shutil_mod.rmtree(wt_root / "bug-P0001-2")
+            (wt_root / "bug-P0001-2").symlink_to(outside)
+
+            # 3) Interrupt on bug-P0001-4 after bug-P0001-3 has been deleted.
+            real_rmtree = shutil_mod.rmtree
+
+            def _interrupt_on_fourth(path, *a, **kw):
+                if Path(path).name == "bug-P0001-4":
+                    raise KeyboardInterrupt
+                return real_rmtree(path, *a, **kw)
+
+            with patch.object(
+                repair_module.shutil, "rmtree", side_effect=_interrupt_on_fourth
+            ):
+                executed = repair_module.clean_worktrees(dry_run=False, plan=plan)
+
+            self.assertTrue(executed["interrupted"])
+            self.assertFalse(executed["ok"])
+            # #1 reopened (skipped), #2 symlink (skipped), #3 removed, #4 interrupted.
+            self.assertEqual(executed["removed_worktrees"], ["bug-P0001-3"])
+            self.assertEqual(executed["remaining_worktrees"], ["bug-P0001-4"])
+            self.assertTrue((wt_root / "bug-P0001-1").is_dir())
+            self.assertTrue((wt_root / "bug-P0001-2").is_symlink())
+            self.assertTrue((outside / "keep.txt").is_file())
+            self.assertFalse((wt_root / "bug-P0001-3").exists())
+            self.assertTrue((wt_root / "bug-P0001-4").is_dir())
+
+            # git worktree prune MUST have run in finally despite KeyboardInterrupt.
+            wt_list = git(repo_dir, "worktree", "list", "--porcelain")
+            self.assertNotIn("bug-P0001-3", wt_list)
+            self.assertIn("bug-P0001-4", wt_list)
+
 
 class CleanupMergedRepairTests(unittest.TestCase):
     def setUp(self):

@@ -1749,6 +1749,67 @@ def _format_bytes(size: int) -> str:
     return f"{size} B"
 
 
+def _make_clean_progress_callback(prog):
+    last_phase = ""
+
+    def _on_progress(event) -> None:
+        nonlocal last_phase
+        phase = str(event.phase)
+        force = phase != last_phase
+        last_phase = phase
+        if phase == "scan":
+            prog.update(
+                f"正在扫描历史隔离工作树（{event.item or '全部项目'}）…",
+                current=None,
+                total=None,
+                force=force,
+            )
+        elif phase == "size":
+            prog.update(
+                f"统计占盘空间：{event.item} · 累计 {_format_bytes(int(event.bytes_done))}",
+                current=int(event.current),
+                total=int(event.total),
+                force=force,
+            )
+        elif phase == "branches":
+            prog.update(
+                f"检查已合入修复分支：{event.item}",
+                current=int(event.current),
+                total=int(event.total),
+                force=force,
+            )
+        elif phase == "remove":
+            prog.update(
+                f"清理工作树：{event.item} · 已释放 {_format_bytes(int(event.bytes_done))} / {_format_bytes(int(event.bytes_total))}",
+                current=int(event.current),
+                total=int(event.total),
+                force=force,
+            )
+        elif phase == "prune":
+            prog.update(
+                f"清理 Git worktree 元数据：{event.item}",
+                current=int(event.current),
+                total=int(event.total),
+                force=force,
+            )
+        elif phase == "delete_branches":
+            prog.update(
+                f"删除已合入分支：{event.item}",
+                current=int(event.current),
+                total=int(event.total),
+                force=force,
+            )
+        elif phase == "cancelling":
+            prog.update(
+                f"收到中断信号，正在完成当前目录 {event.item} 并收尾（再次 Ctrl+C 强制退出）…",
+                current=int(event.current),
+                total=int(event.total),
+                force=True,
+            )
+
+    return _on_progress
+
+
 def _clean_worktrees_command(args: argparse.Namespace, ui: UI) -> int:
     from .. import repair
 
@@ -1757,22 +1818,28 @@ def _clean_worktrees_command(args: argparse.Namespace, ui: UI) -> int:
     confirmed = bool(getattr(args, "yes", False))
     include_branches = bool(getattr(args, "branches", False))
     requested_pid = (getattr(args, "project", None) or "").strip() or None
+    scope = requested_pid or "全部项目"
 
-    preview = repair.clean_worktrees(
-        project_id=requested_pid,
-        include_branches=include_branches,
-        dry_run=True,
-    )
+    with ui.progress(
+        f"正在扫描历史隔离工作树（{scope}）…",
+        enabled=not as_json,
+    ) as prog:
+        preview = repair.clean_worktrees(
+            project_id=requested_pid,
+            include_branches=include_branches,
+            dry_run=True,
+            on_progress=_make_clean_progress_callback(prog),
+        )
     candidates = list(preview["candidates"])  # type: ignore[arg-type]
     merged_branches = list(preview["merged_branches"])  # type: ignore[arg-type]
     planned_bytes = int(preview["planned_bytes"])  # type: ignore[arg-type]
+    planned_skipped = len(preview["skipped"])  # type: ignore[arg-type]
 
     if dry_run or (not candidates and not merged_branches):
         if as_json:
             print(json.dumps(preview, ensure_ascii=False, indent=2))
             return 0
         title = "历史隔离工作树检查（预览）" if dry_run else "历史隔离工作树清理"
-        scope = requested_pid or "全部项目"
         if ui.styled:
             ui.banner(title, scope)
             ui.kv(
@@ -1832,7 +1899,7 @@ def _clean_worktrees_command(args: argparse.Namespace, ui: UI) -> int:
 
     if not confirmed:
         if ui.styled:
-            ui.banner("确认清理历史隔离工作树", requested_pid or "全部项目")
+            ui.banner("确认清理历史隔离工作树", scope)
             ui.kv(
                 "待清理工作树",
                 f"{len(candidates)} 个（预计释放 {_format_bytes(planned_bytes)}）",
@@ -1855,23 +1922,50 @@ def _clean_worktrees_command(args: argparse.Namespace, ui: UI) -> int:
         if not ui.confirm("确认执行清理？", default=False):
             raise KeyboardInterrupt
 
-    executed = repair.clean_worktrees(
-        project_id=requested_pid,
-        include_branches=include_branches,
-        dry_run=False,
-    )
+    with ui.progress(
+        f"正在清理 {len(candidates)} 个历史隔离工作树…",
+        enabled=not as_json,
+    ) as prog:
+        executed = repair.clean_worktrees(
+            project_id=requested_pid,
+            include_branches=include_branches,
+            dry_run=False,
+            plan=preview,
+            on_progress=_make_clean_progress_callback(prog),
+        )
     if as_json:
         print(json.dumps(executed, ensure_ascii=False, indent=2))
-        return 0
+        return 130 if executed.get("interrupted") else 0
     removed_cnt = len(executed["removed_worktrees"])  # type: ignore[arg-type]
     reclaimed_str = _format_bytes(int(executed["reclaimed_bytes"]))  # type: ignore[arg-type]
     deleted_br = list(executed["deleted_branches"])  # type: ignore[arg-type]
+    remaining_cnt = len(executed.get("remaining_worktrees") or [])  # type: ignore[arg-type]
+    extra_skipped = max(0, len(executed["skipped"]) - planned_skipped)  # type: ignore[arg-type]
+    if executed.get("interrupted"):
+        if ui.styled:
+            ui.banner("已中断历史工作树清理", scope)
+            ui.warn("收到中断信号，已安全停止并完成已删仓库的 worktree 元数据清理。")
+            ui.ok(
+                f"已移除 {removed_cnt}/{len(candidates)} 个历史工作树，释放空间 {reclaimed_str}，剩余 {remaining_cnt} 个未处理。"
+            )
+            if include_branches and deleted_br:
+                ui.ok(f"已删除 {len(deleted_br)} 条已合入主分支的本地修复分支。")
+            ui.end()
+        else:
+            print(
+                f"已中断清理：已移除 {removed_cnt}/{len(candidates)} 个历史工作树，释放 {reclaimed_str}，剩余 {remaining_cnt} 个未处理。"
+            )
+        return 130
     if ui.styled:
-        ui.banner("已完成历史工作树清理", requested_pid or "全部项目")
+        ui.banner("已完成历史工作树清理", scope)
         ui.ok(f"已移除 {removed_cnt} 个历史工作树，释放空间 {reclaimed_str}。")
+        if extra_skipped:
+            ui.warn(f"清理前复核发现 {extra_skipped} 个工作树状态已变化，已自动跳过。")
         if include_branches:
             ui.ok(f"已删除 {len(deleted_br)} 条已合入主分支的本地修复分支。")
         ui.end()
     else:
         print(f"已移除 {removed_cnt} 个历史工作树，释放 {reclaimed_str}。")
+        if extra_skipped:
+            print(f"清理前复核跳过 {extra_skipped} 个状态已变化的工作树。")
     return 0

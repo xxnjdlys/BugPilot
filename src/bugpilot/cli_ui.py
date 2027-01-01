@@ -24,6 +24,7 @@ import select
 import shutil
 import sys
 import threading
+import time
 import unicodedata
 
 try:
@@ -264,6 +265,7 @@ class UI:
         self.stderr = sys.stderr if stderr is None else stderr
 
         out_tty = _stream_isatty(self.stdout)
+        err_tty = _stream_isatty(self.stderr)
         in_tty = _stream_isatty(self.stdin)
         no_color = bool(os.environ.get("NO_COLOR"))
         force_color = os.environ.get("FORCE_COLOR", "").strip() not in ("", "0")
@@ -276,6 +278,10 @@ class UI:
         self.plain = plain or (not out_tty and not force_color)
         self.color = (
             not plain and not no_color and not dumb_term and (out_tty or force_color)
+        )
+        self.err_tty = err_tty
+        self.err_color = (
+            not plain and not no_color and not dumb_term and (err_tty or force_color)
         )
         self.styled = not self.plain
         # A captured stream can report isatty() without showing prompts to the
@@ -294,6 +300,9 @@ class UI:
             and _has_raw_tty(self.stdin)
             and (not host_tty or _has_raw_tty(self.stdout))
         )
+        self.can_animate = (
+            not plain and not dumb_term and err_tty and _has_raw_tty(self.stderr)
+        )
 
     @property
     def width(self) -> int:
@@ -307,6 +316,11 @@ class UI:
 
     def style(self, text: str, *codes: str) -> str:
         if not self.color or not codes or not text:
+            return text
+        return f"\033[{';'.join(codes)}m{text}\033[0m"
+
+    def _err_style(self, text: str, *codes: str) -> str:
+        if not self.err_color or not codes or not text:
             return text
         return f"\033[{';'.join(codes)}m{text}\033[0m"
 
@@ -483,39 +497,171 @@ class UI:
         if hint:
             self.write(f"   {self.dim(hint)}", err=True)
 
-    # ---- Spinner -------------------------------------------------------------
+    # ---- Progress & Spinner (stderr TTY only) --------------------------------
 
     @contextmanager
-    def spinner(self, text: str):
-        if not (self.styled and self.raw_tty):
+    def _suppress_echo(self):
+        """Temporarily disable TTY input echo during progress rendering while keeping
+        ISIG (Ctrl+C) active, and discard buffered impatient keystrokes on exit."""
+        if termios is None or not (self.can_confirm and _has_raw_tty(self.stdin)):
             yield
             return
-        stop = threading.Event()
-        stream = self.stdout
+        try:
+            fd = self.stdin.fileno()
+            old_attrs = termios.tcgetattr(fd)
+        except (
+            OSError,
+            ValueError,
+            AttributeError,
+            io.UnsupportedOperation,
+            termios.error,
+        ):
+            yield
+            return
+        new_attrs = list(old_attrs)
+        new_attrs[3] = new_attrs[3] & ~termios.ECHO & ~getattr(termios, "ECHONL", 0)
+        try:
+            termios.tcsetattr(fd, termios.TCSANOW, new_attrs)
+        except (OSError, termios.error):
+            yield
+            return
+        try:
+            yield
+        finally:
+            try:
+                termios.tcflush(fd, termios.TCIFLUSH)
+            except (OSError, termios.error):
+                pass
+            try:
+                termios.tcsetattr(fd, termios.TCSANOW, old_attrs)
+            except (OSError, termios.error):
+                pass
 
-        def _spin() -> None:
+    def _format_progress_line(
+        self,
+        frame_char: str,
+        text: str,
+        current: int | None,
+        total: int | None,
+    ) -> str:
+        rail = self._err_style("│", "2")
+        frame = self._err_style(frame_char, "36")
+        if total is not None and total > 0:
+            cur = max(0, min(current or 0, total))
+            bar_w = 12
+            filled = int(round(bar_w * cur / total))
+            bar = self._err_style("█" * filled, "36") + self._err_style(
+                "░" * (bar_w - filled), "2"
+            )
+            counter = self._err_style(f"{cur}/{total}", "1")
+            body = f"{rail}  {frame} [{bar}] {counter}"
+            if text:
+                body += f"  {text}"
+        else:
+            body = f"{rail}  {frame} {text}" if text else f"{rail}  {frame}"
+        return truncate(body, self.width - 1)
+
+    @contextmanager
+    def progress(
+        self,
+        text: str = "",
+        *,
+        min_interval: float = 0.08,
+        enabled: bool = True,
+    ):
+        """Render transient indeterminate/determinate progress on stderr TTY.
+
+        Automatically degrades to a no-op when stderr is not a real TTY, when
+        --plain / TERM=dumb is active, or when enabled=False (e.g. --json).
+        Redraws are throttled to at most once per min_interval seconds unless a
+        forced phase transition arrives.
+        """
+        lock = threading.Lock()
+        state: dict[str, object] = {
+            "text": text,
+            "current": None,
+            "total": None,
+            "force": False,
+        }
+        wake = threading.Event()
+        active = enabled and self.can_animate
+
+        class _ProgressHandle:
+            def update(
+                self,
+                new_text: str,
+                *,
+                current: int | None = None,
+                total: int | None = None,
+                force: bool = False,
+            ) -> None:
+                if not active:
+                    return
+                with lock:
+                    state["text"] = new_text
+                    state["current"] = current
+                    state["total"] = total
+                    if force:
+                        state["force"] = True
+                if force:
+                    wake.set()
+
+        handle = _ProgressHandle()
+        if not active:
+            yield handle
+            return
+
+        stop = threading.Event()
+        stream = self.stderr
+        interval = max(0.05, float(min_interval))
+
+        def _render_loop() -> None:
             idx = 0
+            last_draw = 0.0
             try:
                 stream.write("\033[?25l")
                 stream.flush()
                 while not stop.is_set():
-                    frame = self.cyan(_FRAMES[idx % len(_FRAMES)])
-                    line = truncate(f"{self.dim('│')}  {frame} {text}", self.width - 1)
-                    stream.write(f"\r\033[2K{line}")
-                    stream.flush()
-                    idx += 1
-                    stop.wait(0.08)
+                    with lock:
+                        cur_text = str(state["text"])
+                        cur_val = state["current"]
+                        cur_tot = state["total"]
+                        forced = bool(state["force"])
+                        state["force"] = False
+                    now = time.monotonic()
+                    if last_draw == 0.0 or forced or (now - last_draw) >= interval:
+                        line = self._format_progress_line(
+                            _FRAMES[idx % len(_FRAMES)],
+                            cur_text,
+                            cur_val if isinstance(cur_val, int) else None,
+                            cur_tot if isinstance(cur_tot, int) else None,
+                        )
+                        stream.write(f"\r\033[2K{line}")
+                        stream.flush()
+                        last_draw = now
+                        idx += 1
+                    wake.clear()
+                    remaining = max(0.01, interval - (time.monotonic() - last_draw))
+                    if wake.wait(remaining):
+                        continue
             finally:
                 stream.write("\r\033[2K\033[?25h")
                 stream.flush()
 
-        worker = threading.Thread(target=_spin, daemon=True)
-        worker.start()
-        try:
+        with self._suppress_echo():
+            worker = threading.Thread(target=_render_loop, daemon=True)
+            worker.start()
+            try:
+                yield handle
+            finally:
+                stop.set()
+                wake.set()
+                worker.join(timeout=1.0)
+
+    @contextmanager
+    def spinner(self, text: str):
+        with self.progress(text):
             yield
-        finally:
-            stop.set()
-            worker.join(timeout=1.0)
 
     # ---- Interactive prompts -------------------------------------------------
 
