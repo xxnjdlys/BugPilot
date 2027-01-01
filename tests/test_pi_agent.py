@@ -16,6 +16,7 @@ import unittest
 from unittest.mock import patch
 
 from bugpilot import agents, isolation, pi_agent
+from bugpilot.models import DescriptionDraft
 import pi_stub
 
 
@@ -753,6 +754,35 @@ class PiAgentTest(unittest.TestCase):
 class PiAgentParseTest(unittest.TestCase):
     def setUp(self):
         self.enterContext(patch.object(isolation, "bash_env", return_value={}))
+
+    def test_description_prompt_examples_separate_observations_from_choices(self):
+        examples = [
+            DescriptionDraft.model_validate_json(line.removeprefix("示例输出："))
+            for line in pi_agent._DESCRIPTION_PROMPT.splitlines()
+            if line.startswith("示例输出：")
+        ]
+        # The reporter hasn't said which side saw two messages.
+        messages = next((d for d in examples if "两条消息" in d.description), None)
+        self.assertIsNotNone(messages, "缺少消息出现在哪一方尚不明确的示例")
+        self.assertNotIn("对方", messages.description)
+        self.assertNotIn("【预期行为】", messages.description)
+        self.assertIsNotNone(messages.question)
+        self.assertTrue(any("对方" in c.text for c in messages.question.choices))
+
+        # Choosing a delayed response must not contradict a guessed one in the draft.
+        player = next((d for d in examples if "下一首" in d.description), None)
+        self.assertIsNotNone(player, "缺少未说清哪个对象变化慢的示例")
+        self.assertIsNotNone(player.question)
+        self.assertNotIn("【预期行为】", player.description)
+        for detail in ("歌名", "声音"):
+            self.assertNotIn(detail, player.description)
+            self.assertTrue(any(detail in c.text for c in player.question.choices))
+
+        # A stated goal belongs in the draft and needs no further confirmation.
+        scroll = next((d for d in examples if "滚动位置" in d.description), None)
+        self.assertIsNotNone(scroll, "缺少用户已说明滚动位置预期的示例")
+        self.assertIn("【预期行为】", scroll.description)
+        self.assertIsNone(scroll.question)
 
     def test_logs_refuse_linked_files_before_truncation(self):
         root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
