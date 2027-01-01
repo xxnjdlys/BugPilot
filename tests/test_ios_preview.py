@@ -270,7 +270,7 @@ class IosProjectBuildTest(IosBuildCase):
             "fix": "a" * 40,
         }
         with (
-            patch.object(ios.wechat, "_repo", return_value=repo) as validated,
+            patch.object(ios.wechat, "preview_repo", return_value=repo) as validated,
             patch.object(ios.repair, "_git") as git_check,
         ):
             self.assertIs(ios._repo(row, self.root / "git-home"), repo)

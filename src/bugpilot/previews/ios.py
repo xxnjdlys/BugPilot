@@ -1277,7 +1277,7 @@ def _control_hashes(source: Path) -> dict[str, str]:
     project/workspace integration metadata, whereas repair-commit modifications to all
     `IOS_CONTROL` paths are already blocked upfront in `_repo()`.
     """
-    hashes = wechat._control_hashes(source)
+    hashes = wechat.control_hashes(source)
     skip_dirs = {
         "node_modules",
         ".dart_tool",
@@ -1307,7 +1307,7 @@ def _repo(row: dict, git_home: Path) -> repair.Repo:
     """Validate the source commit and the build control plane. Project-level baseline
     heads may be root or merge commits, so only issue repairs have a parent diff here."""
     try:
-        repo = wechat._repo(row, git_home)
+        repo = wechat.preview_repo(row, git_home)
     except PreviewError as exc:
         if "微信预览" in str(exc):
             raise PreviewError(str(exc).replace("微信预览", "iOS 预览")) from None
@@ -1896,7 +1896,7 @@ class Executor(shared.BuildExecutor):
 
         with db.connect() as conn:
             cfg = dict(config(conn, pid))
-            registered_repos = wechat._registered(conn)
+            registered_repos = shared.registered_repos(conn)
             deny = shared.default_deny(registered_repos)
             repo_toolchains = dict(
                 guides.load_for_project(conn, pid)

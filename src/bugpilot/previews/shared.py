@@ -42,21 +42,7 @@ WORKER = "wechat-worker"
 LOG_LIMIT = 8 * 1024 * 1024
 DIAG_LIMIT = 4096
 LOG_TRUNCATED = "\n[日志超过 8 MiB，已停止写入]\n".encode()
-# Commands the build sandbox refuses outright: they reach other apps or the host itself.
-_HOST_TOOLS = (
-    "/usr/bin/osascript",
-    "/usr/bin/open",
-    "/usr/bin/automator",
-    "/bin/launchctl",
-    "/usr/bin/security",
-    "/usr/bin/defaults",
-    "/usr/bin/sudo",
-    "/usr/bin/su",
-    "/usr/sbin/installer",
-    "/usr/sbin/systemsetup",
-    "/usr/sbin/spctl",
-    "/usr/sbin/nvram",
-)
+_HOST_TOOLS = isolation.HOST_BLOCKED_TOOLS
 FLUTTER_CONTROL_RE = re.compile(
     r"(?:^|/)(?:pubspec\.ya?ml|pubspec\.lock|\.fvmrc|\.fvm/fvm_config\.json|"
     r"build\.ya?ml|l10n\.ya?ml)$|(?:^|/)hooks/"
@@ -817,110 +803,53 @@ def extract(
     return count
 
 
-def _q(value) -> str:
-    return json.dumps(str(value), ensure_ascii=False)
+sandbox_profile = isolation.sandbox_profile
 
 
-def _paths(paths, kind="subpath") -> str:
-    return " ".join(f"({kind} {_q(path)})" for path in dict.fromkeys(paths))
+def registered_repos(conn) -> list[str]:
+    return [
+        repo["path"]
+        for (raw,) in conn.execute("SELECT repos FROM projects")
+        for repo in json.loads(raw)
+    ]
 
 
-def sandbox_profile(
-    *,
-    deny: list[Path],
-    read: list[Path],
-    write: list[Path],
-    network: str,
-    write_literals: list[Path] = (),
-    allow_security_cli: bool = False,
-    allow_xcode_darwin_dirs: bool = False,
-) -> str:
-    """Seatbelt profile of one sandboxed step.
+def node_env(node: Path, home: Path, tmp: Path, cache: Path) -> dict[str, str]:
+    """Complete isolated environment for sandboxed npm/Node build steps."""
+    return {
+        "PATH": f"{node.parent}:/usr/bin:/bin:/usr/sbin:/sbin",
+        "HOME": str(home),
+        "TMPDIR": str(tmp),
+        "LANG": "en_US.UTF-8",
+        "CI": "true",
+        "SSL_CERT_FILE": "/private/etc/ssl/cert.pem",
+        "npm_config_cache": str(cache),
+        "npm_config_userconfig": str(home / ".npmrc"),
+        "npm_config_globalconfig": str(home / "npmrc-global"),
+        "npm_config_registry": "https://registry.npmjs.org",
+        "npm_config_update_notifier": "false",
+        "npm_config_audit": "false",
+        "npm_config_fund": "false",
+        "GIT_CONFIG_NOSYSTEM": "1",
+        "GIT_CONFIG_GLOBAL": os.devnull,
+        "GIT_TERMINAL_PROMPT": "0",
+    }
 
-    `deny` paths are unreadable first (the user directory, every registered repository, the
-    data root, all previews and caches); `read` and `write` are allowed back in that order,
-    so a step sees only its own run, its runtime and the listed directories. A writable
-    directory is readable too: a working directory the process may not read makes getcwd
-    fail with EPERM. `network` is
-    "none" (no sockets at all), "https" (outbound 443 and DNS only, loopback refused),
-    "local" (443 and DNS, plus this machine's own addresses on any port: a build command
-    may run a local daemon such as Gradle's; nothing else on the LAN) or "outbound" (the
-    trusted code step may connect out; nothing listens or binds)."""
-    if sys.platform != "darwin" or not os.access(isolation.SANDBOX, os.X_OK):
-        raise isolation.IsolationError("缺少可用的 macOS sandbox-exec")
-    explicit_allowed = [*read, *write]
-    darwin_rw_read = ""
-    darwin_rw_write = ""
-    extra_meta_sources: list[Path] = []
-    if allow_xcode_darwin_dirs:
-        # `xcrun`, `xcodebuild`, `ibtool`, `actool` and Foundation atomic writes query
-        # kernel `confstr(_CS_DARWIN_USER_TEMP_DIR / _CACHE_DIR)` and `/private/tmp`
-        # directly (ignoring TMPDIR). Re-applying `deny` immediately after `darwin_dirs`
-        # and before explicit `read`/`write` keeps `BUGPILOT_HOME`, sibling previews,
-        # worktrees and registered repositories unreadable/unwritable even when located
-        # under `/private/var/folders/.../T`.
-        user_tmp = isolation._user_temp().resolve()
-        darwin_cache = (user_tmp.parent / "C").resolve()
-        darwin_dirs = [user_tmp, darwin_cache, Path("/private/tmp").resolve()]
-        extra_meta_sources.extend(darwin_dirs)
-        darwin_paths = _paths(darwin_dirs)
-        deny_paths = _paths(Path(path).resolve() for path in deny)
-        darwin_rw_read = (
-            f"(allow file-read* {darwin_paths})\n(deny file-read* {deny_paths})\n"
-        )
-        darwin_rw_write = (
-            f"(allow file-write* {darwin_paths})\n(deny file-write* {deny_paths})\n"
-        )
-    # Seatbelt names no address but "*" and "localhost", and "localhost" is every address
-    # of this machine, the LAN ones included.
-    outbound = (
-        "(deny network*)\n"
-        '(allow network-outbound (remote ip "*:443"))\n'
-        '(allow network-outbound (remote ip "*:53"))\n'
-        '(allow network-outbound (literal "/private/var/run/mDNSResponder"))\n'
-        '(allow file-read* file-write* (literal "/private/var/run/mDNSResponder"))\n'
-    )
-    rules = {
-        "none": "(deny network*)",
-        "https": outbound + '(deny network-outbound (remote ip "localhost:*"))',
-        "local": outbound + '(allow network-outbound (remote ip "localhost:*"))\n'
-        '(allow network-bind (local ip "localhost:*"))\n'
-        '(allow network-inbound (local ip "localhost:*"))',
-        "outbound": "(deny network-inbound)\n(deny network-bind)",
-    }[network]
-    metadata = _paths(
-        [
-            parent
-            for path in (*explicit_allowed, *extra_meta_sources, *write_literals)
-            for parent in Path(path).resolve().parents
-        ],
-        "literal",
-    )
-    literal_writes = (
-        " "
-        + _paths(
-            [Path(path).resolve() for path in write_literals],
-            "literal",
-        )
-        if write_literals
-        else ""
-    )
-    blocked_tools = (
-        tuple(tool for tool in _HOST_TOOLS if tool != "/usr/bin/security")
-        if allow_security_cli
-        else _HOST_TOOLS
-    )
-    return f"""(version 1)
-(allow default)
-(deny file-read* {_paths(Path(path).resolve() for path in deny)})
-{darwin_rw_read}(allow file-read* {_paths(Path(path).resolve() for path in explicit_allowed)})
-(allow file-read-metadata {metadata})
-{rules}
-(deny file-write*)
-{darwin_rw_write}(allow file-write* {_paths([*(Path(path).resolve() for path in write), Path("/dev")])}{literal_writes})
-(deny appleevent-send)
-(deny process-exec {_paths(blocked_tools, "literal")})
-"""
+
+def empty_npm_config(home: Path) -> None:
+    """Pin user and global npm config to clean private empty files."""
+    for name in (".npmrc", "npmrc-global"):
+        (home / name).touch(mode=0o600)
+
+
+def read_json_dict(path: Path) -> dict:
+    try:
+        value = json.loads(path.read_bytes())
+    except (OSError, ValueError) as exc:
+        raise PreviewError(f"{path.name} 无法解析") from exc
+    if not isinstance(value, dict):
+        raise PreviewError(f"{path.name} 无法解析")
+    return value
 
 
 @dataclass(frozen=True)
@@ -2533,20 +2462,12 @@ def clone_tree_if_missing(src: Path, dest: Path) -> bool:
     private_dir(dest.parent)
     temp = dest.parent / f".{dest.name}.{secrets.token_hex(4)}.tmp"
     try:
-        proc = subprocess.run(
-            ["/bin/cp", "-cR", str(resolved_src), str(temp)],
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            timeout=30,
-            check=False,
-        )
-        if proc.returncode != 0 or not temp.is_dir():
+        if not host.copy_tree_cow(resolved_src, temp, timeout=30):
             shutil.rmtree(temp, ignore_errors=True)
             return False
         os.replace(temp, dest)
         return True
-    except (OSError, subprocess.SubprocessError):
+    except OSError:
         shutil.rmtree(temp, ignore_errors=True)
         return False
 

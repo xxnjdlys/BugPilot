@@ -1493,7 +1493,7 @@ def _ignored(repo: Path, git_home: Path, name: str) -> bool:
 
 def _control_hashes(source: Path) -> dict[str, str]:
     """Snapshot hashes of npm + Flutter + Gradle/script control-plane files before and after install."""
-    hashes = wechat._control_hashes(source)
+    hashes = wechat.control_hashes(source)
     skip_dirs = {
         "node_modules",
         ".dart_tool",
@@ -1522,7 +1522,7 @@ def _repo(row: dict, git_home: Path) -> repair.Repo:
     the registered baseline head, which may be a root or merge commit and has no repair
     parent to inspect; install-time control-plane checks still apply."""
     try:
-        repo = wechat._repo(row, git_home)
+        repo = wechat.preview_repo(row, git_home)
     except PreviewError as exc:
         if "微信预览" in str(exc):
             raise PreviewError(str(exc).replace("微信预览", "Android 预览")) from None
@@ -2062,7 +2062,7 @@ class Executor(shared.BuildExecutor):
                     )
                     try:
                         shared.prepare_run(run)
-                        wechat._empty_npm_config(run / "home")
+                        shared.empty_npm_config(run / "home")
                         stage = "build"
                         self._pipeline(row, run, log)
                     except Cancelled as exc:
@@ -2112,7 +2112,7 @@ class Executor(shared.BuildExecutor):
 
         with db.connect() as conn:
             cfg = dict(config(conn, pid))
-            registered_repos = wechat._registered(conn)
+            registered_repos = shared.registered_repos(conn)
             deny = shared.default_deny(registered_repos)
             repo_toolchains = dict(
                 guides.load_for_project(conn, pid)
@@ -2183,7 +2183,7 @@ class Executor(shared.BuildExecutor):
                     "\n== 依赖安装 ==\n== 已通过 APFS 写时复制复用受管锁文件依赖快照 ==\n".encode()
                 )
             else:
-                env = wechat._env(node, home, tmp, npm_cache)
+                env = shared.node_env(node, home, tmp, npm_cache)
                 profile = shared.sandbox_profile(
                     deny=deny,
                     read=[source, home, tmp, runtime, npm_cache],

@@ -432,7 +432,9 @@ class ProjectBuildTest(AndroidCase):
             "fix": "a" * 40,
         }
         with (
-            patch.object(android.wechat, "_repo", return_value=repo) as validated,
+            patch.object(
+                android.wechat, "preview_repo", return_value=repo
+            ) as validated,
             patch.object(android.repair, "_git") as git_check,
         ):
             self.assertIs(android._repo(row, self.root / "git-home"), repo)

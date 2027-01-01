@@ -202,20 +202,9 @@ def _version_probe(executable, scope, *, python=False):
         for directory in (*read_scopes, *lib_aliases)
         for parent in directory.parents
     )
-    executable_rule = f"(literal {json.dumps(str(target))})"
-    reads = " ".join(
-        f"(subpath {json.dumps(str(directory))})" for directory in read_scopes
-    )
-    ancestors = " ".join(
-        f"(literal {json.dumps(str(directory))})" for directory in metadata
-    )
-    profile = f"""(version 1)
-(deny default)
-(allow process-exec {executable_rule})
-(allow file-read* (literal "/") (literal "/dev/null") (literal "/dev/urandom") {reads})
-(allow file-read-metadata {ancestors})
-(allow sysctl-read)
-"""
+    from . import isolation
+
+    profile = isolation.probe_sandbox_profile(target, read_scopes, tuple(metadata))
     args = ("-I", "-S") if python else ()
     return _probe([str(_SANDBOX), "-p", profile, str(target), *args, "--version"])
 

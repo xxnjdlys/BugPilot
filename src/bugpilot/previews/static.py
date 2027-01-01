@@ -352,7 +352,7 @@ def _detect_node_recipe(directory: Path, root: Path) -> dict | None:
     supported = (
         locks == ["package-lock.json"]
         and _safe_file(install_root / "package-lock.json", root) is not None
-        and wechat._npm_manager_supported(pkg)
+        and wechat.npm_manager_supported(pkg)
     )
     if supported and install_root != directory:
         try:
@@ -361,7 +361,7 @@ def _detect_node_recipe(directory: Path, root: Path) -> dict | None:
             )
         except ValueError:
             parent = None
-        supported = isinstance(parent, dict) and wechat._npm_manager_supported(parent)
+        supported = isinstance(parent, dict) and wechat.npm_manager_supported(parent)
     legacy_vite = (
         rel_dir == "."
         and flavor == "vue"
@@ -1087,11 +1087,11 @@ def _declaration_tests(source: Path) -> list:
     plan = SimpleNamespace(block=blocks.append)
     pins = []
     for name in (".node-version", ".nvmrc", ".n-node-version"):
-        text = wechat._text(source / name)
+        text = wechat.read_bounded_text(source / name)
         if text is not None:
             pins.append((name, text.strip().removeprefix("v")))
     tests = detect._pins(plan, pins)
-    package = wechat._json(source / "package.json")
+    package = shared.read_json_dict(source / "package.json")
     engines = package.get("engines")
     declared = bool(pins)
     if isinstance(engines, dict) and "node" in engines:
@@ -1127,10 +1127,10 @@ def _resolve_node(source: Path) -> tuple[Path, Path, str]:
         return node, npm, version
     tests = _declaration_tests(source)
     for candidate, path, _ in sorted(
-        wechat._scoped_nodes(), key=lambda item: item[0], reverse=True
+        wechat.scoped_nodes(), key=lambda item: item[0], reverse=True
     ):
         if _supported(candidate) and all(test(candidate) for test in tests):
-            return path, wechat._npm(path), ".".join(map(str, candidate))
+            return path, wechat.npm_for_node(path), ".".join(map(str, candidate))
     raise PreviewError(
         "没有符合仓库声明且满足 24.20.0 <= Node.js < 25 的已安装版本；不会自动安装运行时"
     )
@@ -1150,13 +1150,13 @@ def _resolve_node_flexible(
     except PreviewError as exc:
         if "未声明 Node.js 版本" not in str(exc):
             raise
-    candidates = sorted(wechat._scoped_nodes(), key=lambda item: item[0], reverse=True)
+    candidates = sorted(wechat.scoped_nodes(), key=lambda item: item[0], reverse=True)
     if not candidates:
         raise PreviewError(
             "本机未找到受信任的 Node.js 安装（支持 n、nvm、fnm、Volta、mise、asdf 或 Homebrew）"
         )
     version, node, _ = candidates[0]
-    return node, wechat._npm(node), ".".join(map(str, version))
+    return node, wechat.npm_for_node(node), ".".join(map(str, version))
 
 
 def _preflight(source: Path) -> str:
@@ -1175,15 +1175,15 @@ def _preflight(source: Path) -> str:
     for name in _ENV_FILES:
         if os.path.lexists(source / name):
             raise PreviewError(f"不接受仓库生产环境配置 {name}")
-    wechat._manifest(source, "build")
-    package = wechat._json(source / "package.json")
+    wechat.validate_node_manifest(source, "build")
+    package = shared.read_json_dict(source / "package.json")
     if "workspaces" in package:
         raise PreviewError("不支持多包工作区")
     scripts = package.get("scripts")
     script = scripts.get("build") if isinstance(scripts, dict) else None
     if not isinstance(script, str) or script.strip() != "vite build":
         raise PreviewError("根 package.json 的 build 脚本必须恰为 vite build")
-    lock = wechat._json(source / "package-lock.json")
+    lock = shared.read_json_dict(source / "package-lock.json")
     level = lock.get("lockfileVersion")
     if isinstance(level, bool) or level != 3:
         raise PreviewError("只支持 lockfileVersion 3 的 package-lock.json")
@@ -1558,11 +1558,11 @@ def _build_legacy_vite(
         home, tmp, cache = session / "home", session / "tmp", session / "cache"
         for folder in (home, tmp, cache):
             shared.private_dir(folder)
-        wechat._empty_npm_config(home)
+        shared.empty_npm_config(home)
         _copy_cache(host_cache, cache / "_cacache")
         runtime = node.resolve().parent.parent
         deny = shared.default_deny(repos)
-        before = wechat._control_hashes(source)
+        before = wechat.control_hashes(source)
         with shared.RunLog(log) as run_log:
             try:
                 run_log.write(
@@ -1573,7 +1573,7 @@ def _build_legacy_vite(
                     "依赖安装",
                     [node, npm, "ci", "--offline", "--ignore-scripts"],
                     source,
-                    wechat._env(node, home, tmp, cache),
+                    shared.node_env(node, home, tmp, cache),
                     shared.sandbox_profile(
                         deny=deny,
                         read=[source, home, tmp, runtime, cache],
@@ -1584,7 +1584,7 @@ def _build_legacy_vite(
                     cancel=cancel,
                     on_start=on_start,
                 )
-                if wechat._control_hashes(source) != before:
+                if wechat.control_hashes(source) != before:
                     raise PreviewError(
                         "安装阶段改写了 package.json、锁文件或构建配置，已停止"
                     )
@@ -1600,7 +1600,7 @@ def _build_legacy_vite(
                     [node, str(vite), "build"],
                     source,
                     {
-                        **wechat._env(node, home, tmp, tmp / "npm-cache"),
+                        **shared.node_env(node, home, tmp, tmp / "npm-cache"),
                         "npm_config_registry": "https://registry.invalid",
                     },
                     shared.sandbox_profile(
@@ -1617,7 +1617,7 @@ def _build_legacy_vite(
                     raise Cancelled("已取消")
                 shared.private_dir(dist.parent)
                 staging = dist.parent / f".{dist.name}.{secrets.token_hex(6)}.tmp"
-                wechat._copy_tree(source / "dist", staging)
+                wechat.copy_dist_tree(source / "dist", staging)
                 _require_index(staging)
                 if os.path.lexists(dist):
                     os.rmdir(dist)
@@ -1704,7 +1704,7 @@ def build(
                     if rel_dist == ".":
                         _copy_direct_tree(origin, staging, root_mode=True)
                     else:
-                        wechat._copy_tree(origin, staging)
+                        wechat.copy_dist_tree(origin, staging)
                     _require_index(staging)
                     if os.path.lexists(dist):
                         os.rmdir(dist)
@@ -1785,7 +1785,7 @@ def build(
                         raise PreviewError(f"构建完成但未找到产物目录：{rel_dist}")
                     shared.private_dir(dist.parent)
                     staging = dist.parent / f".{dist.name}.{secrets.token_hex(6)}.tmp"
-                    wechat._copy_tree(out_dir, staging)
+                    wechat.copy_dist_tree(out_dir, staging)
                     _require_index(staging)
                     if os.path.lexists(dist):
                         os.rmdir(dist)
@@ -1799,7 +1799,7 @@ def build(
         # mode == "node"
         script_name = config["script"]
         install_root, _ = _node_lock_scope(project_dir, source)
-        wechat._manifest(
+        wechat.validate_node_manifest(
             install_root, script_name, source=source, script_root=project_dir
         )
 
@@ -1808,7 +1808,7 @@ def build(
         )
         command, scope = shared.npm_command(node, npm, source, install_root)
         runtime = node.resolve().parent.parent
-        wechat._empty_npm_config(home)
+        shared.empty_npm_config(home)
 
         install_net = config["install_network"]
         if install_net == "none":
@@ -1861,7 +1861,7 @@ def build(
                                 label,
                                 install_argv,
                                 install_root,
-                                wechat._env(node, home, tmp, cache),
+                                shared.node_env(node, home, tmp, cache),
                                 install_profile,
                                 INSTALL_SECONDS,
                                 cancel=cancel,
@@ -1895,7 +1895,7 @@ def build(
                     )
                     build_reads.extend(restored_reads)
 
-                build_env = wechat._env(node, home, tmp, tmp / "npm-cache")
+                build_env = shared.node_env(node, home, tmp, tmp / "npm-cache")
                 if config["build_network"] == "none":
                     build_env["npm_config_registry"] = "https://registry.invalid"
                 _run_step(
@@ -1921,7 +1921,7 @@ def build(
                     raise PreviewError(f"构建完成但未找到产物目录：{rel_dist}")
                 shared.private_dir(dist.parent)
                 staging = dist.parent / f".{dist.name}.{secrets.token_hex(6)}.tmp"
-                wechat._copy_tree(out_dir, staging)
+                wechat.copy_dist_tree(out_dir, staging)
                 _require_index(staging)
                 if os.path.lexists(dist):
                     os.rmdir(dist)

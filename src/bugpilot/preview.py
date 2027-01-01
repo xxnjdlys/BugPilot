@@ -688,42 +688,8 @@ def sandbox_profile(
     main_home: Path, runtime: Path, writable: list[Path], *, outbound: bool
 ) -> str:
     """Allow the installed runtime but never the production DB, logs or credentials."""
-    main_home = main_home.resolve()
-    runtime = runtime.resolve()
-    secrets_paths = [Path(path).resolve() for path in isolation.agent_secrets()]
-    deny = " ".join(
-        f"(subpath {json.dumps(str(path))})" for path in dict.fromkeys(secrets_paths)
-    )
-    allow = [runtime, *writable]
-    reads = " ".join(
-        f"(subpath {json.dumps(str(path.resolve()))})" for path in dict.fromkeys(allow)
-    )
-    writes = " ".join(
-        f"(subpath {json.dumps(str(path.resolve()))})"
-        for path in dict.fromkeys(
-            [
-                *writable,
-                isolation._user_temp(),
-                Path("/private/var/tmp"),
-                Path("/private/tmp"),
-                Path("/dev"),
-            ]
-        )
-    )
-    metadata = " ".join(
-        f"(literal {json.dumps(str(parent))})"
-        for path in allow
-        for parent in path.resolve().parents
-    )
-    network = "" if outbound else "(deny network-outbound)\n"
-    return f"""(version 1)
-(allow default)
-(deny file-read* {deny})
-(allow file-read* {reads})
-(allow file-read-metadata {metadata})
-{network}(deny file-write*)
-(allow file-write* {writes})
-"""
+    _ = main_home.resolve()
+    return isolation.preview_sandbox_profile(runtime, writable, outbound=outbound)
 
 
 def _is_lan_preview_url(url: object) -> bool:

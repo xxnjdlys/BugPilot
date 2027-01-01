@@ -285,12 +285,7 @@ def _path(repo) -> str:
     return getattr(repo, "path", None) or repo["path"]
 
 
-def _registered(conn) -> list[str]:
-    return [
-        repo["path"]
-        for (raw,) in conn.execute("SELECT repos FROM projects")
-        for repo in json.loads(raw)
-    ]
+_registered = shared.registered_repos
 
 
 def parse_robots(raw: str | int) -> tuple[str, list[int]]:
@@ -667,33 +662,8 @@ def project_info(conn, row, repos: list[dict]) -> WechatProject:
     return value
 
 
-def _env(node: Path, home: Path, tmp: Path, cache: Path) -> dict:
-    """The whole environment of a sandboxed npm step: nothing is inherited, so no proxy,
-    NODE_OPTIONS, NODE_PATH or package-manager credential reaches it."""
-    return {
-        "PATH": f"{node.parent}:/usr/bin:/bin:/usr/sbin:/sbin",
-        "HOME": str(home),
-        "TMPDIR": str(tmp),
-        "LANG": "en_US.UTF-8",
-        "CI": "true",
-        "SSL_CERT_FILE": "/private/etc/ssl/cert.pem",
-        "npm_config_cache": str(cache),
-        "npm_config_userconfig": str(home / ".npmrc"),
-        "npm_config_globalconfig": str(home / "npmrc-global"),
-        "npm_config_registry": "https://registry.npmjs.org",
-        "npm_config_update_notifier": "false",
-        "npm_config_audit": "false",
-        "npm_config_fund": "false",
-        "GIT_CONFIG_NOSYSTEM": "1",
-        "GIT_CONFIG_GLOBAL": os.devnull,
-        "GIT_TERMINAL_PROMPT": "0",
-    }
-
-
-def _empty_npm_config(home: Path) -> None:
-    """用户级与全局 npm 配置固定指向本轮受控空文件。"""
-    for name in (".npmrc", "npmrc-global"):
-        (home / name).touch(mode=0o600)
+_env = shared.node_env
+_empty_npm_config = shared.empty_npm_config
 
 
 def setup() -> Path:
@@ -1691,14 +1661,7 @@ def _manifest(
             raise PreviewError(f"依赖 {name} 不来自受支持的公共 HTTPS 包源")
 
 
-def _json(path: Path) -> dict:
-    try:
-        value = json.loads(path.read_bytes())
-    except (OSError, ValueError) as exc:
-        raise PreviewError(f"{path.name} 无法解析") from exc
-    if not isinstance(value, dict):
-        raise PreviewError(f"{path.name} 无法解析")
-    return value
+_json = shared.read_json_dict
 
 
 def _control_hashes(source: Path) -> dict[str, str]:
@@ -3168,3 +3131,14 @@ def _node_summary(repos: list[dict], fallback: str, project_dir: str = "") -> st
     except PreviewError as exc:
         return str(exc)
     return f"{version}（{'仓库声明' if origin == 'repo' else '兜底版本'}）"
+
+
+# Public cross-preview helpers shared by static/android/ios preview executors.
+control_hashes = _control_hashes
+copy_dist_tree = _copy_tree
+npm_for_node = _npm
+npm_manager_supported = _npm_manager_supported
+preview_repo = _repo
+read_bounded_text = _text
+scoped_nodes = _scoped_nodes
+validate_node_manifest = _manifest

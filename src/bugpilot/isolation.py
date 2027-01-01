@@ -5,18 +5,36 @@ and Git metadata that verification needs. Outbound access is limited to DNS, 443
 and local test services. This profile assumes trusted projects and package caches.
 """
 
+from collections.abc import Iterable, Sequence
+from dataclasses import dataclass
 import json
 import os
 from pathlib import Path
 import shutil
 import stat
 import subprocess
+import sys
 
 from . import host
 
 
 SANDBOX = host.MACOS_SANDBOX
 SYSTEM_PATH = "/usr/bin:/bin:/usr/sbin:/sbin"
+# Commands every build/repair sandbox refuses outright: they reach other apps or the host itself.
+HOST_BLOCKED_TOOLS = (
+    "/usr/bin/osascript",
+    "/usr/bin/open",
+    "/usr/bin/automator",
+    "/bin/launchctl",
+    "/usr/bin/security",
+    "/usr/bin/defaults",
+    "/usr/bin/sudo",
+    "/usr/bin/su",
+    "/usr/sbin/installer",
+    "/usr/sbin/systemsetup",
+    "/usr/sbin/spctl",
+    "/usr/sbin/nvram",
+)
 AGENT_TIMEOUT = 900
 DEFAULT_BASH_TIMEOUT = 180
 MAX_BASH_TIMEOUT = 420
@@ -428,6 +446,172 @@ def _runtime_paths(home: Path) -> list[Path]:
     return directories
 
 
+def _q(value) -> str:
+    return json.dumps(str(value), ensure_ascii=False)
+
+
+def _paths(paths: Iterable[Path | str], kind: str = "subpath") -> str:
+    return " ".join(f"({kind} {_q(path)})" for path in dict.fromkeys(paths))
+
+
+@dataclass(frozen=True)
+class SandboxSpec:
+    deny: tuple[Path, ...]
+    read: tuple[Path, ...]
+    write: tuple[Path, ...]
+    network: str
+    write_literals: tuple[Path, ...] = ()
+    allow_security_cli: bool = False
+    allow_xcode_darwin_dirs: bool = False
+
+
+def render_sandbox_profile(spec: SandboxSpec) -> str:
+    """Render a macOS Seatbelt profile from a declarative SandboxSpec."""
+    if sys.platform != "darwin" or not os.access(SANDBOX, os.X_OK):
+        raise IsolationError("缺少可用的 macOS sandbox-exec")
+    explicit_allowed = [*spec.read, *spec.write]
+    darwin_rw_read = ""
+    darwin_rw_write = ""
+    extra_meta_sources: list[Path] = []
+    if spec.allow_xcode_darwin_dirs:
+        # `xcrun`, `xcodebuild`, `ibtool`, `actool` and Foundation atomic writes query
+        # kernel `confstr(_CS_DARWIN_USER_TEMP_DIR / _CACHE_DIR)` and `/private/tmp`
+        # directly (ignoring TMPDIR). Re-applying `deny` immediately after `darwin_dirs`
+        # and before explicit `read`/`write` keeps `BUGPILOT_HOME`, sibling previews,
+        # worktrees and registered repositories unreadable/unwritable even when located
+        # under `/private/var/folders/.../T`.
+        user_tmp = _user_temp().resolve()
+        darwin_cache = (user_tmp.parent / "C").resolve()
+        darwin_dirs = [user_tmp, darwin_cache, Path("/private/tmp").resolve()]
+        extra_meta_sources.extend(darwin_dirs)
+        darwin_paths = _paths(darwin_dirs)
+        deny_paths = _paths(Path(path).resolve() for path in spec.deny)
+        darwin_rw_read = (
+            f"(allow file-read* {darwin_paths})\n(deny file-read* {deny_paths})\n"
+        )
+        darwin_rw_write = (
+            f"(allow file-write* {darwin_paths})\n(deny file-write* {deny_paths})\n"
+        )
+    outbound = (
+        "(deny network*)\n"
+        '(allow network-outbound (remote ip "*:443"))\n'
+        '(allow network-outbound (remote ip "*:53"))\n'
+        '(allow network-outbound (literal "/private/var/run/mDNSResponder"))\n'
+        '(allow file-read* file-write* (literal "/private/var/run/mDNSResponder"))\n'
+    )
+    rules = {
+        "none": "(deny network*)",
+        "https": outbound + '(deny network-outbound (remote ip "localhost:*"))',
+        "local": outbound
+        + '(allow network-outbound (remote ip "localhost:*"))\n'
+        + '(allow network-bind (local ip "localhost:*"))\n'
+        + '(allow network-inbound (local ip "localhost:*"))',
+        "outbound": "(deny network-inbound)\n(deny network-bind)",
+    }[spec.network]
+    metadata = _paths(
+        [
+            parent
+            for path in (*explicit_allowed, *extra_meta_sources, *spec.write_literals)
+            for parent in Path(path).resolve().parents
+        ],
+        "literal",
+    )
+    literal_writes = (
+        " " + _paths([Path(path).resolve() for path in spec.write_literals], "literal")
+        if spec.write_literals
+        else ""
+    )
+    blocked_tools = (
+        tuple(tool for tool in HOST_BLOCKED_TOOLS if tool != "/usr/bin/security")
+        if spec.allow_security_cli
+        else HOST_BLOCKED_TOOLS
+    )
+    return f"""(version 1)
+(allow default)
+(deny file-read* {_paths(Path(path).resolve() for path in spec.deny)})
+{darwin_rw_read}(allow file-read* {_paths(Path(path).resolve() for path in explicit_allowed)})
+(allow file-read-metadata {metadata})
+{rules}
+(deny file-write*)
+{darwin_rw_write}(allow file-write* {_paths([*(Path(path).resolve() for path in spec.write), Path("/dev")])}{literal_writes})
+(deny appleevent-send)
+(deny process-exec {_paths(blocked_tools, "literal")})
+"""
+
+
+def sandbox_profile(
+    *,
+    deny: Sequence[Path],
+    read: Sequence[Path],
+    write: Sequence[Path],
+    network: str,
+    write_literals: Sequence[Path] = (),
+    allow_security_cli: bool = False,
+    allow_xcode_darwin_dirs: bool = False,
+) -> str:
+    """Seatbelt profile of one sandboxed build/repair step."""
+    return render_sandbox_profile(
+        SandboxSpec(
+            deny=tuple(deny),
+            read=tuple(read),
+            write=tuple(write),
+            network=network,
+            write_literals=tuple(write_literals),
+            allow_security_cli=allow_security_cli,
+            allow_xcode_darwin_dirs=allow_xcode_darwin_dirs,
+        )
+    )
+
+
+def preview_sandbox_profile(
+    runtime: Path, writable: Sequence[Path], *, outbound: bool
+) -> str:
+    """Allow the installed runtime for self-preview while blocking DB, logs and secrets."""
+    runtime = runtime.resolve()
+    secrets_paths = [Path(path).resolve() for path in agent_secrets()]
+    deny = _paths(secrets_paths)
+    allow = [runtime, *writable]
+    reads = _paths(path.resolve() for path in allow)
+    writes = _paths(
+        path.resolve()
+        for path in [
+            *writable,
+            _user_temp(),
+            Path("/private/var/tmp"),
+            Path("/private/tmp"),
+            Path("/dev"),
+        ]
+    )
+    metadata = _paths(
+        (parent for path in allow for parent in path.resolve().parents), "literal"
+    )
+    network = "" if outbound else "(deny network-outbound)\n"
+    return f"""(version 1)
+(allow default)
+(deny file-read* {deny})
+(allow file-read* {reads})
+(allow file-read-metadata {metadata})
+{network}(deny file-write*)
+(allow file-write* {writes})
+"""
+
+
+def probe_sandbox_profile(
+    target: Path, read_scopes: Sequence[Path], metadata: Sequence[Path]
+) -> str:
+    """Minimal read-only Seatbelt profile for probing a host toolchain binary's --version."""
+    executable_rule = f"(literal {_q(target)})"
+    reads = _paths(read_scopes)
+    ancestors = _paths(metadata, "literal")
+    return f"""(version 1)
+(deny default)
+(allow process-exec {executable_rule})
+(allow file-read* (literal "/") (literal "/dev/null") (literal "/dev/urandom") {reads})
+(allow file-read-metadata {ancestors})
+(allow sysctl-read)
+"""
+
+
 def bash_profile(task, sources, session, cwd=None, secrets=(), *, readonly_git=True):
     """Apply the build sandbox's local-test policy to Agent and guide commands (Git metadata read-only by default)."""
     from . import db
@@ -478,7 +662,7 @@ def bash_profile(task, sources, session, cwd=None, secrets=(), *, readonly_git=T
             root.is_relative_to(path) or path.is_relative_to(root) for path in hidden
         )
     ]
-    profile = shared.sandbox_profile(
+    profile = sandbox_profile(
         deny=[
             home,
             _user_temp(),

@@ -778,3 +778,57 @@ def maven_mirror_recommended(*, probe_timeout: float = 2.5) -> bool:
             timeout=probe_timeout
         )
     return not _cached_maven_official_reachable
+
+
+def copy_tree_cow(src: Path, dest: Path, *, timeout: int = 30) -> bool:
+    """Copy a directory using platform copy-on-write when supported (APFS / Linux reflink)."""
+    argv = (
+        ["/bin/cp", "-cR", str(src), str(dest)]
+        if sys.platform == "darwin"
+        else ["cp", "--reflink=auto", "-R", str(src), str(dest)]
+    )
+    try:
+        proc = subprocess.run(
+            argv,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=timeout,
+            check=False,
+        )
+        return proc.returncode == 0 and dest.is_dir()
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
+def copy_to_clipboard(text: str) -> bool:
+    """Copy text to the host system clipboard (macOS pbcopy, Linux wl-copy/xclip/xsel)."""
+    candidates: list[list[str]] = []
+    if sys.platform == "darwin":
+        pbcopy = shutil.which("pbcopy") or "/usr/bin/pbcopy"
+        if Path(pbcopy).is_file():
+            candidates.append([pbcopy])
+    else:
+        for cmd in (
+            ["wl-copy"],
+            ["xclip", "-selection", "clipboard"],
+            ["xsel", "--clipboard", "--input"],
+        ):
+            resolved = shutil.which(cmd[0])
+            if resolved:
+                candidates.append([resolved, *cmd[1:]])
+    for argv in candidates:
+        try:
+            proc = subprocess.run(
+                argv,
+                input=text,
+                text=True,
+                capture_output=True,
+                check=False,
+                timeout=3,
+            )
+            if proc.returncode == 0:
+                return True
+        except (OSError, subprocess.SubprocessError):
+            continue
+    return False

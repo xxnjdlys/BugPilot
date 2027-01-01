@@ -22,7 +22,6 @@ from pathlib import Path
 import re
 import select
 import shutil
-import subprocess
 import sys
 import threading
 import unicodedata
@@ -49,13 +48,20 @@ BUG_STATUS_META: dict[str, tuple[str, str]] = {
 
 RUN_RESULT_META: dict[str, tuple[str, str]] = {
     "running": ("运行中", "cyan"),
+    "queued": ("排队中", "yellow"),
+    "starting": ("启动中", "cyan"),
+    "building": ("构建中", "cyan"),
+    "uploading": ("上传中", "cyan"),
     "finished": ("已完成", "green"),
     "modified": ("已修改", "green"),
     "ready": ("就绪", "green"),
+    "released": ("已发布", "green"),
+    "merged": ("已合入", "green"),
     "retest": ("待复测", "yellow"),
     "more": ("待补充", "yellow"),
     "waiting": ("等待中", "yellow"),
     "manual": ("转人工", "magenta"),
+    "interrupted": ("已中断", "yellow"),
     "failed": ("失败", "red"),
     "error": ("异常", "red"),
     "stopped": ("已停止", "dim"),
@@ -64,6 +70,7 @@ RUN_RESULT_META: dict[str, tuple[str, str]] = {
 RUN_STAGE_LABELS: dict[str, str] = {
     "prepare": "准备",
     "agent": "修复",
+    "validate": "校验",
     "commit": "提交",
     "preview": "Web 预览",
     "wechat": "微信预览",
@@ -234,22 +241,10 @@ def _read_key(fd: int) -> str:
 
 
 def copy_to_clipboard(text: str) -> bool:
-    """Copy text to the macOS pasteboard via pbcopy."""
-    pbcopy = shutil.which("pbcopy") or "/usr/bin/pbcopy"
-    if not Path(pbcopy).is_file():
-        return False
-    try:
-        proc = subprocess.run(
-            [pbcopy],
-            input=text,
-            text=True,
-            capture_output=True,
-            check=False,
-            timeout=3,
-        )
-        return proc.returncode == 0
-    except (OSError, subprocess.SubprocessError):
-        return False
+    """Copy text to the host system clipboard."""
+    from . import host
+
+    return host.copy_to_clipboard(text)
 
 
 class UI:
@@ -833,9 +828,9 @@ class UI:
                 self.write("请输入有效序号（如 1,3），或输入 0 清空。")
 
         nav_hint = hint or (
-            "↑↓ 移动 · 空格 勾选 · Enter 确认 · Esc 取消"
+            "↑↓ 移动 · 空格 勾选 · a 全选 · Enter 确认 · Esc 取消"
             if allow_cancel
-            else "↑↓ 移动 · 空格 勾选 · Enter 确认"
+            else "↑↓ 移动 · 空格 勾选 · a 全选 · Enter 确认"
         )
         max_visible = max(
             5, min(12, shutil.get_terminal_size(fallback=(96, 28)).lines - 6)
