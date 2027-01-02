@@ -521,14 +521,64 @@ it('旧复测操作返回 409 时提示并加载当前版本，不自动重试�
   expect(view.text()).toContain('待复测')
 })
 
+it('描述按 Markdown 展示标题、强调、列表和代码', async () => {
+  const description = [
+    '## 保存失败',
+    '',
+    '点击 **保存** 后返回 `500`',
+    '1. 打开设置',
+    '2. 点击保存',
+    '检查结果：',
+    '- 表单_未清空_',
+    '验收标准：提示可重试。',
+    '> 参考[说明](https://example.invalid/help)',
+    '',
+    '```',
+    'retry(false)',
+    '```',
+  ].join('\n')
+  const view = openIssue([], [], { bug: { ...bug, description } })
+  await flushPromises()
+
+  const detail = view.get('[data-od-id="issue-details"]')
+  expect(detail.findAll('h1,h2,h3,h4,h5,h6').map((heading) => heading.text())).toContain('保存失败')
+  expect(detail.get('strong').text()).toBe('保存')
+  expect(detail.findAll('ol li').map((item) => item.text())).toEqual(['打开设置', '点击保存'])
+  expect(detail.get('ul li').text()).toBe('表单未清空')
+  expect(detail.get('ul em').text()).toBe('未清空')
+  expect(detail.get('blockquote a').attributes('href')).toBe('https://example.invalid/help')
+  expect(detail.get('code').text()).toBe('500')
+  expect(detail.get('pre code').text()).toBe('retry(false)')
+})
+
+it('描述保留普通换行和 HTML 原文，不加载 Markdown 图片', async () => {
+  const description = [
+    '首次保存\n再次保存',
+    'order_item_id = 2 * 3 * 4',
+    '<b>提示</b>',
+    '![截图](https://example.invalid/shot.png)',
+    '[路径](file:///tmp/demo)',
+  ].join('\n\n')
+  const view = openIssue([], [], { bug: { ...bug, description } })
+  await flushPromises()
+
+  const detail = view.get('[data-od-id="issue-details"]')
+  expect(detail.element.innerHTML).toMatch(/首次保存(?:\n|<br>\s*)再次保存/)
+  expect(detail.text()).toContain('order_item_id = 2 * 3 * 4')
+  expect(detail.text()).toContain('<b>提示</b>')
+  expect(detail.find('img, a').exists()).toBe(false)
+})
+
 describe('问题详情的复制反馈', () => {
   it('复制结果用浮层 toast 显示，工具栏下方不再插入提示行', async () => {
     const writeText = vi.fn().mockResolvedValue(undefined)
     vi.stubGlobal('navigator', { clipboard: { writeText } })
-    const view = openIssue()
+    const description = '## 保存失败\n\n点击 **保存**'
+    const view = openIssue([], [], { bug: { ...bug, description } })
     await flushPromises()
     await copyDetail(view)
     expect(writeText).toHaveBeenCalledOnce()
+    expect(writeText).toHaveBeenCalledWith(expect.stringContaining(description))
     const region = document.body.querySelector('.toast-region')
     expect(region?.getAttribute('role')).toBe('status')
     expect(region?.getAttribute('aria-live')).toBe('polite')

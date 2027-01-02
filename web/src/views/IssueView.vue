@@ -9,6 +9,7 @@ import AsyncState from '../components/AsyncState.vue'
 import ConfirmDialog from '../components/ConfirmDialog.vue'
 import IssueActions from '../components/IssueActions.vue'
 import IssueBuildPreview from '../components/IssueBuildPreview.vue'
+import IssueDescription from '../components/IssueDescription.vue'
 import IssuePreview from '../components/IssuePreview.vue'
 import IssueWechatPreview from '../components/IssueWechatPreview.vue'
 import IssueReply from '../components/IssueReply.vue'
@@ -441,7 +442,7 @@ async function copyDetail() {
               </div>
               <div class="detail-copy">
                 <h3>描述</h3>
-                <p class="pre-wrap">{{ detail.data.value.bug.description }}</p>
+                <IssueDescription :text="detail.data.value.bug.description" />
               </div>
               <div v-if="detail.data.value.bug.steps" class="detail-copy">
                 <h3>复现步骤</h3>
