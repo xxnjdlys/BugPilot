@@ -521,6 +521,46 @@ it('旧复测操作返回 409 时提示并加载当前版本，不自动重试�
   expect(view.text()).toContain('待复测')
 })
 
+it('历史描述自动区分首行标题、修改范围和带正文的验收标准', async () => {
+  const description = [
+    '【入口布局优化】',
+    '保留原有状态。',
+    '1. 调整入口位置',
+    '严格限制修改范围：',
+    '- 保留顶部插图',
+    '验收标准：点击 **预约** 能打开详情。',
+  ].join('\r\n')
+  const view = openIssue([], [], { bug: { ...bug, description } })
+  await flushPromises()
+
+  const detail = view.get('[data-od-id="issue-details"]')
+  expect(detail.get('h4').text()).toBe('入口布局优化')
+  expect(detail.get('h5').text()).toBe('严格限制修改范围：')
+  expect(detail.get('ol li').text()).toBe('调整入口位置')
+  expect(detail.get('ul li').text()).toBe('保留顶部插图')
+  expect(detail.findAll('strong').map((item) => item.text())).toEqual(['验收标准：', '预约'])
+  expect(detail.text()).toContain('验收标准：点击 预约 能打开详情。')
+})
+
+it('历史描述不把正文中的括号、任意冒号和代码识别成标题', async () => {
+  const description = [
+    '【提醒】点击后没有响应',
+    '【重试】',
+    '日志地址：',
+    '```',
+    '修改范围：',
+    '验收标准：保留原文',
+    '```',
+  ].join('\n')
+  const view = openIssue([], [], { bug: { ...bug, description } })
+  await flushPromises()
+
+  const detail = view.get('[data-od-id="issue-details"]')
+  expect(detail.find('h4, h5, strong').exists()).toBe(false)
+  expect(detail.text()).toContain('【提醒】点击后没有响应\n【重试】\n日志地址：')
+  expect(detail.get('pre code').text()).toBe('修改范围：\n验收标准：保留原文')
+})
+
 it('描述按 Markdown 展示标题、强调、列表和代码', async () => {
   const description = [
     '## 保存失败',

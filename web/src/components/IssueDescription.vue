@@ -7,6 +7,7 @@ type Block = {
   tag: 'p' | 'ol' | 'ul' | 'blockquote' | 'pre' | 'h4' | 'h5' | 'h6'
   lines: string[]
   start?: number
+  acceptanceLabel?: string
 }
 
 const blocks = computed(() => {
@@ -19,7 +20,8 @@ const blocks = computed(() => {
       else current.lines.push(line)
       continue
     }
-    if (!line.trim()) {
+    const trimmed = line.trim()
+    if (!trimmed) {
       current = undefined
       continue
     }
@@ -34,6 +36,26 @@ const blocks = computed(() => {
     if (heading?.[1] && heading[2]) {
       const level = heading[1].length
       result.push({ tag: level === 1 ? 'h4' : level === 2 ? 'h5' : 'h6', lines: [heading[2]] })
+      current = undefined
+      continue
+    }
+    const title = result.length === 0 && /^【([^【】]+)】$/.exec(trimmed)?.[1]
+    if (title) {
+      result.push({ tag: 'h4', lines: [title] })
+      continue
+    }
+    if (
+      /^(?:问题描述|问题现象|复现步骤|实际结果|预期结果|期望结果|(?:严格限制)?修改范围)[:：]$/.test(
+        trimmed,
+      )
+    ) {
+      result.push({ tag: 'h5', lines: [trimmed] })
+      current = undefined
+      continue
+    }
+    const acceptanceLabel = /^验收标准[:：]/.exec(trimmed)?.[0]
+    if (acceptanceLabel) {
+      result.push({ tag: 'p', acceptanceLabel, lines: [trimmed.slice(acceptanceLabel.length)] })
       current = undefined
       continue
     }
@@ -79,7 +101,10 @@ function Inline({ text }: { text: string }) {
         <li v-for="(line, j) in block.lines" :key="j"><Inline :text="line" /></li>
       </template>
       <code v-else-if="block.tag === 'pre'">{{ block.lines.join('\n') }}</code>
-      <Inline v-else :text="block.lines.join('\n')" />
+      <template v-else>
+        <strong v-if="block.acceptanceLabel" class="acceptance">{{ block.acceptanceLabel }}</strong>
+        <Inline :text="block.lines.join('\n')" />
+      </template>
     </component>
   </div>
 </template>
@@ -87,7 +112,8 @@ function Inline({ text }: { text: string }) {
 <style scoped lang="scss">
 .description {
   display: grid;
-  gap: 10px;
+  gap: 12px;
+  line-height: 1.75;
   grid-template-columns: minmax(0, 1fr);
 }
 .description > * {
@@ -98,9 +124,18 @@ h5,
 h6 {
   font: 800 15px/1.4 var(--font-black);
 }
-h4,
+h4 {
+  font-size: 20px;
+}
 h5 {
   font-size: 17px;
+}
+.acceptance {
+  background: var(--yellow-soft);
+  border-radius: var(--r);
+  padding: 2px 0 2px 5px;
+  margin-right: 4px;
+  font-family: var(--font-black);
 }
 ol,
 ul {
@@ -108,7 +143,7 @@ ul {
   padding-left: 1.65em;
 }
 li + li {
-  margin-top: 4px;
+  margin-top: 6px;
 }
 blockquote {
   padding-left: 12px;
