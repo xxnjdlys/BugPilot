@@ -47,14 +47,14 @@ describe('项目页提示', () => {
     expect(view.find('manual-run-button-stub').exists()).toBe(true)
     view.unmount()
   })
-  it('由 Agent 自行验证的项目显示普通提示和原因，不再是暂停警告', async () => {
+  it('有自验原因时页头保留 Agent 状态，问题列表不显示横幅和原因', async () => {
     const view = mountLayout({ ...project, unverified: [reason] })
     await flushPromises()
-    expect(view.text()).toContain('自动修复由 Agent 执行')
-    expect(view.text()).toContain('此项目的修复由 Agent 自行验证')
-    expect(view.text()).toContain(reason)
+    expect(view.get('header').text()).toContain('自动修复由 Agent 执行')
+    expect(view.text()).not.toContain('此项目的修复由 Agent 自行验证')
+    expect(view.text()).not.toContain(reason)
     expect(view.text()).not.toContain('自动修复暂不可用')
-    expect(view.get('.project-notice').classes()).not.toContain('notice-warn')
+    expect(view.find('.project-notice').exists()).toBe(false)
     view.unmount()
   })
 
@@ -90,7 +90,7 @@ describe('项目页提示', () => {
     verified.unmount()
   })
 
-  it('默认 Agent 仓库未列原因时仍显示 Agent 提示而不显示旧警告', async () => {
+  it('Agent 仓库未列自验原因时页头仍显示 Agent 状态，问题列表不显示横幅', async () => {
     const agent = mountLayout({
       ...project,
       unverified: [],
@@ -110,11 +110,9 @@ describe('项目页提示', () => {
       ],
     })
     await flushPromises()
-    expect(agent.text()).toContain('自动修复由 Agent 执行')
-    expect(agent.text()).toContain('此项目的修复由 Agent 自行验证')
-    expect(agent.find('.project-notice').exists()).toBe(true)
-    expect(agent.get('.project-notice').classes()).not.toContain('notice-warn')
-    expect(agent.findAll('.project-notice li')).toHaveLength(0)
+    expect(agent.get('header').text()).toContain('自动修复由 Agent 执行')
+    expect(agent.text()).not.toContain('此项目的修复由 Agent 自行验证')
+    expect(agent.find('.project-notice').exists()).toBe(false)
     agent.unmount()
   })
 

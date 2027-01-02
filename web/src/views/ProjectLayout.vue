@@ -2,7 +2,6 @@
 import {
   AlertTriangle,
   Boxes,
-  Bot,
   Eye,
   Globe,
   History,
@@ -135,19 +134,6 @@ const hasHeaderActions = computed(() => Boolean(workspace.user?.admin) || !isRep
             <code class="mono">bugpilot resume --project {{ project.id }}</code>
             重新检测并恢复自动修复。
           </p>
-        </div>
-      </div>
-      <div
-        v-else-if="agentMode && route.name === 'project'"
-        class="notice project-notice"
-        role="status"
-      >
-        <Bot :size="17" />
-        <div>
-          <strong>此项目的修复由 Agent 自行验证，BugPilot 不做独立验证。</strong>
-          <ul v-if="project.unverified?.length">
-            <li v-for="reason in project.unverified" :key="reason">{{ reason }}</li>
-          </ul>
         </div>
       </div>
       <RouterView v-slot="{ Component }"
