@@ -478,6 +478,26 @@ class RuntimeTests(unittest.TestCase):
         self.assertEqual(passed["PATH"].split(os.pathsep)[0], str(py.parent))
         self.assertIn(str(self.root), passed["PYTHONPATH"].split(os.pathsep))
 
+    def test_longer_timeout_is_limited_to_heavy_macos_actions_modules(self):
+        for platform, actions, module, seconds in (
+            ("darwin", "true", "test_release_merge", 420),
+            ("darwin", "true", "test_wechat_preview", 420),
+            ("darwin", "true", "test_cli", 420),
+            ("darwin", "true", "test_probe", 240),
+            ("darwin", "false", "test_release_merge", 240),
+            ("linux", "true", "test_release_merge", 240),
+        ):
+            with (
+                self.subTest(platform=platform, actions=actions, module=module),
+                patch.object(sys, "platform", platform),
+                patch.dict(os.environ, GITHUB_ACTIONS=actions),
+                patch.object(check, "_run_process_group") as run,
+            ):
+                check._run_isolated_unittest(
+                    self.root, Path(sys.executable), module, {}, threading.Event()
+                )
+                self.assertEqual(run.call_args.kwargs["timeout"], seconds)
+
     def test_unittest_report_distinguishes_live_skips_and_empty_modules(self):
         result = check.TaskResult(
             "unittest:test_worker",

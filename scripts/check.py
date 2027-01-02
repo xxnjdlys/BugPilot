@@ -384,12 +384,19 @@ def _run_isolated_unittest(
             # transient hostname can block every request that builds a LAN URL.
             BUGPILOT_LAN_IP="",
         )
+        # These suites spawn enough subprocesses to exceed four minutes when
+        # competing for CPU on a shared macOS Actions runner.
+        slow_ci_module = (
+            sys.platform == "darwin"
+            and os.getenv("GITHUB_ACTIONS") == "true"
+            and module in {"test_release_merge", "test_wechat_preview", "test_cli"}
+        )
         return _run_process_group(
             f"unittest:{module}",
             [str(python_bin), "-P", "-m", "unittest", "-v", module],
             cwd=root,
             env=test_env,
-            timeout=240,
+            timeout=420 if slow_ci_module else 240,
             cancel=cancel,
         )
 
