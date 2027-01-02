@@ -416,6 +416,7 @@ class WorkerTest(unittest.TestCase):
         )
 
     def test_legacy_checks_registration_is_repaired_by_the_agent_without_checks(self):
+        pi_stub.install(self)
         with db.connect(write=True) as conn:
             repos = json.loads(projects.find(conn, "P0001")["repos"])
             repos[0].update(

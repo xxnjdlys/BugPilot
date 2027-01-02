@@ -1,6 +1,7 @@
 import io
 import json
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -1249,12 +1250,12 @@ class StopTest(unittest.TestCase):
         self.home = root / "data"
         self.env = dict(os.environ, HOME=str(self.user), BUGPILOT_HOME=str(self.home))
 
-    def cli(self, *args):
+    def cli(self, *args, source=db.RELEASE):
         return subprocess.run(
             [sys.executable, "-P", "-m", "bugpilot", *args],
             env={
                 **self.env,
-                "PYTHONPATH": str(Path(db.__file__).resolve().parents[1]),
+                "PYTHONPATH": str(source / "src"),
             },
             capture_output=True,
             text=True,
@@ -1330,10 +1331,20 @@ class StopTest(unittest.TestCase):
         if probe.returncode != 0:
             self.skipTest("requires a logged-in macOS GUI session")
         self.home.mkdir(mode=0o700)
-        release = self.home / "versions/v1"
+        # A successful stop reads the installed database for tunnel hints.
+        # Run the CLI from that same release, including on clean CI hosts.
+        release = self.home / "versions" / f"{bugpilot.__version__}-test"
         (release / ".install").mkdir(parents=True)
         (self.home / ".installed-by-bugpilot").write_bytes(install.MARKER)
-        (self.home / "current").symlink_to(Path("versions") / "v1")
+        (self.home / "current").symlink_to(Path("versions") / release.name)
+        shutil.copytree(db.RELEASE / "src/bugpilot", release / "src/bugpilot")
+        (release / "scripts").mkdir()
+        shutil.copyfile(install.__file__, release / "scripts/install.py")
+        (release / ".install/bugpilot").write_bytes(
+            install.wrapper_data(self.home, "/usr/bin", "demo.local", "")
+        )
+        with patch.dict(os.environ, self.env), patch.object(db, "RELEASE", release):
+            db.setup()
         plists = {
             label: self.user / "Library/LaunchAgents" / f"{label}.plist"
             for label in install.LABELS
@@ -1347,7 +1358,7 @@ class StopTest(unittest.TestCase):
             plists[label].parent.mkdir(parents=True, exist_ok=True)
             plists[label].write_bytes(content)
             (release / ".install" / label).write_bytes(content)
-        result = self.cli("stop")
+        result = self.cli("stop", source=release)
         loaded = any(
             subprocess.run(
                 ["/bin/launchctl", "print", f"{domain}/{label}"], capture_output=True

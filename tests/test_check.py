@@ -474,6 +474,7 @@ class RuntimeTests(unittest.TestCase):
                 self.root, py, "test_probe", env, threading.Event()
             )
         passed = run.call_args.kwargs["env"]
+        self.assertEqual(passed["BUGPILOT_LAN_IP"], "")
         self.assertEqual(passed["PATH"].split(os.pathsep)[0], str(py.parent))
         self.assertIn(str(self.root), passed["PYTHONPATH"].split(os.pathsep))
 

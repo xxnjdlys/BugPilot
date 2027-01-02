@@ -50,7 +50,19 @@ jobs:
       - name: Install frontend dependencies
         run: npm --prefix web ci
       - name: Run full L2 check
-        run: .venv/bin/python scripts/check.py --full
+        run: |
+          # Sandbox discovery deliberately ignores arbitrary PATH entries. Use
+          # the setup actions' pinned runtimes in supported, versioned layouts.
+          HOME="$(mktemp -d "$RUNNER_TEMP/bugpilot-home.XXXXXX")"
+          export HOME
+          # The sandbox probe must be denied access to an existing npm config.
+          touch "$HOME/.npmrc"
+          node_root="$HOME/.n/n/versions/node/$(cat .node-version)"
+          mkdir -p "$node_root/bin" "$node_root/lib/node_modules"
+          cp "$(command -v node)" "$node_root/bin/node"
+          cp -R "$(npm root -g)/npm" "$node_root/lib/node_modules/"
+          python -m venv --copies --without-pip "$HOME/.pyenv/versions/$(cat .python-version)"
+          .venv/bin/python scripts/check.py --full
       - name: Build release tarball and verify checksum
         run: |
           .venv/bin/python scripts/package.py

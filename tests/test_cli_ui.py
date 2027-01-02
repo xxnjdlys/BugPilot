@@ -732,6 +732,10 @@ class CLIEnhancedFlowTest(unittest.TestCase):
                 if f.is_file()
             }
 
+        # Keep a service connection open throughout the comparison. Some SQLite
+        # builds create WAL sidecars on the first reader after the last close.
+        with patch.dict(os.environ, self.env):
+            self.enterContext(db.connect())
         before = saved_files()
         with (
             patch.object(db, "setup") as setup,

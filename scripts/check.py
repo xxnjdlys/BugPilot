@@ -380,6 +380,9 @@ def _run_isolated_unittest(
             XDG_DATA_HOME=str(base / "xdg-data"),
             XDG_CONFIG_HOME=str(base / "xdg-config"),
             XDG_CACHE_HOME=str(base / "xdg-cache"),
+            # Default to a loopback-only installation. Resolving the runner's
+            # transient hostname can block every request that builds a LAN URL.
+            BUGPILOT_LAN_IP="",
         )
         return _run_process_group(
             f"unittest:{module}",

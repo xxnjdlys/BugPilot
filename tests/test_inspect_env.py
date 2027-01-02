@@ -596,6 +596,8 @@ class InspectEnvTests(unittest.TestCase):
         self.assertFalse(items["go"]["sdk_ready"])
 
     def test_sdkman_exact_tag_gradle_and_maven(self):
+        # The runner may already provide Maven and Gradle via Homebrew.
+        self.enterContext(patch("bugpilot.detect._BREW", ()))
         self.init_git()
         self.install_sdkman()
         self.write("api/.sdkmanrc", "java=21.0.6-zulu\ngradle=8.12.1")
