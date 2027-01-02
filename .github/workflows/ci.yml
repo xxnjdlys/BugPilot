@@ -29,6 +29,80 @@ jobs:
       - run: npm --prefix web run build
       - run: node --test tests/site.test.mjs
 
+  linux-host:
+    name: Linux Host, Release & Dependency Prefetch
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version-file: .python-version
+      - uses: actions/setup-node@v4
+        with:
+          node-version-file: .node-version
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+      - name: Prepare Bubblewrap, user systemd and Caddy
+        working-directory: ${{ runner.temp }}
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends bubblewrap dbus-user-session apparmor
+          # Extract the binary without enabling a system-wide web server.
+          apt-get download caddy
+          dpkg-deb -x caddy_*.deb caddy
+          echo "$RUNNER_TEMP/caddy/usr/bin" >> "$GITHUB_PATH"
+          export XDG_RUNTIME_DIR="/run/user/$(id -u)"
+          if ! systemctl --user show -p Version; then
+            sudo systemctl start "user@$(id -u).service"
+            systemctl --user show -p Version
+          fi
+      - name: Build Linux package and verify checksum
+        run: |
+          caddy version
+          python -m venv .venv
+          .venv/bin/python -m pip download --only-binary=:all: -r requirements.txt -c requirements.lock -d "$RUNNER_TEMP/wheels"
+          export PIP_NO_INDEX=1 PIP_FIND_LINKS="$RUNNER_TEMP/wheels"
+          .venv/bin/python -m pip install -r requirements.txt -c requirements.lock
+          npm --prefix web ci
+          npm --prefix web run build
+          .venv/bin/python scripts/package.py
+          (cd dist && sha256sum -c *.sha256)
+      - name: Verify isolation, installation, onboarding, offline reuse and upgrades
+        shell: bash
+        run: |
+          # Ubuntu may restrict unprivileged user namespaces. Keep the system
+          # policy intact and scope any temporary exception to the packaged bwrap.
+          if ! /usr/bin/bwrap --unshare-user --ro-bind /usr /usr --symlink usr/lib /lib --symlink usr/lib64 /lib64 /usr/bin/true; then
+            test "$(cat /proc/sys/kernel/apparmor_restrict_unprivileged_userns)" = 1
+            rule='abi <abi/4.0>,
+          profile bugpilot-ci-bwrap /usr/bin/bwrap flags=(unconfined) {
+            userns,
+          }'
+            remove_profile() {
+              printf '%s\n' "$rule" | sudo /usr/sbin/apparmor_parser -R -T
+            }
+            printf '%s\n' "$rule" | sudo /usr/sbin/apparmor_parser -a -T
+            trap remove_profile EXIT
+          fi
+          sh tests/linux_host.sh
+          PYTHONPATH=src:tests:. .venv/bin/python - <<'PY'
+          import unittest
+          suite = unittest.defaultTestLoader.loadTestsFromNames([
+              "test_host", "test_linux_host", "test_guides",
+              "test_install.InstallerTests.test_onboarding_release_example_checks_the_download_before_extraction",
+          ])
+          result = unittest.TextTestRunner(verbosity=2).run(suite)
+          if not result.wasSuccessful() or result.skipped or not result.testsRun:
+              raise SystemExit("Linux checks must pass without skips")
+          PY
+          PIP_NO_INDEX=1 PIP_FIND_LINKS="$RUNNER_TEMP/wheels" \
+            .venv/bin/python tests/release.py dist/*-linux.tar.gz --linux-prefetch
+
   macos-full:
     name: Full Regression & Package Smoke (macOS)
     runs-on: macos-latest

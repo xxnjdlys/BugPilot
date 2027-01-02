@@ -119,7 +119,42 @@ def verify_sandbox_probe(release: Path, data: Path, env: dict, cwd: Path):
         )
 
 
-def verify(archive: Path, directory: Path):
+def prepare_linux_dependencies(repo: Path, user: Path):
+    # Only expose Node and npm from the selected runtime to the disposable user.
+    prefix = user / ".n"
+    (prefix / "bin").mkdir(parents=True)
+    node = Path(shutil.which("node")).resolve()
+    shutil.copy2(node, prefix / "bin/node")
+    shutil.copytree(
+        node.parent.parent / "lib/node_modules/npm",
+        prefix / "lib/node_modules/npm",
+        symlinks=True,
+    )
+    (prefix / "bin/npm").symlink_to("../lib/node_modules/npm/bin/npm-cli.js")
+    package = {
+        "name": "sandbox-fixture",
+        "version": "1.0.0",
+        "dependencies": {"is-number": "7.0.0"},
+    }
+    lock = {
+        "lockfileVersion": 3,
+        "packages": {
+            "": package,
+            "node_modules/is-number": {
+                "version": "7.0.0",
+                "resolved": "https://registry.npmjs.org/is-number/-/is-number-7.0.0.tgz",
+                "integrity": "sha512-41Cifkg6e8TylSpdtTpeLVMqvSBEVzTttHvERD741+pnZ8ANv0004MRL43QKPDlK9cGvNp6NZWZUBlbGXYxxng==",
+            },
+        },
+    }
+    (repo / "package.json").write_text(json.dumps(package))
+    (repo / "package-lock.json").write_text(json.dumps(lock))
+    (repo / "requirements.txt").write_text(
+        "idna==3.10 --hash=sha256:946d195a0d259cbba61165e88e65941f16e9b36ea6ddb97f00452bae8b1287d3\n"
+    )
+
+
+def verify(archive: Path, directory: Path, *, linux_prefetch=False):
     with archive.open("rb") as stream:
         digest = hashlib.file_digest(stream, "sha256").hexdigest()
     assert archive.with_name(archive.name + ".sha256").read_text() == (
@@ -250,6 +285,9 @@ def verify(archive: Path, directory: Path):
 
     run("git", "init", "-qb", "main")
     (repo / "README.md").write_text("# Release smoke test\n")
+    if linux_prefetch:
+        prepare_linux_dependencies(repo, user)
+        run("git", "add", "package.json", "package-lock.json", "requirements.txt")
     run("git", "add", "README.md")
     run(
         "git",
@@ -300,6 +338,37 @@ def verify(archive: Path, directory: Path):
             )
         )
         assert verified["ok"] and not (repo / "scratch").exists()
+        if linux_prefetch:
+            command = (
+                'test "$npm_config_offline" = true && test "$PIP_NO_INDEX" = 1 && '
+                "npm ci --offline --ignore-scripts --no-audit && "
+                """node -e "require('assert')(require('is-number')(42))" && """
+                'PYTHONPATH="$PIP_FIND_LINKS/idna-3.10-py3-none-any.whl" '
+                """python3 -S -c "import idna; assert idna.__version__ == '3.10'" """
+            )
+            check = (
+                cli,
+                "guide",
+                "verify",
+                "--project",
+                created["id"],
+                "--command",
+                command,
+                "--json",
+            )
+            fetched = json.loads(
+                run(
+                    *check,
+                    "--fetch-deps",
+                    "package-lock.json",
+                    "--fetch-deps",
+                    "requirements.txt",
+                )
+            )
+            assert fetched["ok"] and fetched["prefetched"] == {"npm": 1, "wheels": 1}
+            cached = json.loads(run(*check))
+            assert cached["ok"] and "prefetched" not in cached
+            print("npm and PyPI prefetch + offline reuse OK", flush=True)
     run(cli, "pause")
     assert (
         before == (repo / ".git/config").read_bytes()
@@ -448,6 +517,17 @@ assert not client.get("/api/projects/P0001").json()["enabled"]
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("archive", type=Path)
+    parser.add_argument(
+        "--linux-prefetch",
+        action="store_true",
+        help="download pinned npm and PyPI fixtures and verify offline reuse on Linux",
+    )
     args = parser.parse_args()
+    if args.linux_prefetch and sys.platform != "linux":
+        parser.error("--linux-prefetch requires Linux")
     with tempfile.TemporaryDirectory(prefix="bd-release-") as temporary:
-        verify(args.archive.resolve(), Path(temporary).resolve())
+        verify(
+            args.archive.resolve(),
+            Path(temporary).resolve(),
+            linux_prefetch=args.linux_prefetch,
+        )
