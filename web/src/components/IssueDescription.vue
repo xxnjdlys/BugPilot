@@ -102,7 +102,7 @@ function Inline({ text }: { text: string }) {
       </template>
       <code v-else-if="block.tag === 'pre'">{{ block.lines.join('\n') }}</code>
       <template v-else>
-        <strong v-if="block.acceptanceLabel" class="acceptance">{{ block.acceptanceLabel }}</strong>
+        <strong v-if="block.acceptanceLabel">{{ block.acceptanceLabel }}</strong>
         <Inline :text="block.lines.join('\n')" />
       </template>
     </component>
@@ -129,13 +129,6 @@ h4 {
 }
 h5 {
   font-size: 17px;
-}
-.acceptance {
-  background: var(--yellow-soft);
-  border-radius: var(--r);
-  padding: 2px 0 2px 5px;
-  margin-right: 4px;
-  font-family: var(--font-black);
 }
 ol,
 ul {
