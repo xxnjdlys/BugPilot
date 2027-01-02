@@ -1,5 +1,5 @@
 #!/usr/bin/env python3.13
-"""Install a BugPilot release for the current macOS user."""
+"""Install a BugPilot release for a macOS or Linux login user."""
 
 import argparse
 import ast
@@ -91,6 +91,7 @@ REQUIRED = (
     "src/bugpilot/host.py",
     "src/bugpilot/inspect_env.py",
     "src/bugpilot/isolation.py",
+    "src/bugpilot/linux_deps.py",
     "src/bugpilot/mcp_server.py",
     "src/bugpilot/mergeback.py",
     "src/bugpilot/models.py",
@@ -130,7 +131,12 @@ REQUIRED = (
 # A WeChat preview step may keep running after its executor died; services never stop
 # while one is still building, coding or refreshing.
 WECHAT_STOP_SECONDS = 45
-MARKER = b"BugPilot macOS user installation v1\n"
+LINUX = sys.platform == "linux"
+MARKER = (
+    b"BugPilot Linux user installation v1\n"
+    if LINUX
+    else b"BugPilot macOS user installation v1\n"
+)
 DATABASE = "bugpilot.sqlite3"
 UPGRADE = ".upgrade.json"
 PRIVATE_LAN = tuple(
@@ -445,6 +451,9 @@ def lan_endpoints(host, ip):
             raise InstallError(
                 "--lan-ip must be a private LAN IPv4 address (RFC 1918)."
             )
+    elif LINUX:
+        # Linux defaults to loopback. A LAN interface requires explicit selection.
+        ip = None
     else:
         route = command(["/sbin/route", "-n", "get", "default"]).stdout
         match = re.search(r"^\s*interface:\s+(en\d+)\s*$", route, re.MULTILINE)
@@ -457,6 +466,8 @@ def lan_endpoints(host, ip):
             )
             if ip:
                 break
+    if not host and LINUX:
+        host = ip or "127.0.0.1"
     if not host:
         local = command(["/usr/sbin/scutil", "--get", "LocalHostName"]).stdout.strip()
         host = f"{local}.local" if local else (ip or "localhost")
@@ -582,7 +593,7 @@ def wrapper_data(
         return f"export {name}={shlex.quote(str(value))}\n"
 
     return (
-        "#!/bin/sh\n# Managed by BugPilot's macOS installer.\nset -eu\numask 077\n"
+        "#!/bin/sh\n# Managed by BugPilot's user installer.\nset -eu\numask 077\n"
         + export("BUGPILOT_HOME", root)
         + export("BUGPILOT_LAN_HOST", host)
         + export("BUGPILOT_LAN_IP", ip or "")
@@ -619,7 +630,7 @@ def caddy_environment(root, path):
 
 def service_wrapper_data(target):
     return (
-        "#!/bin/sh\n# Managed by BugPilot's macOS installer.\n"
+        "#!/bin/sh\n# Managed by BugPilot's user installer.\n"
         f'exec {shlex.quote(str(target))} "$@"\n'
     ).encode()
 
@@ -713,7 +724,41 @@ def service_templates(
                     tool_env[key] = raw_url
             if tool_env:
                 data["EnvironmentVariables"] = tool_env
-        yield label, plistlib.dumps(data)
+        yield label, systemd_unit(data) if LINUX else plistlib.dumps(data)
+
+
+def systemd_unit(data):
+    def literal(value):
+        if any(ord(c) < 32 for c in value):
+            raise InstallError("systemd 路径或环境变量包含控制字符")
+        return value.replace("%", "%%")
+
+    def quote(value):
+        return json.dumps(literal(value), ensure_ascii=False)
+
+    # The ':' command prefix disables systemd's $VAR expansion. No shell is used.
+    argv = " ".join(quote(value) for value in data["ProgramArguments"])
+    env = {"HOME": str(Path.home()), **data.get("EnvironmentVariables", {})}
+    delay = 60 if data["Label"] == LABELS[2] else 5
+    lines = [
+        "[Unit]",
+        f"Description=BugPilot {data['Label']}",
+        "[Service]",
+        "Type=exec",
+        "UMask=0077",
+        "NoNewPrivileges=yes",
+        "WorkingDirectory=" + literal(data["WorkingDirectory"]),
+        *("Environment=" + quote(f"{k}={v}") for k, v in env.items()),
+        "ExecStart=:" + argv,
+        "StandardOutput=append:" + literal(data["StandardOutPath"]),
+        "StandardError=inherit",
+        "Restart=always",
+        f"RestartSec={delay}",
+        "TimeoutStopSec=20",
+        "[Install]",
+        "WantedBy=default.target",
+    ]
+    return ("\n".join(lines) + "\n").encode()
 
 
 def present(path):
@@ -1143,11 +1188,104 @@ def saved_tool_env(previous):
         return None
     try:
         raw = regular_bytes(previous / ".install" / LABELS[0])
+        if LINUX:
+            return dict(
+                json.loads(line.removeprefix("Environment="))
+                .replace("%%", "%")
+                .split("=", 1)
+                for line in raw.decode().splitlines()
+                if line.startswith("Environment=")
+            )
         data = plistlib.loads(raw)
         env = data.get("EnvironmentVariables")
         return env if isinstance(env, dict) else {}
     except (InstallError, plistlib.InvalidFileException, ValueError, OSError):
         return {}
+
+
+class SystemdUser:
+    """Manage only the four verified user units for this installation."""
+
+    def __init__(self, targets):
+        self.targets = targets
+        self.env = {
+            "PATH": "/usr/bin:/bin",
+            "XDG_RUNTIME_DIR": f"/run/user/{os.getuid()}",
+        }
+        paths = self._run("show", "-p", "UnitPath", "--value").split()
+        directory = next(iter(targets.values())).parent
+        if str(directory) not in paths or directory.resolve() != directory:
+            raise InstallError(
+                "systemd 用户单元目录不在当前会话搜索路径内，或包含符号链接"
+            )
+
+    def _run(self, *args):
+        return checked(
+            ["/usr/bin/systemctl", "--user", *args],
+            f"systemctl --user {args[0]} 失败，请检查用户会话及 journalctl --user",
+            env=self.env,
+            timeout=40,
+        )
+
+    def _state(self, label, owned, *, required=False):
+        path = self.targets[label]
+        props = self._run(
+            "show",
+            path.name,
+            "-p",
+            "LoadState,FragmentPath,DropInPaths,ActiveState,NeedDaemonReload",
+        )
+        state = dict(line.split("=", 1) for line in props.splitlines())
+        link = path.parent / "default.target.wants" / path.name
+        if link.parent.resolve() != link.parent or (
+            present(link)
+            and (not owned or not link.is_symlink() or link.resolve() != path)
+        ):
+            raise InstallError(f"拒绝接管其他登录自启动项：{label}")
+        if (
+            not required
+            and state.get("LoadState") == "not-found"
+            and state.get("ActiveState") == "inactive"
+        ):
+            return False
+        if (
+            not owned
+            or state.get("LoadState") != "loaded"
+            or state.get("DropInPaths") != ""
+            or state.get("FragmentPath") != str(path)
+            or state.get("NeedDaemonReload") != "no"
+        ):
+            raise InstallError(
+                f"拒绝操作非受管、手工修改或未重新加载的 systemd 服务：{label}"
+            )
+        return state["ActiveState"] != "inactive" or link.is_symlink()
+
+    def loaded(self, snapshots):
+        return [
+            label for label in self.targets if self._state(label, label in snapshots)
+        ]
+
+    def stop(self, label):
+        path = self.targets[label]
+        if self._state(label, True):
+            self._run("stop", path.name)
+        link = path.parent / "default.target.wants" / path.name
+        if link.is_symlink() and link.resolve() == path:
+            link.unlink()
+
+    def start(self, label):
+        path = self.targets[label]
+        self._run("daemon-reload")
+        self._state(label, True, required=True)
+        link = path.parent / "default.target.wants" / path.name
+        link.parent.mkdir(exist_ok=True)
+        if not link.is_symlink():
+            link.symlink_to(path)
+        try:
+            self._run("start", path.name)
+        except (Exception, KeyboardInterrupt):
+            self.stop(label)
+            raise
 
 
 class LaunchAgents:
@@ -1296,7 +1434,14 @@ def wait_for_services(
                     )
                 else:
                     connection = HTTPConnection(host, port, timeout=0.5)
-                connection.request("GET", "/healthz")
+                if expected_release and port != external_port:
+                    connection.request(
+                        "GET",
+                        "/healthz",
+                        headers={"X-BugPilot-Expected-Release": expected_release},
+                    )
+                else:
+                    connection.request("GET", "/healthz")
                 response = connection.getresponse()
                 if port == external_port:
                     healthy = (
@@ -2265,6 +2410,9 @@ def probe_upgrade_sandbox(root, release):
     """
     if os.environ.get("BUGPILOT_PREVIEW_ID") or present(root / _PREVIEW_MARKER):
         return False
+    if LINUX:
+        check_linux_host(release)
+        return True
     if not sandbox_exec_usable():
         print(
             "提示：当前环境不支持 Seatbelt sandbox-exec 预检（如嵌套沙箱），"
@@ -2741,6 +2889,16 @@ def activate(
         prune_upgrade_backups(root, state)
 
 
+def check_linux_host(source):
+    path = source / "src/bugpilot/host.py"
+    if path.resolve() != path or not path.is_file() or path.stat().st_nlink != 1:
+        raise InstallError("拒绝加载重定向的宿主机检测模块")
+    status = runpy.run_path(str(path))["probe_host"]()
+    if not status.supported:
+        raise InstallError(status.reason)
+    return Path(status.default_data_home)
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
@@ -2766,7 +2924,7 @@ def main(argv=None):
     parser.add_argument(
         "--no-services",
         action="store_true",
-        help="install the CLI without registering LaunchAgents (isolated testing)",
+        help="install the CLI without registering services (isolated testing)",
     )
     parser.add_argument(
         "--refresh-path",
@@ -2800,10 +2958,9 @@ def main(argv=None):
         help=f"loopback external HTTP port (default {DEFAULT_EXTERNAL_PORT} or BUGPILOT_EXTERNAL_PORT)",
     )
     args = parser.parse_args(argv)
-    if sys.platform != "darwin" or os.getuid() == 0:
+    if sys.platform not in ("darwin", "linux") or os.getuid() == 0:
         raise InstallError(
-            "请以普通登录用户在 macOS 桌面会话中运行安装器（不要使用 sudo / root；"
-            "Run as the logged-in macOS user, no sudo）。"
+            "请在 macOS 桌面或 Linux systemd 用户会话运行安装器（不要使用 sudo / root）。"
         )
     if sys.version_info[:2] != (3, 13):
         raise InstallError(
@@ -2813,11 +2970,15 @@ def main(argv=None):
             "requires Python 3.13）。"
         )
     user = Path.home()
-    root = Path(
-        os.environ.get(
-            "BUGPILOT_HOME", str(user / "Library/Application Support/BugPilot")
-        )
-    ).expanduser()
+    default_root = user / "Library/Application Support/BugPilot"
+    if LINUX:
+        xdg = Path(os.environ.get("XDG_DATA_HOME", ""))
+        default_root = (
+            xdg if xdg.is_absolute() else user / ".local/share"
+        ) / "bugpilot"
+        if args.action not in ("stop", "uninstall-services"):
+            default_root = check_linux_host(SOURCE)
+    root = Path(os.environ.get("BUGPILOT_HOME", str(default_root))).expanduser()
     if not root.is_absolute() or root == Path(root.anchor):
         raise InstallError("BUGPILOT_HOME must be an absolute, dedicated directory.")
     root = root.parent.resolve() / root.name
@@ -2841,7 +3002,17 @@ def main(argv=None):
     lan_port, api_port, external_port = resolve_ports(previous)
     wrapper = user / ".local/bin/bugpilot"
     service_bins = {name: root / "bin" / name for name in SERVICE_WRAPPERS.values()}
-    plists = {label: user / f"Library/LaunchAgents/{label}.plist" for label in LABELS}
+    if LINUX:
+        config = Path(os.environ.get("XDG_CONFIG_HOME") or user / ".config")
+        plists = {
+            label: config / "systemd/user" / f"{label}.service" for label in LABELS
+        }
+        manager = SystemdUser
+    else:
+        plists = {
+            label: user / f"Library/LaunchAgents/{label}.plist" for label in LABELS
+        }
+        manager = LaunchAgents
     targets = {"bugpilot": wrapper, **service_bins, **plists}
     service_targets = {**service_bins, **plists}
     if present(root / UPGRADE):
@@ -2852,7 +3023,7 @@ def main(argv=None):
         with installation_lock(root), idle_worker(root):
             try:
                 recovered = recover_upgrade(
-                    root, targets, None if args.no_services else LaunchAgents(plists)
+                    root, targets, None if args.no_services else manager(plists)
                 )
             except (Exception, KeyboardInterrupt) as exc:
                 raise InstallError(
@@ -2879,7 +3050,7 @@ def main(argv=None):
             rollback(
                 root,
                 targets,
-                None if args.no_services else LaunchAgents(plists),
+                None if args.no_services else manager(plists),
                 services=not args.no_services,
             )
         return
@@ -2959,7 +3130,7 @@ def main(argv=None):
                     # reconcile cloud DNS on explicit start/restart so drift never lingers.
                     if sync_domain_dns(root, wrapper, bound, quiet=False):
                         refresh_qr(wrapper)
-            agents = LaunchAgents(plists)
+            agents = manager(plists)
             loaded = agents.loaded(snapshots)
             if starting:
                 raw_ip = (
@@ -2991,6 +3162,8 @@ def main(argv=None):
                 if args.action == "uninstall-services":
                     for key in snapshots:
                         service_targets[key].unlink()
+                    if LINUX:
+                        agents._run("daemon-reload")
         if starting:
             print("BugPilot services are ready.")
         else:
@@ -3049,16 +3222,18 @@ def main(argv=None):
     if args.dry_run:
         print(
             f"Would {args.action} BugPilot {version} into {root}\nCLI: {wrapper}\n"
-            f"macOS {platform.machine()} · Python {platform.python_version()} · PATH 来源为{'原受管配置' if saved else '当前终端和已安装工具'}\n"
+            f"{'Linux' if LINUX else 'macOS'} {platform.machine()} · Python {platform.python_version()} · PATH 来源为{'原受管配置' if saved else '当前终端和已安装工具'}\n"
             f"Caddy: {caddy}\n"
             f"Ports: LAN HTTPS {lan_port}, API {api_port}, External {external_port}"
         )
-        print(f"LaunchAgents: {'skipped' if args.no_services else ', '.join(LABELS)}")
+        print(
+            f"{'systemd --user' if LINUX else 'LaunchAgents'}: {'skipped' if args.no_services else ', '.join(LABELS)}"
+        )
         if not args.no_services:
             try:
                 loaded = (
-                    LaunchAgents(plists).loaded(owned_files(previous, targets))
-                    if previous
+                    manager(plists).loaded(owned_files(previous, targets))
+                    if previous or LINUX
                     else []
                 )
                 preflight_ports(loaded)
@@ -3087,9 +3262,9 @@ def main(argv=None):
             snapshots = owned_files(previous, targets)
             if args.no_services and any(key in snapshots for key in service_targets):
                 raise InstallError(
-                    "Use uninstall-services before installing without LaunchAgents over a service installation."
+                    "Use uninstall-services before installing without services over a service installation."
                 )
-            agents = None if args.no_services else LaunchAgents(plists)
+            agents = None if args.no_services else manager(plists)
             loaded = [] if agents is None else agents.loaded(snapshots)
             if agents:
                 preflight_ports(loaded)

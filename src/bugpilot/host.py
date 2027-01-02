@@ -1,11 +1,6 @@
 """Host capability abstraction and canonical version-manager toolchain paths.
 
-BugPilot currently runs its daemon services and Seatbelt repair/build sandboxes on
-logged-in macOS desktop sessions (Apple Silicon and Intel). Keeping platform
-checks, default data directories, sandbox backend status and user toolchain bin
-discovery in one module keeps the rest of the codebase device-independent and
-prepares a clean seam for future Linux (systemd + bubblewrap) support without
-ever silently degrading to unsandboxed execution.
+Shared with the installer before its virtualenv exists. Keep this module stdlib-only.
 """
 
 from dataclasses import dataclass
@@ -16,6 +11,7 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 import urllib.error
 import urllib.request
 
@@ -23,6 +19,12 @@ _GO_DIR_VERSION = re.compile(r"go(\d+(?:\.\d+){0,2})\Z")
 _SEMVER_DIR_RE = re.compile(r"v?(\d+(?:\.\d+){0,2})\Z")
 _UV_PYTHON_DIR_RE = re.compile(r"cpython-(\d+(?:\.\d+){0,2})(?:[+-].*)?\Z")
 MACOS_SANDBOX = "/usr/bin/sandbox-exec"
+LINUX_SANDBOX = "/usr/bin/bwrap"
+PLAYWRIGHT_CACHE = (
+    ".cache/ms-playwright"
+    if sys.platform == "linux"
+    else "Library/Caches/ms-playwright"
+)
 OFFICIAL_PUB_URLS: tuple[str, str] = (
     "https://pub.dev",
     "https://storage.googleapis.com",
@@ -140,6 +142,113 @@ def _macos_desktop_session(uid: int) -> bool:
     return proc.returncode == 0
 
 
+def linux_sandbox_args() -> list[str]:
+    """Empty root, private PID/network namespaces, no host home, config or sockets."""
+    args = [
+        "--die-with-parent",
+        "--new-session",
+        "--unshare-all",
+        "--unshare-user",
+        "--disable-userns",
+        "--cap-drop",
+        "ALL",
+        "--proc",
+        "/proc",
+        "--dev",
+        "/dev",
+        "--tmpfs",
+        "/tmp",
+        "--dir",
+        "/run",
+    ]
+    for name in (
+        "/usr/bin",
+        "/usr/sbin",
+        "/usr/lib",
+        "/usr/lib64",
+        "/usr/share",
+        "/bin",
+        "/sbin",
+        "/lib",
+        "/lib64",
+        "/etc/ld.so.cache",
+        "/etc/ssl/certs/ca-certificates.crt",
+        "/etc/hosts",
+        "/etc/nsswitch.conf",
+    ):
+        if Path(name).exists():
+            args.extend(["--ro-bind", name, name])
+    return args
+
+
+def linux_sandbox_ready() -> bool:
+    """Exercise the same namespace and mount restrictions used for real commands."""
+    try:
+        net = os.readlink("/proc/self/ns/net")
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "out").mkdir()
+            (root / "private").touch()
+            (root / "base").write_text("base")
+            result = subprocess.run(
+                [
+                    LINUX_SANDBOX,
+                    *linux_sandbox_args(),
+                    "--ro-bind",
+                    str(root / "base"),
+                    "/base",
+                    "--bind",
+                    str(root / "out"),
+                    "/out",
+                    "--chdir",
+                    "/out",
+                    "--",
+                    "/bin/sh",
+                    "-ec",
+                    'test ! -e "$1"; test "$(cat /base)" = base; '
+                    "if echo changed > /base; then exit 1; fi; "
+                    'net=$(readlink /proc/self/ns/net); test -n "$net"; test "$net" != "$2"; '
+                    'test "$(grep -c : /proc/net/dev)" = 1; grep -q lo: /proc/net/dev; '
+                    "echo ok > result",
+                    "probe",
+                    str(root / "private"),
+                    net,
+                ],
+                env={"PATH": "/usr/bin:/bin"},
+                cwd="/",
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                timeout=8,
+                check=False,
+            )
+            return (
+                result.returncode == 0
+                and (root / "out/result").read_bytes() == b"ok\n"
+                and (root / "base").read_bytes() == b"base"
+            )
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
+def _linux_user_manager() -> bool:
+    try:
+        return (
+            subprocess.run(
+                ["/usr/bin/systemctl", "--user", "show", "-p", "Version", "--value"],
+                env={
+                    "XDG_RUNTIME_DIR": f"/run/user/{os.getuid()}",
+                    "PATH": "/usr/bin:/bin",
+                },
+                capture_output=True,
+                timeout=5,
+                check=False,
+            ).returncode
+            == 0
+        )
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
 def probe_host(
     *,
     sandbox_path: str | Path = MACOS_SANDBOX,
@@ -183,18 +292,32 @@ def probe_host(
         )
 
     if current_os.startswith("linux"):
-        bwrap = shutil.which("bwrap")
+        reasons = []
+        ready = False
+        if is_root:
+            reasons.append("Linux 请使用普通登录用户，不要使用 sudo / root")
+        else:
+            if not _linux_user_manager():
+                reasons.append(
+                    "Linux 需要有效的 systemd 用户会话，请检查 systemctl --user"
+                )
+            if not os.access(LINUX_SANDBOX, os.X_OK):
+                reasons.append("Linux 缺少 /usr/bin/bwrap，请安装 bubblewrap")
+            elif not (ready := linux_sandbox_ready()):
+                reasons.append(
+                    "Linux Bubblewrap 隔离实测失败，请检查 bwrap 版本、用户命名空间和 AppArmor"
+                )
         return HostStatus(
             os_name="linux",
             arch=arch,
             is_root=is_root,
-            supported=False,
+            supported=not reasons,
             desktop_session=False,
             service_manager="systemd",
             sandbox_kind="bubblewrap",
-            sandbox_ready=bool(bwrap),
+            sandbox_ready=ready,
             default_data_home=data_dir,
-            reason="当前版本仅正式支持 macOS 桌面会话；Linux（systemd + bubblewrap）沙箱后端尚未启用",
+            reason="；".join(reasons),
         )
 
     return HostStatus(
@@ -207,7 +330,7 @@ def probe_host(
         sandbox_kind="none",
         sandbox_ready=False,
         default_data_home=data_dir,
-        reason=f"当前版本不支持操作系统 {current_os}，仅支持 macOS 桌面会话",
+        reason=f"当前版本不支持操作系统 {current_os}，仅支持 macOS 桌面会话和 Linux systemd 用户会话",
     )
 
 

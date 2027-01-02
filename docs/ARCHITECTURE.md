@@ -43,7 +43,7 @@
 ## 调度、认领与执行
 
 - **提报前整理**。管理员在 Agents 中选择 Pi 目录里已就绪的模型，单独保存在 `settings.description_model`，不改修复配置和扫描计划。`/api/projects/{pid}/description-assist` 按项目鉴权，暂停自动修复时仍可用，隔离预览副本内禁用。GET 只返回服务商名称或空值。POST 核对服务商、拦截疑似凭据后，从标准输入向 Pi 传入描述。使用固定提示、关闭工具和扩展、跳过上下文与会话保存，调用限时 8 秒。返回值仅用于预览，不创建问题或修复任务。
-- **定时与手动调度**：工作台通过 `GET /api/scan-schedule` 查询下次扫描时间（仅向正式实例的已登录用户返回，不读取模型目录）。SQLite `settings` 只保存组合 ID、收藏、按模型能力向下优先映射的思考档位（默认 `medium`）、单次修复超时分钟数（默认 15，范围 5–30）、间隔与下次到期时间，程序路径、密钥、网络出口和命令参数不由网页指定。`launchd` 每分钟唤醒 Worker，在获取 `worker.lock` 之前先执行预览恢复、通知派发、域名维护与独立 `merge.lock` 下的本地合并队列（不被长耗时修复阻塞）；再在 `worker.lock` 内消费 `run_requests` 手动请求，最后检查定时到期时间（无请求且未到期不领取普通队列，错过多次只补一轮）。`POST /api/projects/{pid}/run` 仅接受管理员在正式实例对无阻塞且有 pending Bug 项目的请求（即使项目已暂停自动修复，也允许按需执行一轮而不改暂停状态；定时扫描与全局 `bugpilot run --all` 仍严格跳过已暂停项目），每项目唯一键合并、最多处理 3 单，且不调用 `schedule.take_turn`、不推迟定时轮次。命令行指定项目运行时仍处理全局合入队列，结果带项目、阶段和运行编号，后续日志按编号定位。
+- **定时与手动调度**：工作台通过 `GET /api/scan-schedule` 查询下次扫描时间（仅向正式实例的已登录用户返回，不读取模型目录）。SQLite `settings` 只保存组合 ID、收藏、按模型能力向下优先映射的思考档位（默认 `medium`）、单次修复超时分钟数（默认 15，范围 5–30）、间隔与下次到期时间，程序路径、密钥、网络出口和命令参数不由网页指定。用户服务定期唤醒 Worker，在获取 `worker.lock` 之前先执行预览恢复、通知派发、域名维护与独立 `merge.lock` 下的本地合并队列（不被长耗时修复阻塞）；再在 `worker.lock` 内消费 `run_requests` 手动请求，最后检查定时到期时间（无请求且未到期不领取普通队列，错过多次只补一轮）。`POST /api/projects/{pid}/run` 仅接受管理员在正式实例对无阻塞且有 pending Bug 项目的请求（即使项目已暂停自动修复，也允许按需执行一轮而不改暂停状态；定时扫描与全局 `bugpilot run --all` 仍严格跳过已暂停项目），每项目唯一键合并、最多处理 3 单，且不调用 `schedule.take_turn`、不推迟定时轮次。命令行指定项目运行时仍处理全局合入队列，结果带项目、阶段和运行编号，后续日志按编号定位。
 - **认领、快照与提交**：写事务轮询可执行项目并认领、心跳、异常回收，只回填仍属本次租约的任务，领取时快照当前模型组合、思考档位与修复超时上限。附图提单以 `uploading=true` 创建并暂处待补充，最后一张上传成功后由提交者触发 `retry` 才可入队；提交后新增附件和评论以本轮领取快照为界。跨局域网/外网的仓库共享注册受服务端限制。
 - **分权与追溯**：按基线创建 `~/.bugpilot/worktrees/<任务名>/<仓库名>` 与分支 `bugpilot/bug-<项目编号>-<轮次>`（轮次项目级唯一）。不可信提单仅为数据，模型无权直接提交、推送或部署；无本地基线或仓库 Git 异常时暂停，其余由 Agent 带工具修复和验证，由 Worker 受控本地提交并立即记录哈希。提交与写库的极窄间隙若异常退出，保留分支并转人工核查，不自动补交。单仓受控合入本地主分支成功（`stage='merge'`、`result='merged'`）落库后，Worker 在数据库锁外调用 `repair.cleanup_merged_repair` 自动回收该已关闭问题的受管隔离工作树（含 `git worktree prune`），并在实时复核问题已关闭、无活跃/等待运行且 `git merge-base --is-ancestor` 通过后以 `git branch -d` 安全删除本次已合入的 `bugpilot/*` 分支（清理异常仅记日志不回滚合入结果，`runs.commits` 仍完整保留提交哈希）；未合入主分支（含多轮重修未合入的旧轮次分支）、`waiting`、`manual`、多仓库项目、未关闭问题及预览副本（`BUGPILOT_PREVIEW_ID`）的工作树与分支均保留不自动清理，历史残留工作树与手工合并后的 `bugpilot/*` 分支继续由 `bugpilot clean [--branches]`（`repair.clean_worktrees`）经二次确认后兜底清理。运行记录只写中文分类原因，Pi 的 JSONL 事件流实时写入数据根 `logs/agent/`（0600，`bugpilot log` 查看，结束追加 stderr 尾部）。
 
@@ -51,7 +51,7 @@
 
 以下为架构级边界摘要，完整执行流程、守卫机制与校验细则见 [docs/REPAIR.md](REPAIR.md)：
 
-- **Pi 隔离边界**：Pi 进程在沙箱外运行并自行持有 `~/.pi/agent` 凭据，BugPilot 不解析凭据、不注入 API Key、不设代理，仅以 `--no-*` 开关并加载随包守卫扩展调用 Pi。`bash` 工具在 Seatbelt 内运行，隔离真实用户目录、业务检出、服务凭据与控制文件。只对所需工具和运行时授予读取权限，写入限任务、临时目录、受管缓存和修复分支 Git 数据。修复及验证允许 443、DNS 与本机测试服务，阻止访问 BugPilot 的服务端口，保留模型服务与仓库的信任前提；文件工具按真实路径限定在任务目录内并拒绝 `.git`；报告经专用 `bugpilot_report` 工具返回。
+- **Pi 隔离边界**：Pi 进程在沙箱外运行并自行持有 `~/.pi/agent` 凭据，BugPilot 不解析凭据、不注入 API Key、不设代理，仅以 `--no-*` 开关并加载随包守卫扩展调用 Pi。`bash` 工具在 macOS Seatbelt 或 Linux Bubblewrap 内运行，隔离真实用户目录、业务检出、服务凭据与控制文件。只对所需工具和运行时授予读取权限，写入限任务、临时目录、受管缓存和修复分支 Git 数据。Linux 下 Git 元数据只读，网络仅限独立命名空间内的回环接口。macOS 修复及验证允许 443、DNS 与本机测试服务，阻止访问 BugPilot 的服务端口，保留模型服务与仓库的信任前提；文件工具按真实路径限定在任务目录内并拒绝 `.git`；报告经专用 `bugpilot_report` 工具返回。
 - **多端预览隔离**：
   - 项目预览（`/p/:pid/preview`）与问题预览共用按端执行器、运行记录和安装包交付链路。`runs.number` 在项目级网页静态预览、微信、Android 与 iOS 构建时为空，表示项目主分支运行；`install_tokens.number` 随之可空。项目外键与原问题复合外键并存。项目预览不创建问题、不参与复测或合入，来源与权限见 [项目预览](REPAIR.md#项目预览)。
   - BugPilot 自身单仓工单修复完成后自动排队并由监督进程从 `git archive` 构建快照到 `~/.bugpilot/previews/`（`BUGPILOT_PREVIEWS`），逐表只读脱敏复制当前项目、换发预览专用码并禁用 Agent，独立 Caddy 提供动态 LAN HTTPS。
@@ -67,8 +67,8 @@
 - **只读识别与体检**。[项目识别](../src/bugpilot/detect.py)不执行仓库代码，拒绝非 Git 工作树、裸仓库与不可解析路径。沿 Git 根到目标目录收集规范。[环境体检](../src/bugpilot/inspect_env.py)按模块解析版本声明，结合受信任的本机工具给出补齐建议。注意区分同仓独立模块与框架内嵌目录，见[多栈识别用例](../tests/test_inspect_env.py)。单值版本文件最多读 256 字节，非法声明仅输出诊断。仅对可验证的版本与固定工具生成参数数组，复杂声明与其他语言交给人工确认。优先扫描目标路径、工作区和常用子目录，最多选取 48 个目录，超限标记不完整。以只读连接查询已有登记，不改动业务仓库。
 - **项目归属与接入授权**。体检与 CLI 按 Git 根匹配主仓和关联仓，优先主仓，仅多个关联项目时不代选。首次登记和实际新增仓库需取得模型数据授权，仓库跨项目共享另行确认。CLI 以 Git 元数据目录身份、真实目标目录和关联记录生成快照，写入前复核。网页提交新增路径与共享项目编号，写事务内按实际归属复核。两端通过 `projects.repository_settings` 统一检查共享、分支、预览和自动合入规则，外网项目禁止共享。保存原始规范目录，重复从根登记和恢复修复时沿用。接入诊断只报告就绪情况，SDK 缺失不改变项目开关。命令契约见[自动化接入](INSTALL.md#自动化接入)。
 - **主分支解析**：主分支即本地基线（修复起点与合入目标），默认依次取 `develop`、`master`、`main`，都没有时取 `git branch` 顺序首个本地分支（`bugpilot` 与 `bugpilot/*` 不参与，不看检出分支，不拉远端）。仓库若存在与 `bugpilot/` 命名空间冲突的本地分支 `bugpilot`（忽略大小写），预检直接记为阻塞且拒绝选为主分支。管理员可在项目设置通过 `GET /api/projects/{pid}/branches` 改选并要求各仓库均存在该分支；显式选择在 `resume` 与重复 `init` 时保留，未选择的项目在默认结果变化时 `resume` 暂停。只要存在本地基线分支，`projects.classify()` 一律记为 `verify="agent"` 并清空候选 `checks`/`unverified` 与工具链类 `blockers`，仅保留分支命名空间冲突等 Git 阻塞；缺少基线或 Git 异常时暂停自动修复。
-- **宿主机抽象与运行时安全探测（`host.py` 与 `tool_env`）**：`host.py` 集中封装平台探测、桌面服务会话核验、沙箱后端状态、多管理器的统一 `PATH` 与服务 Node 解析，以及严格限制在官方白名单（`pub.dev` 直连超时且未配置代理时自动切 `pub.flutter-io.cn`）的 Flutter Pub 包源探测，作为渐进跨平台边界（当前正式支持 macOS `launchd` + Seatbelt，非受支持环境显式报错而不降级裸跑）。`detect.py` 只采信固定安装布局（各受信任管理器、独立 Flutter 常见根、`/Library/Java/JavaVirtualMachines`、系统与 Homebrew），真实路径须留在对应安装范围内，拒绝指向仓库或外部目录的符号链接，环境变量不能扩大信任范围（`N_PREFIX` 仅优先 `~/.n`、`/usr/local`、`/opt/homebrew`，`FLUTTER_ROOT` 经合法目录与符号链接校验）。能静态识别时不启动程序（JDK 静态读取 `release` 文件）；必须执行 Node/Python `--version` 时在非项目目录通过 macOS `sandbox-exec` 无网无写沙箱运行，失败不降级裸执行。`tool_env(Path)` 不复制 `HOME`、凭据或代理配置，不切换全局版本，不自动安装或升级运行时与依赖。
-- **修复命令的版本选择与托管规范（`guides.py`）**：Pi 进程优先使用任一受信任管理器或 Homebrew 中的兼容 Node 24（`>=24.20.0 <25`）。每次修复在实际工作树按 `inspect_env` 的同一套规则选择工具（仓库自身缺少版本声明文件时，可采用 `bugpilot guide set --toolchain` 登记的受信任兜底版本；沙箱环境同时暴露只读的 `N_PREFIX`/`PYENV_ROOT`/`SDKMAN_DIR`），将唯一匹配的工具目录排在隔离命令 PATH 前，按需设置 `JAVA_HOME`、`FLUTTER_ROOT`、Android SDK 目录及 `GOTOOLCHAIN=local`。仓库主分支没有有效的非空规范文件（`AGENTS.override.md`、`AGENTS.md`、`CLAUDE.md`、`.github/copilot-instructions.md`）时，可通过本机 `bugpilot guide set` 在 SQLite `repo_guides` 保存托管开发规范（≤ 6000 字符、写入与注入双重凭据拦截，主分支新增规范后自动以主分支为准，隔离预览副本不复制），并用 `bugpilot guide verify` 在主分支 `git archive` 快照与同款 Seatbelt 沙箱中实测验证测试命令并预热包缓存。登记诊断复用跨仓工具选择逻辑，当前提交与登记基线不一致时标记待核对。实际工作树版本可能与当前工作区不同。多个模块要求不同版本、需手动指定深层子目录或扫描被截断时，不保证自动选中。
+- **宿主机抽象与运行时安全探测（`host.py` 与 `tool_env`）**：`host.py` 集中封装平台探测、macOS 桌面会话或 Linux systemd 用户会话核验、沙箱后端状态、多管理器的统一 `PATH` 与服务 Node 解析，以及严格限制在官方白名单（`pub.dev` 直连超时且未配置代理时自动切 `pub.flutter-io.cn`）的 Flutter Pub 包源探测，作为渐进跨平台边界（支持 macOS `launchd` + Seatbelt 和 Linux `systemd --user` + Bubblewrap，非受支持环境显式报错而不降级裸跑）。`detect.py` 只采信固定安装布局（各受信任管理器、独立 Flutter 常见根、`/Library/Java/JavaVirtualMachines`、系统与 Homebrew），真实路径须留在对应安装范围内，拒绝指向仓库或外部目录的符号链接，环境变量不能扩大信任范围（`N_PREFIX` 仅优先 `~/.n`、`/usr/local`、`/opt/homebrew`，`FLUTTER_ROOT` 经合法目录与符号链接校验）。能静态识别时不启动程序（JDK 静态读取 `release` 文件）；必须执行 Node/Python `--version` 时在非项目目录在 macOS `sandbox-exec` 或 Linux `bwrap` 中断网运行，工具目录只读，失败不降级裸执行。`tool_env(Path)` 不复制 `HOME`、凭据或代理配置，不切换全局版本，不自动安装或升级运行时与依赖。
+- **修复命令的版本选择与托管规范（`guides.py`）**：Pi 进程优先使用任一受信任管理器或 Homebrew 中的兼容 Node 24（`>=24.20.0 <25`）。每次修复在实际工作树按 `inspect_env` 的同一套规则选择工具（仓库自身缺少版本声明文件时，可采用 `bugpilot guide set --toolchain` 登记的受信任兜底版本；沙箱环境同时暴露只读的 `N_PREFIX`/`PYENV_ROOT`/`SDKMAN_DIR`），将唯一匹配的工具目录排在隔离命令 PATH 前，按需设置 `JAVA_HOME`、`FLUTTER_ROOT`、Android SDK 目录及 `GOTOOLCHAIN=local`。仓库主分支没有有效的非空规范文件（`AGENTS.override.md`、`AGENTS.md`、`CLAUDE.md`、`.github/copilot-instructions.md`）时，可通过本机 `bugpilot guide set` 在 SQLite `repo_guides` 保存托管开发规范（≤ 6000 字符、写入与注入双重凭据拦截，主分支新增规范后自动以主分支为准，隔离预览副本不复制），并用 `bugpilot guide verify` 在主分支 `git archive` 快照与同款宿主沙箱中实测验证测试命令并预热包缓存。登记诊断复用跨仓工具选择逻辑，当前提交与登记基线不一致时标记待核对。实际工作树版本可能与当前工作区不同。多个模块要求不同版本、需手动指定深层子目录或扫描被截断时，不保证自动选中。
 
 - **只读诊断**。`inspect`、`doctor` 和其他只读命令不初始化数据库，不执行升级或写入 Pi 目录快照。诊断、修复与预览共用可信工具候选并按任务匹配版本。安装器预检和后台受管路径见[安装说明](INSTALL.md)，规范选择与截断见[修复流程](REPAIR.md)。
 
@@ -76,11 +76,11 @@
 
 业务项目只做只读识别，不对真实业务仓库启动破坏性测试或测试用 Worker。所有破坏性与闭环测试均使用临时 Git 仓库、独立数据目录（`BUGPILOT_HOME`、`BUGPILOT_WORKTREES`、`BUGPILOT_PREVIEWS`）和隔离端口。测试严格区分单元/替身边界、真实模型（`BUGPILOT_LIVE_TEST=1` / `--live`）、真实网络与多设备手工验收；当前状态记入 `docs/PROGRESS.md`，具体改动、检查命令与验证结果记入提交正文（历史查 `git log`）。
 
-### Linux 宿主可行性
+### Linux 宿主验证
 
 在维护者控制的 Linux 测试机上以普通用户运行 `sh tests/linux_host.sh`。脚本在独立临时目录验证 Git 工作树与基线隔离，使用限时 systemd 用户单元测试启动、切版重启、回退和数据保留。随后以 `bwrap` 验证基线只读、私有哨兵不可见、输出可写以及独立网络命名空间只有回环接口。退出时按工作目录核对并清理单元和临时文件。
 
-三项都通过才返回 0。缺工具或任一检查失败返回非零，不能降级到无隔离执行。脚本只运行固定样例，不接收项目路径，不安装软件，不随发行包分发。通过也只代表该机器满足这些前置条件。正式宿主仍限定 macOS，Linux 上的真实升级与恢复、守卫、凭据和断电重启需另行验收，不承诺 iOS 构建。
+三项都通过才返回 0。缺工具或任一检查失败返回非零，不能降级到无隔离执行。脚本只运行固定样例，不接收项目路径，不安装软件，不随发行包分发。通过也只代表该机器满足这些前置条件。发行包另按[安装说明](INSTALL.md)验证安装、接入和升级恢复。Linux 首版不包含依赖 Seatbelt 的预览构建、签名和自动隧道管理。
 
 ### 预览与通知的扩展条件
 

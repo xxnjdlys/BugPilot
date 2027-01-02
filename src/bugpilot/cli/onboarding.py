@@ -4,6 +4,7 @@ import argparse
 import json
 import os
 import subprocess
+import sys
 from collections.abc import Callable
 from contextlib import nullcontext
 from dataclasses import dataclass
@@ -131,6 +132,7 @@ def _run_sandbox_verify_loop(
     *,
     repo_selector: str | None = None,
     expected: str | None = None,
+    manifests: tuple[str, ...] = (),
 ) -> tuple[str, bool]:
     """Return the command to keep and whether it actually passed in the sandbox."""
     from .. import guides
@@ -142,7 +144,24 @@ def _run_sandbox_verify_loop(
             f"现在在隔离沙箱执行仓库 {repo_selector or pid} 的验证命令（{cmd}）？"
         ):
             return cmd, False
-        if not ui.confirm(
+        fetch_deps = []
+        if sys.platform == "linux":
+            if not ui.confirm(
+                "项目命令保持断网，是否允许写入缓存？下载依赖需另行确认。"
+            ):
+                return cmd, False
+            for filename in manifests:
+                registry = (
+                    "registry.npmjs.org"
+                    if filename.endswith("package-lock.json")
+                    else "pypi.org、files.pythonhosted.org"
+                )
+                if ui.confirm(
+                    f"仅本次允许按主分支 {filename} 向 {registry} 发送包名、版本并下载依赖？",
+                    default=False,
+                ):
+                    fetch_deps.append(filename)
+        elif not ui.confirm(
             "该沙箱可联网，是否允许本次验证访问网络、下载依赖并写入缓存？"
         ):
             return cmd, False
@@ -154,6 +173,7 @@ def _run_sandbox_verify_loop(
                     repo_selector=repo_selector,
                     timeout=300,
                     expected=expected,
+                    fetch_deps=fetch_deps,
                 )
             except ValueError as exc:
                 ui.warn(f"无法执行沙箱预演：{exc}")
@@ -464,6 +484,29 @@ def _init_step_guides_and_verify(
         expected = g_info.get("snapshot")
         stack_names = {str(item.get("stack") or "") for item in stacks}
         cmd_candidates = guides.detect_validation_commands(repo_path, stacks)
+        manifests = ()
+        if sys.platform == "linux":
+            files = [
+                "package-lock.json",
+                "requirements.txt",
+                "requirements.lock",
+                "requirements-dev.txt",
+            ]
+            for item in stacks:
+                subdir = str(item.get("subdir") or ".")
+                if subdir not in ("", ".") and all(
+                    part
+                    and part not in (".", "..")
+                    and part.replace("-", "").replace("_", "").isalnum()
+                    for part in subdir.split("/")
+                ):
+                    files.append(f"{subdir}/package-lock.json")
+            manifests = tuple(
+                name
+                for name in dict.fromkeys(files)
+                if (repo_path / name).resolve() == repo_path / name
+                and (repo_path / name).is_file()
+            )
 
         if eff_src == "repository":
             files_txt = "、".join(g_info.get("baseline_files") or [])
@@ -476,7 +519,12 @@ def _init_step_guides_and_verify(
             if cmd_candidates:
                 top_cmd = cmd_candidates[0][0]
                 _, ok_now = _run_sandbox_verify_loop(
-                    info.id, top_cmd, ui, repo_selector=repo_sel, expected=expected
+                    info.id,
+                    top_cmd,
+                    ui,
+                    repo_selector=repo_sel,
+                    expected=expected,
+                    manifests=manifests,
                 )
                 any_verified = any_verified or ok_now
             continue
@@ -528,7 +576,12 @@ def _init_step_guides_and_verify(
         ok_now = False
         if chosen_cmd:
             final_cmd, ok_now = _run_sandbox_verify_loop(
-                info.id, chosen_cmd, ui, repo_selector=repo_sel, expected=expected
+                info.id,
+                chosen_cmd,
+                ui,
+                repo_selector=repo_sel,
+                expected=expected,
+                manifests=manifests,
             )
             any_verified = any_verified or ok_now
 

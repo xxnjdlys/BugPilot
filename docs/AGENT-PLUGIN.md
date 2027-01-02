@@ -1,8 +1,8 @@
 # 在外部 AI 助手中接入与使用 BugPilot
 
-BugPilot 内置跨平台 **Plugin（`SKILL.md` 工作流规范 + `MCP` 工具服务）**。接入后，你可以在自己日常使用的 AI 编程助手里直接**用自然语言对话**完成：查项目与工单、附带本机截图提报 Bug、唤醒常驻 Mac 后台隔离沙箱（Pi）异步自动修复、拉取修复根因与 Commit 做二次代码审查、获取 30 分钟手机免登直装链接，以及执行复测打回或确认关闭（支持自动合入本地主分支）。
+BugPilot 内置跨平台 **Plugin（`SKILL.md` 工作流规范 + `MCP` 工具服务）**。接入后，你可以在自己日常使用的 AI 编程助手里直接**用自然语言对话**完成：查项目与工单、附带本机截图提报 Bug、请求宿主机上的 Pi 在后台修复、拉取修复根因与 Commit 做二次代码审查、获取 30 分钟手机免登直装链接，以及执行复测打回或确认关闭（支持自动合入本地主分支）。
 
-整个过程中，后台修复始终在独立的 Git `worktree` 与沙箱里运行，**不会触碰或打断你当前正在编写的本地工作区分支**。
+后台修复使用独立的 Git `worktree`。Pi 进程在沙箱外运行，它调用的 `bash` 命令由 macOS Seatbelt 或 Linux Bubblewrap 隔离。
 
 ## 支持的 AI 助手
 
@@ -29,7 +29,7 @@ BugPilot 内置跨平台 **Plugin（`SKILL.md` 工作流规范 + `MCP` 工具服
 
 请根据**你当前正在操作的电脑**选择对应方式：
 
-### 情况 A：就在运行 BugPilot 服务的这台 Mac 上
+### 情况 A：就在运行 BugPilot 服务的宿主机上（macOS / Linux）
 
 在这台常驻宿主机上，插件直接调用本机受管命令 `bugpilot mcp`，**不需要复制或保存任何明文邀请码**。只有本机默认 API 回环地址及实际 API 端口能自动使用管理员身份。指定其他服务时需另行提供该服务的个人凭据。
 
@@ -47,12 +47,14 @@ BugPilot 内置跨平台 **Plugin（`SKILL.md` 工作流规范 + `MCP` 工具服
 
 3. **重启 AI 助手生效**：将刚才勾选的 AI 助手（例如 Z Code、MiniMax Code、Cursor 等）**完全退出并重新打开**，使新写入的插件与 MCP 服务加载生效。
 
-### 情况 B：在其他电脑上（Windows / Linux / 另一台 Mac）
+### 情况 B：在其他电脑上（Windows / Linux / macOS）
 
 团队成员或你自己的另一台开发机**不需要安装 BugPilot 服务端**，只需满足：
 - 能访问那台常驻宿主机的 BugPilot 地址（**推荐同一局域网 Wi-Fi 地址**；外网入口受 Cloudflare Access 邮箱登录拦截保护，命令行桥接器跨公网直连需客户端具备有效的 Cloudflare WARP / Access 会话）；
 - 电脑上装有 **Python 3.9 或更高版本**（无需安装任何第三方 `pip` 包）；
 - 拥有管理员分配给你的 **BugPilot 个人邀请码**。
+
+Linux 宿主机默认仅本机可访问。其他设备接入前，请管理员按[局域网和证书](INSTALL.md#局域网和证书)指定 `--lan-ip`，在目标设备核对 HTTPS 地址和证书。不要把 `127.0.0.1` 发给团队成员。
 
 按以下 4 步即可完成接入：
 
@@ -123,7 +125,7 @@ BugPilot 内置跨平台 **Plugin（`SKILL.md` 工作流规范 + `MCP` 工具服
 **背后自动发生的联动：**
 1. 助手会先按规范提醒核对描述与截图中**没有混入真实密码、API Key、私钥或客户隐私**；
 2. 自动创建工单、读取你当前电脑上的本地截图上传完结，并触发后台运行队列（管理员可请求后台运行，入队后等待执行。普通成员提报后等待定时扫描）；
-3. BugPilot 常驻机在后台创建独立 Git `worktree`，在 Seatbelt 沙箱中启动修复 Agent（Pi）读代码、改代码、跑自动化测试，并将修复提交到独立的 `bugpilot/bug-<编号>-<轮次>` 分支——**你手头正在开发的编辑器和分支全程零干扰**。
+3. 宿主机创建独立 Git `worktree`，Pi 读取和修改代码，通过沙箱运行测试。Worker 校验通过后将修复提交到独立的 `bugpilot/bug-<编号>-<轮次>` 分支。
 
 ### 3. 查看修复根因、双 Agent 交叉 Code Review 与手机扫码直装
 
@@ -175,13 +177,13 @@ BugPilot 内置跨平台 **Plugin（`SKILL.md` 工作流规范 + `MCP` 工具服
 
 ### 5. 常驻宿主机进阶：一句话接入新 Git 仓库
 
-在运行 BugPilot 服务的那台常驻 Mac 上，额外内置了 `bugpilot-onboard` 宿主机技能。当你新建了一个本地项目想交给 BugPilot 托管时，在项目目录下对 AI 助手说：
+在运行 BugPilot 服务的宿主机上，额外内置了 `bugpilot-onboard` 宿主机技能。当你新建了一个本地项目想交给 BugPilot 托管时，在项目目录下对 AI 助手说：
 
 ```text
 帮我体检一下当前这个 Git 仓库的技术栈和 SDK，没问题的话引导我接入 BugPilot，并配置验证好隔离沙箱的自动化测试命令。
 ```
 
-助手会先执行只读探测，再单独向你确认「允许将源码片段与工单发送给所选模型服务商」的授权，经你明确同意后完成登记与沙箱测试预热。
+助手会先执行只读探测，再单独向你确认「允许将源码片段与工单发送给所选模型服务商」的授权，获准后登记。执行测试、写缓存和联网下载需另外确认。Linux 缺依赖时可授权[按清单预取](INSTALL.md#linux-依赖预取)，项目命令只能访问沙箱内部回环网络。
 
 ---
 
@@ -226,6 +228,6 @@ BugPilot 内置跨平台 **Plugin（`SKILL.md` 工作流规范 + `MCP` 工具服
    - 若使用 Codex、Trae、OpenCode 等仅自动注入了 `skills/` 的客户端，请按该客户端文档补充添加一次指向 `bugpilot mcp`（本机）或 `bugpilot_mcp_bridge.py`（其他电脑）的 MCP 命令，或改用支持一键双注入的 Z Code、MiniMax Code、Kimi Code、Antigravity、Claude Code、Cursor、Qwen Code、Windsurf。
 2. **其他电脑运行 `install_plugin.py` 时提示连接超时或无法访问？**
    - 请确认该电脑与运行 BugPilot 的常驻宿主机处于**同一局域网网段**（未开启隔离访客 Wi-Fi 或拦截局域网网段的全局 VPN 代理；内置桥接器已自动绕过私有网段的系统环境变量代理，并在连通后自动从服务端同步最新 MCP 工具列表）。若填写的是 Cloudflare 外网地址，因外网受 Access 邮箱登录跳转保护，纯命令行桥接器需在具备 Cloudflare WARP / Access 会话的环境下访问，同网段请优先填写局域网地址。
-   - 在常驻 Mac 上运行 `"$HOME/.local/bin/bugpilot" doctor` 核对 `lan` 与 `caddy` 服务处于运行状态，且路由器或本机防火墙未拦截 `8443` 端口。
+   - 在宿主机运行 `"$HOME/.local/bin/bugpilot" doctor --json`，检查 `lan.loopback_only`、`lan.binding_stale` 和 `services.lan_https.healthy`。确认路由器和防火墙允许实际 HTTPS 端口（默认 `8443`）。
 3. **采用「方式 C（原生 HTTP 直连）」时报 SSL 证书错误？**
    - 局域网默认使用 Caddy 本机签发的自签根证书。方式 B（`install_plugin.py`）已自动附带并信任该公开根证书，开箱即用；若使用方式 C 原生 HTTP 直连，请先在当前电脑浏览器打开 `https://<服务IP>:8443/cert` 按页面引导安装并信任根证书，或为局域网配置[自有域名真证书](INSTALL.md#可选自有局域网域名真证书)。

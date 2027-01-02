@@ -156,6 +156,16 @@ class WorkerTest(unittest.TestCase):
         return response.json()["number"]
 
     def test_cli_idempotent_repos_qr_and_no_checkout_changes(self):
+        # Keep the LAN QR and resume paths independent of host DNS and Pi login.
+        tools, agent_dir = pi_stub.standalone(self.root / "pi-stand-in")
+        self.enterContext(
+            patch.dict(
+                os.environ,
+                PATH=str(tools) + os.pathsep + os.environ["PATH"],
+                BUGPILOT_PI_AGENT_DIR=str(agent_dir),
+                BUGPILOT_LAN_IP="192.168.1.20",
+            )
+        )
         backend = self.fixture("backend")
         before = self.git(self.repo, "status", "--porcelain")
         config = (self.repo / ".git/config").read_bytes()

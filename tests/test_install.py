@@ -322,7 +322,10 @@ class InstallerTests(unittest.TestCase):
         manifest["index.html"]["assets"] = [avatar]
         inventory.write_text(json.dumps(manifest))
         with tarfile.open(package.build(source)) as tar:
-            name = f"bugpilot-{install.release_version(source)}-macos/web/dist/{avatar}"
+            system = "linux" if sys.platform == "linux" else "macos"
+            name = (
+                f"bugpilot-{install.release_version(source)}-{system}/web/dist/{avatar}"
+            )
             self.assertEqual(tar.extractfile(name).read(), b"avatar")
 
     def test_package_verifiable_digest_and_no_overwrite_even_on_second_publish_failure(
@@ -443,6 +446,12 @@ class InstallerTests(unittest.TestCase):
         name = archive.name
         payload = archive.read_bytes()
         assets = [{"name": name}, {"name": name + ".sha256"}]
+        other_os = (
+            name.replace("-linux.", "-macos.")
+            if "-linux." in name
+            else name.replace("-macos.", "-linux.")
+        )
+        assets.extend([{"name": other_os}, {"name": other_os + ".sha256"}])
         (source / "src/bugpilot/__main__.py").write_text(
             "from .cli.parser import parser"
         )
@@ -456,6 +465,7 @@ class InstallerTests(unittest.TestCase):
             "missing",
             "mismatch",
             "wrong-name",
+            "wrong-platform",
             "downgrade",
             "wrong-version",
             "valid",
@@ -467,7 +477,11 @@ class InstallerTests(unittest.TestCase):
                 dest.mkdir()
                 manifest = {
                     "tag_name": f"v{ver}",
-                    "assets": assets[:1] if case == "missing" else assets,
+                    "assets": assets[:1]
+                    if case == "missing"
+                    else assets[2:]
+                    if case == "wrong-platform"
+                    else assets,
                 }
                 body = {
                     "wrong-version": other,
@@ -553,6 +567,64 @@ class InstallerTests(unittest.TestCase):
             install.owned_files(release, {"bugpilot": wrapper})
         self.assertEqual(wrapper.read_bytes(), b"my file")
 
+    def test_linux_units_keep_arguments_and_environment_separate(self):
+        root = self.base / "fixture %n $HOME"
+        with patch.object(install, "LINUX", True):
+            templates = dict(
+                install.service_templates(
+                    root,
+                    self.base / "cli",
+                    "/usr/bin/caddy",
+                    "/usr/bin:/bin",
+                    api_port=18001,
+                    external_port=18002,
+                    saved_env={},
+                )
+            )
+            self.assertEqual(install.lan_endpoints(None, None), ("127.0.0.1", None))
+        self.assertEqual(set(templates), set(install.LABELS))
+        lan, external, scheduled, caddy = (
+            templates[key].decode() for key in install.LABELS
+        )
+        self.assertIn('ExecStart=:"', lan)
+        self.assertIn('fixture %%n $HOME/bin/bugpilot-lan"', lan)
+        self.assertIn('"--port" "18001"', lan)
+        self.assertIn('"--port" "18002"', external)
+        self.assertIn("RestartSec=60", scheduled)
+        self.assertIn("XDG_DATA_HOME=", caddy)
+        self.assertNotIn("XDG_DATA_HOME=", lan)
+        with self.assertRaises(install.InstallError):
+            install.systemd_unit(
+                {"ProgramArguments": ["/bin/true\nExecStart=/bin/false"]}
+            )
+
+    def test_systemd_rejects_foreign_units_overrides_and_changed_definitions(self):
+        label = install.LABELS[0]
+        unit_dir = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        path = unit_dir / (label + ".service")
+        props = (
+            f"LoadState=loaded\nActiveState=active\nFragmentPath={path}\n"
+            "DropInPaths=\nNeedDaemonReload=no"
+        )
+        with patch.object(
+            install.SystemdUser, "_run", return_value=str(unit_dir)
+        ) as run:
+            manager = install.SystemdUser({label: path})
+            run.return_value = props
+            self.assertEqual(manager.loaded({label: True}), [label])
+            with self.assertRaises(install.InstallError):
+                manager.loaded({})
+            for key, other in (
+                ("DropInPaths=", "DropInPaths=/foreign"),
+                (str(path), "/foreign"),
+                ("Reload=no", "Reload=yes"),
+            ):
+                run.return_value = props.replace(key, other)
+                with self.assertRaises(install.InstallError):
+                    manager.stop(label)
+                self.assertEqual(run.call_args.args[0], "show")
+
+    @patch.object(install, "LINUX", False)
     def test_templates_use_four_jobs_and_isolate_caddy(self):
         root = self.base / "Application Support/BugPilot"
         wrapper = self.base / ".local/bin/bugpilot"
@@ -896,6 +968,7 @@ class InstallerTests(unittest.TestCase):
         self.assertIn("https://demo.local:9443", result.stdout)
         self.assertEqual(list(user.iterdir()), [])
 
+    @patch.object(install, "LINUX", False)
     def test_dry_run_reports_conflicting_ports_and_path_source_without_writes(self):
         source = self.release_source()
         path = self.terminal_bin("preflight")
@@ -947,6 +1020,7 @@ class InstallerTests(unittest.TestCase):
                     None, install.LABELS, previous=self.base, api_port=29555
                 )
 
+    @patch.object(install, "LINUX", False)
     def test_custom_ports_flow_into_templates_and_wrapper(self):
         self.assertEqual(
             install.validated_ports(9443, 19761, 19762), (9443, 19761, 19762)
@@ -1005,6 +1079,7 @@ class InstallerTests(unittest.TestCase):
         self.assertIn("export BUGPILOT_API_PORT=19761", wrapper)
         self.assertIn("export BUGPILOT_EXTERNAL_PORT=19762", wrapper)
 
+    @patch.object(install, "LINUX", False)
     def test_installer_accepts_any_python_3_13_patch_and_rejects_other_minors(self):
         with (
             patch.object(install.sys, "platform", "darwin"),
@@ -1920,6 +1995,7 @@ class InstallerTests(unittest.TestCase):
             "PATH": "/usr/bin",
         }, wrapper
 
+    @patch.object(install, "LINUX", False)
     def test_start_restarts_serving_agents_after_a_rebind(self):
         env, wrapper = self.managed_services()
         output = StringIO()
@@ -1943,6 +2019,7 @@ class InstallerTests(unittest.TestCase):
             "LAN binding moved to https://192.168.10.7:8443", output.getvalue()
         )
 
+    @patch.object(install, "LINUX", False)
     def test_rebind_preflights_new_address_before_config_dns_or_service_changes(self):
         env, wrapper = self.managed_services()
         root = Path(env["BUGPILOT_HOME"])
@@ -2004,6 +2081,7 @@ class InstallerTests(unittest.TestCase):
         self.assertEqual(install.exported(release, "BUGPILOT_LAN_IP"), "192.168.10.7")
         dns.assert_called_once()
 
+    @patch.object(install, "LINUX", False)
     def test_rebind_alone_touches_no_agent_when_the_binding_is_fine(self):
         env, _ = self.managed_services()
         with (
@@ -2018,6 +2096,7 @@ class InstallerTests(unittest.TestCase):
         start.assert_not_called()
         self.assertEqual(output.getvalue(), "")
 
+    @patch.object(install, "LINUX", False)
     def test_invalid_managed_path_stops_restart_before_rebinding(self):
         env, wrapper = self.managed_services()
         root = Path(env["BUGPILOT_HOME"])
@@ -2035,6 +2114,7 @@ class InstallerTests(unittest.TestCase):
         agents.assert_not_called()
         self.assertEqual(wrapper.read_bytes(), invalid)
 
+    @patch.object(install, "LINUX", False)
     def test_start_names_a_binding_that_left_while_offline(self):
         env, _ = self.managed_services()
         output = StringIO()
@@ -2052,6 +2132,7 @@ class InstallerTests(unittest.TestCase):
             output.getvalue(),
         )
 
+    @patch.object(install, "LINUX", False)
     def test_uninstall_services_removes_service_wrappers_and_plists(self):
         env, wrapper = self.managed_services()
         root = Path(env["BUGPILOT_HOME"])
@@ -2085,6 +2166,7 @@ class InstallerTests(unittest.TestCase):
         self.assertIn(str(user / ".sdkman/candidates/gradle/current/bin"), entries)
         self.assertIn(str(user / ".fvm/default/bin"), entries)
 
+    @patch.object(install, "LINUX", False)
     def test_direct_restart_and_rebind_preserve_custom_ports_and_lan_ip(self):
         env, wrapper = self.managed_services()
         root = Path(env["BUGPILOT_HOME"])
@@ -2307,6 +2389,7 @@ class InstallerTests(unittest.TestCase):
         python.symlink_to(host_python)
         return python
 
+    @patch.object(install, "LINUX", False)
     def test_stop_invokes_preview_stop_via_managed_release_python(self):
         env, _wrapper = self.managed_services()
         user = Path(env["HOME"])
@@ -2481,6 +2564,7 @@ class InstallerTests(unittest.TestCase):
         with patch.dict(os.environ, env, clear=True):
             self.assertIsNone(install._active_preview_state(user))
 
+    @patch.object(install, "LINUX", False)
     def test_rebind_and_restart_rebind_stale_lan_preview(self):
         env, wrapper = self.managed_services()
         user = Path(env["HOME"])
@@ -2971,6 +3055,7 @@ class InstallerTests(unittest.TestCase):
             v1.name,
         )
 
+    @patch.object(install, "LINUX", False)
     def test_upgrade_sandbox_probe_skips_when_unavailable_and_rolls_back_on_failure(
         self,
     ):

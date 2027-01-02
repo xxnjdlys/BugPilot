@@ -363,7 +363,7 @@ def invoke(
         "LANG": "en_US.UTF-8",
         "TMPDIR": str(session / "tmp"),
         # Same trust store the service user's tools use; no proxy or API key is ever injected.
-        "NODE_EXTRA_CA_CERTS": "/private/etc/ssl/cert.pem",
+        "NODE_EXTRA_CA_CERTS": isolation.CA_BUNDLE,
         "BUGPILOT_TASK_ROOT": str(Path(root).resolve()),
         "BUGPILOT_BASH_PROFILE": str(profile),
         "BUGPILOT_BASH_DEFAULT_TIMEOUT": str(isolation.DEFAULT_BASH_TIMEOUT),

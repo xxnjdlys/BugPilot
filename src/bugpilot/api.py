@@ -1817,9 +1817,12 @@ def create_app(entry: str = "lan", *, warm_agents: bool = False) -> FastAPI:
     )
 
     @app.get("/healthz", include_in_schema=False)
-    def health() -> dict[str, str]:
+    def health(request: Request) -> dict[str, str]:
         value = {"service": "bugpilot", "version": __version__}
-        if db.maintenance():
+        if db.maintenance() or (
+            request.headers.get("X-BugPilot-Expected-Release") == db.RELEASE.name
+            and db.RELEASE.parent == db.home() / "versions"
+        ):
             value["release"] = db.RELEASE.name
         if app.state.preview_id:
             value.update(

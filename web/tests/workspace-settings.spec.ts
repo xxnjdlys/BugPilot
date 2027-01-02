@@ -141,6 +141,10 @@ describe('设置中心', () => {
     await vi.waitFor(() => expect(view.get('h2').text()).toBe('局域网根证书'))
     expect(view.text()).toContain('AAAA·AAAA')
     expect(view.text()).toContain('https://192.168.1.20:8443/cert')
+    await view
+      .findAll('[role="tab"]')
+      .find((btn) => btn.text() === 'iPhone / iPad')!
+      .trigger('click')
     expect(view.get('a[href="/cert/bugpilot-root-ca.mobileconfig"]').text()).toContain(
       '.mobileconfig',
     )

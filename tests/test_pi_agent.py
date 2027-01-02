@@ -175,10 +175,12 @@ class Mock(http.server.BaseHTTPRequestHandler):
 
 
 @unittest.skipUnless(
-    sys.platform == "darwin"
-    and Path("/usr/bin/sandbox-exec").is_file()
-    and pi_stub.available(),
-    "requires the real Pi and macOS sandbox-exec",
+    pi_stub.available()
+    and (
+        (sys.platform == "darwin" and Path("/usr/bin/sandbox-exec").is_file())
+        or (sys.platform == "linux" and isolation.host.probe_host().supported)
+    ),
+    "requires the real Pi and a working Seatbelt or Bubblewrap sandbox",
 )
 class PiAgentTest(unittest.TestCase):
     def setUp(self):
@@ -535,14 +537,20 @@ class PiAgentTest(unittest.TestCase):
         self.assertTrue((self.task / "fresh" / "dir" / "file.txt").is_file())
         self.assertEqual((self.task / ".git").read_text(), "gitdir: /elsewhere\n")
 
+    def assert_inaccessible(self, text):
+        if sys.platform == "linux":
+            self.assertIn("No such file or directory", text)
+        else:
+            self.assertIn("Operation not permitted", text)
+
     def test_bash_runs_inside_the_sandbox_with_a_whitelisted_environment(self):
         result = self.invoke("bash")
         self.assertEqual(result.report, REPORT)
         texts = [text for _, text in self.tool_results()]
-        self.assertIn("Operation not permitted", texts[0])
+        self.assert_inaccessible(texts[0])
         self.assertIn("EXIT=1", texts[0])
         self.assertNotIn("mock-key", texts[0])
-        self.assertIn("Operation not permitted", texts[1])
+        self.assert_inaccessible(texts[1])
         self.assertIn("CACHE_OK", texts[2])
         self.assertIn("HOME=" + str(self.session / "home"), texts[2])
         self.assertTrue(texts[2].rstrip("\n").endswith("0"), texts[2])
@@ -594,7 +602,16 @@ class PiAgentTest(unittest.TestCase):
             "NODE_PATH=" + os.pathsep.join(isolation._GLOBAL_NODE_MODULES), texts[4]
         )
         self.assertIn(
-            "BROWSERS=" + str(Path.home() / "Library/Caches/ms-playwright"), texts[4]
+            "BROWSERS="
+            + str(
+                Path.home()
+                / (
+                    ".cache/ms-playwright"
+                    if sys.platform == "linux"
+                    else "Library/Caches/ms-playwright"
+                )
+            ),
+            texts[4],
         )
 
     def test_run_without_a_report_is_reported_as_such(self):
@@ -643,11 +660,13 @@ class PiAgentTest(unittest.TestCase):
         )
         self.assertEqual(result.report, REPORT, (result.error, result.detail))
         for _, text in self.tool_results():
-            self.assertIn("Operation not permitted", text)
+            self.assert_inaccessible(text)
             self.assertNotIn("custom-key", text)
-        self.assertIn(
-            str(self.custom.resolve()), (self.session / "bash.sb").read_text()
-        )
+        profile = (self.session / "bash.sb").read_text()
+        if sys.platform == "linux":
+            self.assertNotIn(str(self.custom.resolve()), profile)
+        else:
+            self.assertIn(str(self.custom.resolve()), profile)
 
     def assert_no_leftover(self, marker):
         alive = subprocess.run(

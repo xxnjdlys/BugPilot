@@ -3,7 +3,7 @@
  *
  * Pi keeps the credentials and talks to the provider; only its tools are constrained:
  *   1. `bash` is rebuilt with `createBashTool(cwd, { operations })` so every command runs
- *      as `/usr/bin/sandbox-exec -f <profile> /bin/bash -c <command>` with a whitelisted
+ *      through Seatbelt or Bubblewrap with a whitelisted
  *      environment. Pi's own local backend would spawn the shell detached, in a process
  *      group of its own that BugPilot could no longer stop; the custom operations keep the
  *      command in Pi's process group, so ending the Pi run ends everything it started.
@@ -20,7 +20,7 @@
  *
  * Configuration comes from the environment BugPilot sets for the Pi process:
  *   BUGPILOT_TASK_ROOT     worktree directory the Agent may touch
- *   BUGPILOT_BASH_PROFILE  Seatbelt profile file for the bash tool
+ *   BUGPILOT_BASH_PROFILE  Seatbelt profile or JSON Bubblewrap arguments outside the task
  *   BUGPILOT_BASH_ENV      JSON object with the complete environment of every command
  */
 import type { BashOperations, ExtensionAPI } from "@earendil-works/pi-coding-agent";
@@ -142,9 +142,13 @@ function clip(value: unknown, name: string, max: number): string {
 const operations: BashOperations = {
   async exec(command, cwd, { onData, signal, timeout }) {
     if (signal?.aborted) throw new Error("aborted");
+    const linux = process.platform === "linux";
+    const args = linux
+      ? [...JSON.parse(fs.readFileSync(PROFILE, "utf8")), "--"]
+      : ["-f", PROFILE];
     const child = spawn(
-      "/usr/bin/sandbox-exec",
-      ["-f", PROFILE, "/bin/bash", "-c", command],
+      linux ? "/usr/bin/bwrap" : "/usr/bin/sandbox-exec",
+      [...args, "/bin/bash", "-c", command],
       {
         cwd,
         // Never the incoming environment: it carries the whole Pi process, API keys included.

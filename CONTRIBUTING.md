@@ -1,6 +1,6 @@
 # 参与 BugPilot
 
-服务端目前支持保持登录的 macOS 桌面会话，修复和构建依赖 Seatbelt。浏览器和外部助手可以在其他设备上使用。开发基于 `develop`，请在独立目录和临时数据根复现问题。安全问题按[私密反馈说明](SECURITY.md)处理。
+服务端支持 macOS 桌面会话（launchd、Seatbelt）和 Linux 普通用户会话（systemd、Bubblewrap）。先按[检查环境](docs/INSTALL.md#检查环境)核对宿主机。Linux 贡献者还可在专用测试机上做[宿主验证](docs/ARCHITECTURE.md#linux-宿主验证)。浏览器和外部助手可以在其他设备上使用。开发基于 `develop`，请在独立目录和临时数据根复现问题。安全问题按[私密反馈说明](SECURITY.md)处理。
 
 ## 准备与检查
 

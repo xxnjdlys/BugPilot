@@ -372,10 +372,17 @@ def parser(*, json_errors=False) -> argparse.ArgumentParser:
 
     guide_verify = guide_sub.add_parser(
         "verify",
-        help="在主分支快照与同款 Seatbelt 沙箱中实测运行测试/构建命令并预热依赖缓存",
+        help="在主分支快照与隔离沙箱中运行测试/构建命令并预热依赖缓存",
     )
     _add_global_flags(guide_verify)
     guide_verify.add_argument("--project", metavar="ID", help="默认按当前目录选择项目")
+    if sys.platform == "linux":
+        guide_verify.add_argument(
+            "--fetch-deps",
+            action="append",
+            metavar="FILE",
+            help="仅本次允许按主分支清单从 npm 或 PyPI 官方源预取依赖，可重复指定仓库相对路径。项目命令仍断网",
+        )
     guide_verify.add_argument(
         "--repo", metavar="REPO", help="多仓库项目指定目标仓库名或路径"
     )

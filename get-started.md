@@ -4,7 +4,7 @@
 
 ## 1. 确认范围
 
-用 `pwd` 和 `git rev-parse --show-toplevel` 确认位置。问「本次只安装或检查 BugPilot，还是同时接入当前 Git 仓库或另一个本地仓库？」列出识别到的根目录。当前目录是 BugPilot 源码时，另行确认是否要把它本身登记为项目。没有 Git 时先记录用户选择，工具就绪后再核对路径。
+用 `pwd` 确认位置，在 Git 工作区用 `git rev-parse --show-toplevel` 核对根目录。已校验的发行包解压目录无需 `.git`，只用作安装来源。问「本次只安装或检查 BugPilot，还是同时接入当前 Git 仓库或另一个本地仓库？」列出识别到的根目录。当前目录是 BugPilot 源码时，另行确认是否要把它本身登记为项目。没有 Git 时先记录用户选择，工具就绪后再核对路径。
 
 全程遵守以下约定。
 
@@ -15,8 +15,8 @@
 
 ## 2. 查现状，再决定是否安装
 
-1. 按[检查环境](docs/INSTALL.md#检查环境)确认普通用户、macOS 桌面会话和 `sandbox-exec` 可用。其他环境停止，不绕过沙箱。若只有本指南，从同一可信来源取得 `docs/INSTALL.md`。例如使用已确认提交的原始文件时，保留地址中的仓库和提交号，将末尾的 `get-started.md` 换成 `docs/INSTALL.md`。需要先取发行包时可用文末附录，须已有 Python 3.13 并取得下载许可。
-2. 已有受管 CLI 时先核实来源与安装根，再按[接入能力检查](docs/INSTALL.md#自动化接入)记录版本与支持的参数（含 `guide --help`）。能力齐全且未要求升级，直接到第 3 步。缺少能力时先申请升级，未升级仅做已支持的只读检查。
+1. 运行 `uname -s` 和 `id -u`，按[检查环境](docs/INSTALL.md#检查环境)确认普通用户。Darwin 需要 macOS 桌面会话和 `sandbox-exec`。Linux 需要 systemd 用户会话和 `/usr/bin/bwrap`，按安装说明检查缺少的包，预演必须通过真实隔离检查。遇到 AppArmor 或内核限制请交管理员处理，不能关闭防护、绕过沙箱或改用 root。其他系统停止。若只有本指南，从同一可信提交取得 `docs/INSTALL.md`，只需把地址末尾的 `get-started.md` 换成 `docs/INSTALL.md`。下载发行包前须已有 Python 3.13 和下载许可。
+2. 已有受管 CLI 时先核实来源与安装根，再按[接入能力检查](docs/INSTALL.md#自动化接入)记录版本与支持的参数（含 `guide verify --help`，Linux 预取需支持 `--fetch-deps`）。能力齐全且未要求升级，直接到第 3 步。缺少能力时先申请升级，未升级仅做已支持的只读检查。
 3. 新装或获准升级时，按[准备和安装](docs/INSTALL.md#准备和安装)核对缺失工具。优先用户指定的可信安装材料，否则先尝试[预构建包](#附录下载并校验发行包)。将候选版本与本机版本按数字段比较，低于当前版本时停止并说明，恢复旧版需单独取得确认。同版本也要核实构建来源和接入能力。区分无发行包、无访问权限、限流和网络失败，404 无法确定是哪一种。没有可用包时，经确认可用可信源码的指定提交在临时目录构建。**校验或解包异常立即停止，禁止自动回退。**
 4. 新装先[预演](docs/INSTALL.md#预演与启动)，展示数据目录、局域网绑定、端口、登录自启与依赖下载。确认后用同样的选项正式安装。端口冲突须协商后重试。已有版本按[升级、恢复和停用](docs/INSTALL.md#升级恢复和停用)执行，先等待任务并备份，勿强停任务。失败后核对原服务，保留恢复材料。
 5. 安装或升级成功后，使用受管 CLI **重新执行第 2 项能力检查**，核对实际版本与选定版本。缺参数、版本不符或服务未恢复时不要登记。
@@ -25,7 +25,7 @@
 
 运行 `bugpilot doctor --json`，按[自动化字段](docs/INSTALL.md#自动化接入)判断结果。
 
-1. **服务**。检查 `host.supported`、`sqlite.quick_check`、`tools`、`services.api.healthy`、`services.lan_https.healthy` 和 `lan.binding_stale`。若 `lan.loopback_only` 为真，先交付本机入口，需要手机访问时另行征得同意，按[局域网和证书](docs/INSTALL.md#局域网和证书)恢复。已停服务经同意才执行 `bugpilot start`，它可能重连受管隧道。`external.tunnel_running` 单独报告，外网故障不等同于本机安装失败。
+1. **服务**。检查 `host.supported`、`sqlite.quick_check`、`tools`、`services.api.healthy`、`services.lan_https.healthy` 和 `lan.binding_stale`。若 `lan.loopback_only` 为真，先交付本机入口，需要手机访问时另行征得同意，按[局域网和证书](docs/INSTALL.md#局域网和证书)恢复。已停服务经同意才执行 `bugpilot start`，macOS 上它可能重连受管隧道。`external.tunnel_running` 单独报告，外网故障不等同于本机安装失败。
 2. **管理员**。仅安装服务可跳过账号与模型配置。交付 `services.api.url`，按[管理员登录](docs/INSTALL.md#管理员登录)指引本人操作。`admin_initialized=true` 时沿用现有码。为 false 时确认首次安装还是旧版未保存明文，先告知换码会注销会话。用户操作后再查状态，不接触邀请码。
 3. **模型**。检查 `agent.active`、`agent.pi_ready`、`agent.error` 和 `agent.providers`。分别处理缺工具、未登录和模型不可用。按 [Agents](docs/INSTALL.md#agents) 指引用户登录，运行 `bugpilot agents refresh` 后无论退出码如何都复查 `doctor --json`，必要时由管理员在网页选模型。切换服务商影响所有启用项目，须重新核对授权。就绪仅代表本地检查通过。
 
@@ -78,8 +78,10 @@
 
 **验证自动化测试并配置开发规范。** 拿到项目编号 `ID` 后，保持业务仓库只读，让项目的自动化验证在隔离沙箱中真正跑通：
 
+Linux 项目命令仅能使用沙箱内部回环网络。核对登记主分支的清单。旧版缺少 `--fetch-deps` 时仅使用现有缓存，需预取则先征得升级许可。缺 npm 或 Python 依赖时按[Linux 依赖预取](docs/INSTALL.md#linux-依赖预取)展示清单路径、官方源、将披露的包名和版本、缓存范围及完整命令。单独获得本次下载许可后，在下方验证命令中追加 `--fetch-deps package-lock.json` 或 `--fetch-deps requirements.txt`，子目录用仓库相对路径，多份清单逐一授权。首次验证通过后省略下载参数复测缓存，开发规范只记录沙箱内的离线命令。未获许可或包源不支持时说明缺口，不在沙箱外运行项目脚本。
+
 1. **工具链兜底**：若仓库缺少版本声明文件导致沙箱默认选中不兼容的高版本 SDK，运行 `"$HOME/.local/bin/bugpilot" guide set --project "$ID" --toolchain <工具>=<精确版本> --json` 锁定沙箱兜底版本（多仓加 `--repo "$name"`）。
-2. **隔离沙箱实测预演**：只读查看仓库脚本、测试目录与锁文件，按最高可用水位拟定**单次非交互（non-watch）**验证命令（① 有单测/接口测试则跑依赖安装 + 单测 + 构建；② 无单测但有静态检查/构建则跑类型/语法检查 + 构建，Web 项目且 `playwright.ready` 为真时补充启动本地服务并用 Playwright 无头 Chromium 冒烟检查；③ 依赖未入库 `.env` 或外部数据库时剥离出可离线跑通的子集）。说明拟运行的命令（将在主分支临时快照沙箱中执行并预热 `~/.bugpilot/cache`），获准后运行：
+2. **隔离沙箱实测预演**：只读查看仓库脚本、测试目录与锁文件，优先选择覆盖范围最大的可行检查，拟定**单次非交互（non-watch）**验证命令（① 有单测/接口测试则跑依赖安装 + 单测 + 构建；② 无单测但有静态检查/构建则跑类型/语法检查 + 构建，Web 项目且 `playwright.ready` 为真时补充启动本地服务并用 Playwright 无头 Chromium 冒烟检查；③ 依赖未入库 `.env` 或外部数据库时剥离出可离线跑通的子集）。说明命令将在主分支临时快照中执行，分别确认执行和缓存写入。macOS 的 Seatbelt 沙箱可联网，须确认允许联网下载。Linux 按上述规则另行确认预取。获准后运行：
    ```sh
    "$HOME/.local/bin/bugpilot" guide verify --project "$ID" --command "<依赖安装与验证命令>" --json
    ```
@@ -94,7 +96,7 @@
 
 ## 6. 按需配置，可全部跳过
 
-根据 `recommendations.preview_candidates` 和用户需求只列相关选项。先查现状，已有配置不覆盖。用实际项目编号。用户选中后再读取对应章节。
+先按宿主系统筛选。Linux 跳过依赖 Seatbelt 的预览构建、签名和 macOS 自动隧道管理。`recommendations.preview_candidates` 只表示识别到项目类型，不保证宿主具备构建能力。只列用户需要且当前可用的选项。先查现状，已有配置不覆盖。用实际项目编号。用户选中后再读取对应章节。
 
 - [网页静态预览](docs/INSTALL.md#可选网页静态预览) 先 `bugpilot static-preview show --project ID --json`，支持纯静态 HTML、本地打包脚本（如 `build.sh`）以及 Vue / React / Vite / Astro / Svelte / Nuxt / Next 静态导出 / uni-app H5，支持局域网 HTTPS（含手机扫码）或仅本机回环；获准才登记、启用并复查。
 - [自有局域网域名真证书](docs/INSTALL.md#可选自有局域网域名真证书)：如用户拥有托管在阿里云 DNS 或 Cloudflare DNS 的自有域名，并希望手机与微信扫码免装自签根证书，可指引用户在本人终端运行 `bugpilot domain set`（DNS 凭据由本人隐藏输入，不经助手）。
@@ -107,7 +109,7 @@
 
 再查 `doctor --json`，已登记项目逐仓复查 `inspect --json`。按服务、管理员、Pi 授权、项目登记与修复开关、各仓 SDK、开发规范与沙箱测试验证、合入、可选功能逐项标明就绪、待核对或跳过。只报告已验证的结果，列出已完成项、跳过项和恢复步骤。
 
-- **服务**。给出实际本机地址、管理员登录方式、模型状态。仅安装或未登记时不要虚构项目。无人值守需保持 Mac 登录、唤醒且联网。
+- **服务**。给出实际本机地址、管理员登录方式、模型状态。仅安装或未登记时不要虚构项目。无人值守需保持宿主机唤醒、联网和用户会话可用。
 - **项目**。给出编号、基线、访问范围、修复及合入状态。提示已登录用户在工作台点「刷新项目」。新登记用 `local_admin_url`、`lan_url` 和 `url`。已有项目可用 `services.api.url`、`lan.url` 或已启用的外网主机加 `/p/ID`。本机 HTTPS 探活不能证明手机可达。只分享已验证的入口，二维码指向 `url`，回环地址不能给手机。需要[局域网证书](docs/INSTALL.md#局域网和证书)时让用户核实指纹、仅分发 `root.crt`。
 - **首次使用**。请用户按 [README](README.md#第一次提报与复测) 自行提报与复测，不代为提报或确认关闭。需要暂停时可用 `bugpilot pause --project ID`。
 
@@ -125,7 +127,7 @@
 
 ## 附录：下载并校验发行包
 
-仅在第 2 步选择 GitHub Release 时使用。在临时目录用 `python3.13 -I - "$installed"` 从标准输入运行。`installed` 取核实的本机数字版本（如 `0.1.1`），仅首次安装传空字符串。仅接受同一 Release 的唯一一对资产。本开发分支的示例要求新版发行清单。已发布版本请使用对应版本指南，旧包缺文件时停止，不要把开发分支的文件补入旧包。摘要校验用于检查完整性，还需确认发布者可信。成功后以打印的目录为发行根，继续第 2 步的预演。
+仅在第 2 步选择 GitHub Release 时使用。在临时目录用 `python3.13 -I - "$installed"` 从标准输入运行。`installed` 取核实的本机数字版本（如 `0.1.1`），仅首次安装传空字符串。仅接受同一 Release 中与当前平台匹配的唯一一对资产。请使用与发行包配套的指南。旧包缺文件时停止，不要把开发分支的文件补入旧包。摘要校验用于检查完整性，还需确认发布者可信。成功后以打印的目录为发行根，继续第 2 步的预演。
 
 ```python
 import ast
@@ -149,12 +151,15 @@ headers = {"Accept": "application/vnd.github+json", "User-Agent": "BugPilot-Inst
 with urlopen(Request(f"https://api.github.com/repos/{repo}/releases/latest", headers=headers), timeout=20) as response:
     release = json.load(response)
 names = [asset["name"] for asset in release["assets"]]
-archives = [n for n in names if re.fullmatch(r"bugpilot-[0-9]+\.[0-9]+\.[0-9]+-macos\.tar\.gz", n)]
+system = {"darwin": "macos", "linux": "linux"}.get(sys.platform)
+if not system:
+    raise SystemExit("不支持当前宿主系统")
+archives = [n for n in names if re.fullmatch(rf"bugpilot-[0-9]+\.[0-9]+\.[0-9]+-{system}\.tar\.gz", n)]
 if len(archives) != 1:
-    raise SystemExit("没有唯一的 macOS 发行包")
+    raise SystemExit(f"没有唯一的 {system} 发行包")
 name = archives[0]
 tag = release["tag_name"]
-if tag.removeprefix("v") != name.removeprefix("bugpilot-").removesuffix("-macos.tar.gz") or names.count(name + ".sha256") != 1:
+if tag.removeprefix("v") != name.removeprefix("bugpilot-").removesuffix(f"-{system}.tar.gz") or names.count(name + ".sha256") != 1:
     raise SystemExit("版本不符或缺少唯一校验文件")
 if installed and tuple(map(int, tag.removeprefix("v").split("."))) < tuple(map(int, installed.split("."))):
     raise SystemExit("发行版本低于本机，停止升级")
@@ -200,7 +205,8 @@ for relative in ("scripts/install.py", "get-started.md", "docs/INSTALL.md", "src
                  "src/bugpilot/__main__.py",
                  "src/bugpilot/mcp_server.py", "src/bugpilot/agent_connect.py",
                  "src/bugpilot/plugin_assets/plugin.json",
-                 "src/bugpilot/guides.py", "src/bugpilot/inspect_env.py", "src/bugpilot/cert.py",
+                 "src/bugpilot/guides.py", "src/bugpilot/linux_deps.py", "src/bugpilot/inspect_env.py",
+                 "src/bugpilot/cert.py",
                  "src/bugpilot/domain.py", "src/bugpilot/previews/static.py",
                  "src/bugpilot/previews/ios.py", "src/bugpilot/previews/install_page.py",
                  "LICENSE", "requirements.txt", "requirements.lock", "SECURITY.md", "CONTRIBUTING.md",

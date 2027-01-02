@@ -1,24 +1,31 @@
 # BugPilot
 
-开源、设备无关的多项目 Bug 管理与隔离自动修复工作台。服务端目前运行在一台常驻登录的 macOS 宿主机上，团队成员可在任意手机、平板、Windows/Linux/macOS 浏览器及主流 AI 编程助手中提报问题、查看进度并完成复测。提报成员复测确认后，满足条件的修复按项目设置合入本地基线。管理员关闭时默认不合入，可逐单选择。BugPilot 不会自动推送或部署。
+开源、设备无关的多项目 Bug 管理与隔离自动修复工作台。服务端目前运行在一台常驻登录的 macOS 或 Linux 宿主机上，团队成员可在任意手机、平板、Windows/Linux/macOS 浏览器及主流 AI 编程助手中提报问题、查看进度并完成复测。提报成员复测确认后，满足条件的修复按项目设置合入本地基线。管理员关闭时默认不合入，可逐单选择。BugPilot 不会自动推送或部署。
 
 > **Alpha 阶段与支持矩阵**
 >
 > | 角色 / 端 | 支持平台 | 当前验证状态 |
 > | --- | --- | --- |
 > | 宿主机服务端与隔离修复 | macOS（Apple Silicon / Intel，需桌面会话与 Seatbelt） | Apple Silicon 自动化回归已闭环；全新 Intel Mac 与真实服务升级恢复待社区实机验收 |
+> | Linux 宿主机安装与项目接入 | systemd 用户会话、Bubblewrap | 已在 Ubuntu ARM64 虚拟机验证安装、升级、回滚、[npm 和 Python 依赖预取](docs/INSTALL.md#linux-依赖预取)与断网验证。真实模型、其他发行版和实体机待验收 |
 > | Web 工作台与扫码直装 | iOS / Android / Windows / Linux / macOS 浏览器 | 桌面与移动端自动化验证已闭环；Android 真机覆盖安装与 iPhone 真机无线 OTA 待实机验收 |
 > | 外部 AI 助手插件（MCP / Skill） | macOS / Linux / Windows 主流 AI 编程助手 | 本机与跨平台便携包单测已闭环；Windows / Linux 跨机实操待社区实机验收 |
 >
 > 建议先在非核心测试仓库试用，遇到问题或发现隔离/权限隐患请先阅读[安全反馈](SECURITY.md)。
 
-自动修复需要可用的 Pi、模型授权与 macOS Seatbelt。项目授权后，问题、评论、截图、开发规范和必要的源码片段可能发送给所选模型服务商。仅登记允许这样处理的仓库。
+自动修复需要可用的 Pi、模型授权与可用的系统沙箱（macOS Seatbelt 或 Linux Bubblewrap）。项目授权后，问题、评论、截图、开发规范和必要的源码片段可能发送给所选模型服务商。仅登记允许这样处理的仓库。
 
 ## 用 AI 引导安装
 
 稳定版使用 `master` 的指南与对应的 [Release](https://github.com/xxnjdlys/BugPilot/releases)。开发版 `develop` 可能包含同版本号的新能力，请按当前源码的[交互指南](get-started.md)和[安装说明](docs/INSTALL.md)操作。
 
-把下面的话复制给 Antigravity、Cursor、Z Code、Codex 或 Claude Code：
+**本地试装**时，先进入已校验发行包的解压目录或可信的 BugPilot 源码根目录。macOS 和 Linux 可以给助手同一句话：
+
+```text
+帮我安装并接入 BugPilot。请按当前目录的 get-started.md 使用这份安装材料，授权项向我确认，凭据由我自己输入。
+```
+
+**使用已发布版本**时，先确认对应 Release 包含当前平台的安装包和校验文件，再把下面的话复制给 Antigravity、Cursor、Z Code、Codex 或 Claude Code：
 
 ```text
 帮我安装并接入 BugPilot。请读取 https://raw.githubusercontent.com/xxnjdlys/BugPilot/master/get-started.md，按指南完成工具补齐、项目登记、开发规范配置与隔离沙箱自动化测试验证；授权项向我确认，凭据由我自己输入。
@@ -30,14 +37,16 @@
 
 ## 手工快速上手
 
-1. **安装一次。** 在 macOS 桌面会话中按[准备和安装](docs/INSTALL.md#准备和安装)选择发行包或源码。安装器不改动 `~/.zshrc`；若 `~/.local/bin` 尚未加入 `PATH`，可按安装完成提示在当前终端或 `~/.zshrc` 中追加 `export PATH="$HOME/.local/bin:$PATH"`，或直接使用 `"$HOME/.local/bin/bugpilot"`（下文简写为 `bugpilot`）。核对体检中的本机 API 和 HTTPS。
+1. **安装一次。** 在 macOS 桌面或 Linux systemd 用户会话中按[准备和安装](docs/INSTALL.md#准备和安装)选择发行包或源码。安装器不修改 shell 配置。若 `~/.local/bin` 尚未加入 `PATH`，可按安装完成提示在当前终端或对应的 shell 配置文件中追加 `export PATH="$HOME/.local/bin:$PATH"`，或直接使用 `"$HOME/.local/bin/bugpilot"`（下文简写为 `bugpilot`）。核对体检中的本机 API 和 HTTPS。
 2. **登录本机与模型。** 首次使用按[管理员登录](docs/INSTALL.md#管理员登录)运行 `bugpilot admin-code` 获取管理员邀请码，打开本机 HTTP 地址（默认 `http://127.0.0.1:18761`）登录，无需安装证书。若 Pi 未就绪，按 [Agents](docs/INSTALL.md#agents) 完成 `pi auth login` 与 `bugpilot agents refresh`。
-3. **一站式接入项目。** 进入有本地提交的独立 Git 仓库或其目标子目录，在交互终端直接运行 `bugpilot init`（也可直接传目录参数 `bugpilot init /path/to/repo`）：向导会先校验仓库 Git 基线，再依次自动检查服务、管理员码与多栈 SDK（原生复用 `n`/`nvm`/`fnm`/`Volta`/`mise`/`asdf`、`pyenv`/Homebrew/`uv`、`SDKMAN`/Homebrew JDK、`FVM`/独立 Flutter SDK、`GVM`/Homebrew Go，无需切换已有版本管理器），确认主分支与访问范围，自动探测项目的自动化测试命令（不向业务仓库写文件，可在隔离沙箱中实测跑通并预热缓存），经同意后识别签名并登记预览，分别选择是否开启「修复后自动构建 / 出码」与「复测确认后自动合入」。新授权默认关闭，按 Esc 可取消当前操作。也可先只读体检再进入向导：
+3. **一站式接入项目。** 进入有本地提交的独立 Git 仓库或其目标子目录，在交互终端直接运行 `bugpilot init`（也可直接传目录参数 `bugpilot init /path/to/repo`）：向导会先校验仓库 Git 基线，再依次自动检查服务、管理员码与多栈 SDK（原生复用 `n`/`nvm`/`fnm`/`Volta`/`mise`/`asdf`、`pyenv`/Homebrew/`uv`、`SDKMAN`/Homebrew JDK、`FVM`/独立 Flutter SDK、`GVM`/Homebrew Go，无需切换已有版本管理器），确认主分支与访问范围，自动探测项目的自动化测试命令（不向业务仓库写文件，可在隔离沙箱中实测跑通并预热缓存），单独选择是否开启「复测确认后自动合入」。macOS 还可授权识别签名、登记预览和开启「修复后自动构建 / 出码」。新授权默认关闭，按 Esc 可取消当前操作。也可先只读体检再进入向导：
 
 ```sh
 "$HOME/.local/bin/bugpilot" inspect .
 "$HOME/.local/bin/bugpilot" init
 ```
+
+Linux 默认仅本机可访问。手机访问需按[局域网和证书](docs/INSTALL.md#局域网和证书)指定本机私有 IPv4。项目命令无法直连外网，缺少 npm 或 Python 依赖时可按清单[单次授权预取](docs/INSTALL.md#linux-依赖预取)。
 
 首次登记或新增仓库要确认允许将源码片段、规范、问题、评论与截图发送给所选模型服务商。直接回车会取消。访问范围可先选「仅局域网」。已关联其他项目时，先核对编号和暂停状态，通常可沿用原项目。[自动化接入](docs/INSTALL.md#自动化接入)需要显式授权。
 

@@ -176,6 +176,21 @@ def _probe(argv, cwd=Path("/"), extra=None):
 def _version_probe(executable, scope, *, python=False):
     # Revalidate immediately before spawning, and execute only the canonical file.
     target = _executable(executable, scope)
+    if target and sys.platform == "linux":
+        args = ("-I", "-S") if python else ()
+        return _probe(
+            [
+                host.LINUX_SANDBOX,
+                *host.linux_sandbox_args(),
+                "--ro-bind",
+                str(scope),
+                str(scope),
+                "--",
+                str(target),
+                *args,
+                "--version",
+            ]
+        )
     if not target or sys.platform != "darwin" or not os.access(_SANDBOX, os.X_OK):
         return ""
     read_scopes = [

@@ -38,14 +38,19 @@ def _git(cwd: Path, *args: str) -> str:
 
 
 @unittest.skipUnless(
-    sys.platform == "darwin" and Path("/usr/bin/sandbox-exec").is_file(),
-    "requires macOS sandbox-exec",
+    (sys.platform == "darwin" and Path("/usr/bin/sandbox-exec").is_file())
+    or (sys.platform == "linux" and isolation.host.probe_host().supported),
+    "requires Seatbelt or a working systemd and Bubblewrap session",
 )
 class ManagedGuidesTests(unittest.TestCase):
     def setUp(self):
-        cache = subprocess.check_output(
-            ["/usr/bin/getconf", "DARWIN_USER_CACHE_DIR"], text=True
-        ).strip()
+        cache = (
+            None
+            if sys.platform == "linux"
+            else subprocess.check_output(
+                ["/usr/bin/getconf", "DARWIN_USER_CACHE_DIR"], text=True
+            ).strip()
+        )
         tmp = tempfile.TemporaryDirectory(prefix="bd-guides-", dir=cache)
         self.addCleanup(tmp.cleanup)
         self.base = Path(tmp.name).resolve()
@@ -196,6 +201,38 @@ class ManagedGuidesTests(unittest.TestCase):
         payload = json.loads(out)
         self.assertEqual(payload["error_kind"], "operation")
         self.assertIn("隔离执行目录", payload["error"])
+
+    @unittest.skipUnless(sys.platform == "linux", "Linux dependency prefetch")
+    def test_linux_fetch_is_explicit_bound_to_archive_and_fails_closed(self):
+        from bugpilot import linux_deps
+
+        self.write_repo("requirements.txt", "example==1.0.0\n")
+        _git(self.repo, "add", "requirements.txt")
+        _git(self.repo, "commit", "-qm", "pin dependency")
+        self.write_repo("requirements.txt", "different==2.0.0\n")
+        pid = self.register_primary()
+        with patch.object(
+            linux_deps, "_read", side_effect=ValueError("blocked")
+        ) as read:
+            self.assertTrue(guides.verify_in_sandbox(pid, "true")["ok"])
+            read.assert_not_called()
+            code, out = self.run_cli(
+                "guide",
+                "verify",
+                "--project",
+                pid,
+                "--fetch-deps",
+                "requirements.txt",
+                "--command",
+                'touch "$npm_config_cache/unexpected"',
+                "--json",
+            )
+            self.assertEqual(code, 1, out)
+            self.assertIn("blocked", json.loads(out)["error"])
+            self.assertEqual(
+                read.call_args.args[:2], ("pypi.org", "/pypi/example/1.0.0/json")
+            )
+            self.assertFalse((self.pkg_cache / "npm/unexpected").exists())
 
     def test_verify_protects_raw_command_and_sandbox_output(self):
         pid = self.register_primary()
@@ -548,7 +585,8 @@ class ManagedGuidesTests(unittest.TestCase):
             pkg_json = self.home / ".n/lib/node_modules/playwright/package.json"
             pkg_json.parent.mkdir(parents=True, exist_ok=True)
             pkg_json.write_text('{"name":"playwright"}\n', encoding="utf-8")
-            chromium = self.home / "Library/Caches/ms-playwright/chromium-1169"
+            prefix = ".cache" if sys.platform == "linux" else "Library/Caches"
+            chromium = self.home / prefix / "ms-playwright/chromium-1169"
             chromium.mkdir(parents=True, exist_ok=True)
 
             ready = guides.probe_playwright(self.home)

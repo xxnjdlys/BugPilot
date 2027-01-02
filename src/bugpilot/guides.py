@@ -9,6 +9,7 @@ guide takes precedence and the managed guide stays dormant.
 
 from __future__ import annotations
 
+import http.client
 import json
 import os
 from pathlib import Path
@@ -17,6 +18,7 @@ import shlex
 import sqlite3
 import stat
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -675,7 +677,7 @@ def probe_playwright(home: Path | None = None) -> dict[str, object]:
         if pkg_found:
             break
 
-    browsers_dir = resolved_home / "Library/Caches/ms-playwright"
+    browsers_dir = resolved_home / host.PLAYWRIGHT_CACHE
     chromium_found = False
     try:
         if browsers_dir.is_dir() and not browsers_dir.is_symlink():
@@ -910,11 +912,22 @@ def detect_validation_commands(
                     py_texts += fpath.read_bytes()[:65536].decode("utf-8", "ignore")
                 except OSError:
                     pass
+        prefix = ""
+        if sys.platform == "linux" and (repo_root / "requirements.txt").is_file():
+            constraints = (
+                " -c requirements.lock"
+                if (repo_root / "requirements.lock").is_file()
+                else ""
+            )
+            prefix = (
+                f"{interpreter} -m venv .venv && .venv/bin/python -m pip install "
+                f"--no-index --only-binary=:all: -r requirements.txt{constraints} && .venv/bin/python -m "
+            )
         if "pytest" in py_texts.lower():
-            add("pytest -q", "运行 Pytest 自动化测试（推荐）")
+            add(prefix + "pytest -q", "运行 Pytest 自动化测试（推荐）")
         elif has_tests_dir:
             add(
-                f"{interpreter} -m unittest discover",
+                (prefix or f"{interpreter} -m ") + "unittest discover",
                 "运行 Python 标准库 unittest 测试（推荐）",
             )
         add(f"{interpreter} -m compileall -q .", "Python 全仓字节码语法检查")
@@ -1076,10 +1089,11 @@ def verify_in_sandbox(
     repo_selector: str | None = None,
     timeout: int = DEFAULT_VERIFY_TIMEOUT,
     expected: str | None = None,
+    fetch_deps: list[str] | None = None,
 ) -> dict[str, object]:
     """Run a non-destructive validation command in a disposable baseline snapshot sandbox.
 
-    Uses the exact same Seatbelt `bash_profile` and `bash_env` as a real Pi repair,
+    Uses the exact same `bash_profile` and `bash_env` as a real Pi repair,
     leaving the business repository untouched while warming `~/.bugpilot/cache`.
     """
     from .previews import shared
@@ -1177,6 +1191,51 @@ def verify_in_sandbox(
         ) as exc:
             raise ValueError(str(exc)) from None
 
+        started = time.monotonic()
+        run_cmd = cmd
+        fetched = None
+        if sys.platform == "linux":
+            from . import linux_deps
+
+            args = json.loads(profile_text)
+            if fetch_deps:
+                try:
+                    fetched = linux_deps.fetch(
+                        snapshot_dir,
+                        repo_root,
+                        fetch_deps,
+                        session_dir,
+                        started + timeout,
+                    )
+                except (
+                    OSError,
+                    KeyError,
+                    AttributeError,
+                    TypeError,
+                    RecursionError,
+                    ImportError,
+                    http.client.HTTPException,
+                ) as exc:
+                    raise ValueError(
+                        f"依赖预取失败（{type(exc).__name__}），未执行验证命令"
+                    ) from None
+                if fetched["npm"]:
+                    args.extend(
+                        [
+                            "--ro-bind",
+                            str(session_dir / "tarballs"),
+                            "/run/bugpilot-npm",
+                        ]
+                    )
+                    run_cmd = (
+                        '(cd "$HOME" && npm cache add --offline --ignore-scripts --no-audit /run/bugpilot-npm/*.tgz) || exit $?\n'
+                        + cmd
+                    )
+            args.extend(linux_deps.mounts([repo_root]))
+            profile_text = json.dumps(args)
+        elif fetch_deps:
+            raise ValueError("--fetch-deps 仅用于 Linux 沙箱")
+
         profile_file = session_dir / "verify.sb"
         profile_file.write_text(profile_text, encoding="utf-8")
         profile_file.chmod(0o600)
@@ -1190,12 +1249,14 @@ def verify_in_sandbox(
             "CI": "true",
         }
 
-        started = time.monotonic()
+        remaining = timeout - (time.monotonic() - started) if fetch_deps else timeout
+        if remaining <= 0:
+            raise ValueError("依赖预取超时，未运行验证命令")
         timed_out = False
         tail = bytearray()
         total_bytes = 0
         proc = subprocess.Popen(
-            [isolation.SANDBOX, "-f", str(profile_file), "/bin/bash", "-c", cmd],
+            isolation.bash_command(profile_file, run_cmd),
             cwd=snapshot_dir,
             env=env,
             stdin=subprocess.DEVNULL,
@@ -1217,7 +1278,7 @@ def verify_in_sandbox(
         reader = threading.Thread(target=drain, daemon=True)
         reader.start()
         try:
-            proc.wait(timeout=timeout)
+            proc.wait(timeout=remaining)
         except subprocess.TimeoutExpired:
             timed_out = True
             shared.kill_group(proc)
@@ -1240,6 +1301,7 @@ def verify_in_sandbox(
             "repo": target["name"],
             "branch": branch,
             "baseline_commit": repo_entry.base,
+            **({"prefetched": fetched} if fetched else {}),
             "files": file_count,
             "command": cmd,
             "exit_code": -1 if timed_out else proc.returncode,

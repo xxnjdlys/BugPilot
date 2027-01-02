@@ -77,7 +77,8 @@ class HostCapabilityTests(unittest.TestCase):
             self.assertFalse(as_root.supported)
             self.assertTrue(as_root.is_root)
 
-        linux = host.probe_host(platform_name="linux")
+        with patch.object(host, "linux_sandbox_ready", return_value=False):
+            linux = host.probe_host(platform_name="linux")
         self.assertFalse(linux.supported)
         self.assertEqual(linux.service_manager, "systemd")
         self.assertEqual(linux.sandbox_kind, "bubblewrap")
@@ -86,6 +87,23 @@ class HostCapabilityTests(unittest.TestCase):
         win = host.probe_host(platform_name="win32")
         self.assertFalse(win.supported)
         self.assertEqual(win.sandbox_kind, "none")
+
+    def test_linux_requires_nonroot_user_manager_and_working_sandbox(self):
+        with (
+            patch.object(host.os, "getuid", return_value=501),
+            patch.object(host.os, "access", return_value=True),
+            patch.object(host, "_linux_user_manager", return_value=True) as manager,
+            patch.object(host, "linux_sandbox_ready", return_value=True) as sandbox,
+        ):
+            self.assertTrue(host.probe_host(platform_name="linux").supported)
+            manager.return_value = False
+            self.assertFalse(host.probe_host(platform_name="linux").supported)
+            manager.return_value = True
+            sandbox.return_value = False
+            self.assertFalse(host.probe_host(platform_name="linux").supported)
+            sandbox.return_value = True
+            with patch.object(host.os, "getuid", return_value=0):
+                self.assertFalse(host.probe_host(platform_name="linux").supported)
 
     def test_pi_uses_service_node_when_global_node_changes(self):
         from bugpilot import agents

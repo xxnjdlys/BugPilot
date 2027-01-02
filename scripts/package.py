@@ -1,5 +1,5 @@
 #!/usr/bin/env python3.13
-"""Create a macOS BugPilot distribution from an already built SPA."""
+"""Package the prebuilt SPA and sources for the current host platform."""
 
 import argparse
 import gzip
@@ -18,7 +18,10 @@ else:
 
 def build(root, output=None):
     version = validate_payload(root)
-    release = f"bugpilot-{version}-macos"
+    system = {"darwin": "macos", "linux": "linux"}.get(sys.platform)
+    if not system:
+        raise InstallError("Unsupported release platform")
+    release = f"bugpilot-{version}-{system}"
     output = Path(output) if output else root / "dist" / f"{release}.tar.gz"
     if not output.name.endswith(".tar.gz") or any(c in output.name for c in "\n\r\\"):
         raise InstallError("The package filename must end with .tar.gz.")
@@ -72,7 +75,7 @@ def main():
     parser.add_argument(
         "--output",
         type=Path,
-        help="destination .tar.gz file (default: dist/bugpilot-VERSION-macos.tar.gz)",
+        help="destination .tar.gz file (default: dist/bugpilot-VERSION-PLATFORM.tar.gz)",
     )
     args = parser.parse_args()
     print(build(SOURCE, args.output))

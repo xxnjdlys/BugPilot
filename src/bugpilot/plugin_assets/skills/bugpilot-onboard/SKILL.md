@@ -13,7 +13,7 @@ description: 在 BugPilot 常驻宿主机上执行服务体检（doctor）、项
    - 先检查本机是否存在受管 CLI（默认路径 `"$HOME/.local/bin/bugpilot"`）。
    - 若当前电脑**未安装 BugPilot 服务端**（例如团队成员在自己的 Windows / Linux / Mac 电脑上仅安装了跨平台协同插件），请明确告知：仓库登记、沙箱规范验证与签名绑定只能在运行 BugPilot 服务的常驻宿主机终端操作；当前电脑可直接使用 `bugpilot_*` MCP 工具提报、查进度与复测。
 2. **宿主机平台支持范围**：
-   - 运行 `"$HOME/.local/bin/bugpilot" doctor --json` 检查 `host.supported`。当前服务端隔离修复正式支持 macOS 桌面会话与 Seatbelt（`sandbox-exec`）；非受支持宿主环境立即停止安装或登记，**严禁绕过沙箱**。
+   - 运行 `"$HOME/.local/bin/bugpilot" doctor --json` 检查 `host.supported`。宿主机需要 macOS 桌面会话与 Seatbelt（`sandbox-exec`），或 Linux systemd 用户会话与通过实际隔离检查的 Bubblewrap（`bwrap`）；非受支持宿主环境立即停止安装或登记，**严禁绕过沙箱**。
 
 ## 2. 全程必须遵守的四条铁律
 
@@ -52,7 +52,7 @@ description: 在 BugPilot 常驻宿主机上执行服务体检（doctor）、项
 ### 第四步：隔离沙箱实测验证与托管开发规范配置
 拿到项目编号 `ID` 后，逐仓验证。多仓时为每条 `guide` 命令附上 `--repo "$target"` 选定对应仓库。
 1. **工具链兜底（按需）**：`"$HOME/.local/bin/bugpilot" guide set --project "$ID" --toolchain <工具>=<精确版本> --json`。
-2. **沙箱实测预演与缓存预热**：只读查看项目测试脚本与锁文件，拟定**单次非交互（non-watch）**检查命令（如依赖安装 + 单测 + 类型检查/构建），先确认命令，再单独确认联网下载依赖和写入缓存，均获准后运行：
+2. **沙箱实测预演与缓存预热**：只读查看测试脚本和锁文件，拟定单次非交互命令，先确认执行命令和写入缓存。macOS 的 Seatbelt 沙箱可联网，另行取得联网下载许可。Linux 项目命令仅能访问沙箱内部回环网络，可直接使用已有缓存。缺依赖时检查 `guide verify --help` 是否支持 `--fetch-deps`，展示主分支清单的相对路径、将向 npm 或 PyPI 官方源披露的包名和版本。逐份获准后仅本次追加 `--fetch-deps <清单相对路径>`，通过后去掉下载参数复测。未获下载许可或旧版缺参数时只做离线验证，不能在宿主直接执行项目脚本。
    ```sh
    "$HOME/.local/bin/bugpilot" guide verify --project "$ID" --command "<单次验证命令>" --json
    ```
@@ -65,5 +65,6 @@ description: 在 BugPilot 常驻宿主机上执行服务体检（doctor）、项
    ```
 
 ### 第五步：可选预览向导与本机 AI 助手连接
-- 根据 `recommendations.preview_candidates`（`static` / `wechat` / `android` / `ios`）：网页静态预览可用 `bugpilot static-preview set --project "$ID"`；涉及签名或上传私钥的端，指引用户在项目终端运行一次 `bugpilot init` 一站式向导或 `bugpilot <wechat|android|ios> set`。
+- Linux 跳过依赖 Seatbelt 的预览构建和签名。候选类型不代表宿主支持构建。
+- macOS 根据 `recommendations.preview_candidates`（`static` / `wechat` / `android` / `ios`）：网页静态预览可用 `bugpilot static-preview set --project "$ID"`；涉及签名或上传私钥的端，指引用户在项目终端运行一次 `bugpilot init` 一站式向导或 `bugpilot <wechat|android|ios> set`。
 - 若用户希望将 BugPilot 插件同步到宿主机上的其他 AI 助手（Antigravity、Claude Code、Codex、Z Code、Kimi Code、MiniMax Code 等），先运行 `"$HOME/.local/bin/bugpilot" connect list --json` 展示检测结果，由用户指定需要接入的助手后运行 `"$HOME/.local/bin/bugpilot" connect --agent <名称> --json`（或经用户同意加 `--all` 同步全部；人工在终端直接运行 `bugpilot connect` 可使用空格键多选交互），或用 `connect export` 导出跨电脑插件包供团队其他成员使用。

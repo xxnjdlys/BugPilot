@@ -1,8 +1,8 @@
-"""Seatbelt policy for the Pi Agent's bash tool. Pi itself stays outside: it keeps the credentials.
+"""Sandbox policy for the Pi Agent's bash tool. Pi stays outside with its credentials.
 
 The user's home and source checkouts are hidden except for the runtime, caches
-and Git metadata that verification needs. Outbound access is limited to DNS, 443
-and local test services. This profile assumes trusted projects and package caches.
+and Git metadata that verification needs. Linux uses a private network namespace.
+Seatbelt allows DNS, 443 and local tests. Projects and package caches must be trusted.
 """
 
 from collections.abc import Iterable, Sequence
@@ -19,6 +19,11 @@ from . import host
 
 
 SANDBOX = host.MACOS_SANDBOX
+CA_BUNDLE = (
+    "/etc/ssl/certs/ca-certificates.crt"
+    if sys.platform == "linux"
+    else "/private/etc/ssl/cert.pem"
+)
 SYSTEM_PATH = "/usr/bin:/bin:/usr/sbin:/sbin"
 # Commands every build/repair sandbox refuses outright: they reach other apps or the host itself.
 HOST_BLOCKED_TOOLS = (
@@ -341,7 +346,11 @@ def bash_env(session, *, repositories=(), toolchains=None):
     flutter_extra: dict[str, str] = {}
     sandbox_home = Path(session) / "home"
     if tools.get("FLUTTER_ROOT") or tools.get("FLUTTER_SUPPRESS_ANALYTICS"):
-        pub_url, storage_url = host.resolve_pub_urls()
+        pub_url, storage_url = (
+            host.OFFICIAL_PUB_URLS
+            if sys.platform == "linux"
+            else host.resolve_pub_urls()
+        )
         flutter_extra = {
             "FLUTTER_SUPPRESS_ANALYTICS": "true",
             "COCOAPODS_DISABLE_STATS": "true",
@@ -379,8 +388,13 @@ def bash_env(session, *, repositories=(), toolchains=None):
         "CI": "true",
         "CONTINUOUS_INTEGRATION": "true",
         "npm_config_yes": "true",
+        **(
+            {"npm_config_offline": "true", "PIP_NO_INDEX": "1"}
+            if sys.platform == "linux"
+            else {}
+        ),
         "PW_TEST_HTML_REPORT_OPEN": "never",
-        "SSL_CERT_FILE": "/private/etc/ssl/cert.pem",
+        "SSL_CERT_FILE": CA_BUNDLE,
         # No user or system Git configuration: no credentials, no identity to push with.
         "GIT_CONFIG_NOSYSTEM": "1",
         "GIT_CONFIG_GLOBAL": os.devnull,
@@ -400,7 +414,7 @@ def bash_env(session, *, repositories=(), toolchains=None):
         **cache_env(),
         "NODE_PATH": _global_node_modules(),
         # Playwright's browsers stay under the real HOME, which the temporary HOME cannot see.
-        "PLAYWRIGHT_BROWSERS_PATH": str(Path.home() / "Library/Caches/ms-playwright"),
+        "PLAYWRIGHT_BROWSERS_PATH": str(Path.home() / host.PLAYWRIGHT_CACHE),
     }
 
 
@@ -428,8 +442,10 @@ def _runtime_paths(home: Path) -> list[Path]:
         ".rbenv/versions",
         ".rustup/toolchains",
         "Library/Android/sdk",
-        "Library/Caches/ms-playwright",
+        host.PLAYWRIGHT_CACHE,
     ]
+    if sys.platform == "linux":
+        roots.append("Android/Sdk")
     candidates = [home / path for path in (*roots, *host.USER_MANAGER_REL_BINS)]
     candidates.extend(host.flutter_sdk_roots(home))
     directories = [
@@ -612,6 +628,33 @@ def probe_sandbox_profile(
 """
 
 
+def _linux_bash_profile(task, read, writes, git_dirs, hidden):
+    # Do not bind /, HOME, /etc, the real /tmp, host sockets, or the session
+    # containing the guard's policy. Git writes always belong to the Worker.
+    args = host.linux_sandbox_args()
+    for path in [*read, *git_dirs]:
+        if path.resolve() != path or not path.exists():
+            raise IsolationError("只读工具链或 Git 目录无效")
+        args.extend(["--ro-bind", str(path), str(path)])
+    for path in writes:
+        if any(path.is_relative_to(root) for root in hidden):
+            raise IsolationError("Linux 写入目录与受保护路径重叠")
+        args.extend(["--bind", str(path), str(path)])
+    for marker in (task / ".git", *task.glob("*/.git")):
+        if marker.is_symlink() or marker.resolve() != marker:
+            raise IsolationError("不安全的 Git 元数据路径")
+        if marker.exists():
+            args.extend(["--ro-bind", str(marker), str(marker)])
+    return args
+
+
+def bash_command(profile_file: Path, command: str) -> list[str]:
+    if sys.platform == "linux":
+        args = json.loads(profile_file.read_text(encoding="utf-8"))
+        return [host.LINUX_SANDBOX, *args, "--", "/bin/bash", "-c", command]
+    return [SANDBOX, "-f", str(profile_file), "/bin/bash", "-c", command]
+
+
 def bash_profile(task, sources, session, cwd=None, secrets=(), *, readonly_git=True):
     """Apply the build sandbox's local-test policy to Agent and guide commands (Git metadata read-only by default)."""
     from . import db
@@ -640,7 +683,9 @@ def bash_profile(task, sources, session, cwd=None, secrets=(), *, readonly_git=T
         read.append(gradle[1])
     git_dirs = [source / ".git" for source in sources]
     git_writes = (
-        [] if readonly_git else [git / name for git in git_dirs for name in _AGENT_GIT]
+        []
+        if readonly_git or sys.platform == "linux"
+        else [git / name for git in git_dirs for name in _AGENT_GIT]
     )
     hidden = [session, worktrees, previews, *sources, *private]
     cache = checked_agent_cache(hidden)
@@ -662,6 +707,13 @@ def bash_profile(task, sources, session, cwd=None, secrets=(), *, readonly_git=T
             root.is_relative_to(path) or path.is_relative_to(root) for path in hidden
         )
     ]
+    if sys.platform == "linux":
+        from . import linux_deps
+
+        profile = _linux_bash_profile(
+            task, read, writes, git_dirs, [*sources, *private, previews]
+        )
+        return json.dumps([*profile, *linux_deps.mounts(sources)])
     profile = sandbox_profile(
         deny=[
             home,

@@ -330,11 +330,32 @@ class DetectionTests(unittest.TestCase):
             self.assertNotIn("(allow network", argv[2])
             self.assertNotIn("(allow file-write", argv[2])
         with (
+            patch("bugpilot.detect.sys.platform", "darwin"),
             patch("bugpilot.detect._SANDBOX", sandbox.with_name("absent")),
             patch("bugpilot.detect._probe") as probe,
         ):
             self.assertEqual(_version_probe(alias, alias.parent), "")
         probe.assert_not_called()
+        with (
+            patch("bugpilot.detect.sys.platform", "linux"),
+            patch("bugpilot.detect._probe", return_value="") as probe,
+        ):
+            self.assertEqual(_version_probe(alias, alias.parent), "")
+            probe.assert_called_once()
+            argv = probe.call_args.args[0]
+            self.assertEqual(argv[0], "/usr/bin/bwrap")
+            self.assertIn("--unshare-all", argv)
+            self.assertEqual(
+                argv[-6:],
+                [
+                    "--ro-bind",
+                    str(alias.parent),
+                    str(alias.parent),
+                    "--",
+                    str(executable),
+                    "--version",
+                ],
+            )
         alias.unlink()
         alias.symlink_to(self.write("outside-node", executable=True))
         with (

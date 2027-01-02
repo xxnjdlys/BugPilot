@@ -1,4 +1,4 @@
-"""Smoke-test a locally built release in a disposable macOS user directory."""
+"""Smoke-test a locally built release in a disposable user directory."""
 
 import argparse
 from contextlib import closing
@@ -145,7 +145,10 @@ def verify(archive: Path, directory: Path):
         )
     )
     user = directory / "user"
-    data = user / "Library/Application Support/BugPilot"
+    linux = sys.platform == "linux"
+    data = user / (
+        ".local/share/bugpilot" if linux else "Library/Application Support/BugPilot"
+    )
     repo = directory / "sample"
     repo.mkdir()
     cli = user / ".local/bin/bugpilot"
@@ -154,7 +157,14 @@ def verify(archive: Path, directory: Path):
         "HOME": str(user),
         "BUGPILOT_HOME": str(data),
         "LANG": "en_US.UTF-8",
-        "PIP_CACHE_DIR": str(Path.home() / "Library/Caches/pip"),
+        "PIP_CACHE_DIR": str(
+            Path.home() / (".cache/pip" if linux else "Library/Caches/pip")
+        ),
+        **{
+            k: os.environ[k]
+            for k in ("PIP_NO_INDEX", "PIP_FIND_LINKS")
+            if k in os.environ
+        },
         "GIT_CONFIG_NOSYSTEM": "1",
         "GIT_CONFIG_GLOBAL": os.devnull,
         "TMPDIR": str(directory),
@@ -223,8 +233,20 @@ def verify(archive: Path, directory: Path):
                         "--no-auto-merge",
                     )
                 )
-        verify_sandbox_probe(data / "current", data, env, directory)
-        print(action, "sandbox-exec Path A & placeholder QR probe passed", flush=True)
+        if linux:
+            run(
+                python,
+                "-I",
+                "-c",
+                "import sys;sys.path.insert(0,sys.argv[1]);from bugpilot.host import probe_host;assert probe_host().supported",
+                data / "current/src",
+            )
+            print(action, "Bubblewrap probe passed", flush=True)
+        else:
+            verify_sandbox_probe(data / "current", data, env, directory)
+            print(
+                action, "sandbox-exec Path A & placeholder QR probe passed", flush=True
+            )
 
     run("git", "init", "-qb", "main")
     (repo / "README.md").write_text("# Release smoke test\n")
@@ -264,6 +286,20 @@ def verify(archive: Path, directory: Path):
     assert (
         json.loads(run(cli, "inspect", "--json"))["registration"]["id"] == created["id"]
     )
+    if linux:
+        verified = json.loads(
+            run(
+                cli,
+                "guide",
+                "verify",
+                "--project",
+                created["id"],
+                "--command",
+                f"test -f README.md && test ! -e '{repo}/README.md' && test ! -e '{data}/bugpilot.sqlite3' && touch scratch",
+                "--json",
+            )
+        )
+        assert verified["ok"] and not (repo / "scratch").exists()
     run(cli, "pause")
     assert (
         before == (repo / ".git/config").read_bytes()

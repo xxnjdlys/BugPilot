@@ -2,6 +2,11 @@
 
 ## 0.2.0 (Alpha)
 
+### 安装与接入
+- macOS 和 Linux 共用 [Get Started](get-started.md)，按平台选择发行包和校验文件。Linux 需要 systemd 用户会话和通过隔离实测的 Bubblewrap，默认仅本机访问。
+- Linux 支持在 `init` 或 `guide verify --fetch-deps` 中逐次授权[预取 npm 和 Python 依赖](docs/INSTALL.md#linux-依赖预取)。项目命令仍只能访问沙箱内部回环网络。
+- 修复升级回滚时安装器无法确认运行版本目录、误报恢复失败的问题。
+
 ### 安全与可靠性
 - 修复沙箱默认启用只读 Git（`readonly_git=True`）并设置 `GIT_OPTIONAL_LOCKS=0`，禁止写入源仓库 `.git/objects` 与其他 `bugpilot/*` 分支。
 - 补全 `_PROTECTED` 自举禁区（`tunnel.py`、`site.example.toml`、`scripts/openapi.py`、`tests/test_guardrails.py`、`tests/test_tunnel.py` 等），并将 `test_guardrails` 纳入所有后端改动的默认 L1 检查。

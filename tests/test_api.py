@@ -1419,6 +1419,17 @@ class ApiTest(unittest.TestCase):
             ("pending", 1, ""),
         )
 
+    def test_health_confirms_only_the_requested_installed_release(self):
+        release = self.root / "versions" / "0.2.0-test"
+        key = "X-BugPilot-Expected-Release"
+        with patch.object(db, "RELEASE", release):
+            for headers in ({}, {key: "0.2.0-other"}):
+                self.assertNotIn(
+                    "release", self.admin.get("/healthz", headers=headers).json()
+                )
+            result = self.admin.get("/healthz", headers={key: release.name}).json()
+            self.assertEqual(result["release"], release.name)
+
     def test_preview_cookie_and_health_do_not_replace_main_session(self):
         with patch.dict(
             os.environ,

@@ -1869,6 +1869,7 @@ def _run_guide_cli(args: argparse.Namespace, ui: UI) -> int:
                     pid,
                     cmd_str,
                     repo_selector=repo_sel,
+                    fetch_deps=getattr(args, "fetch_deps", None),
                     timeout=int(getattr(args, "timeout", 300)),
                 )
         else:
@@ -1876,6 +1877,7 @@ def _run_guide_cli(args: argparse.Namespace, ui: UI) -> int:
                 pid,
                 cmd_str,
                 repo_selector=repo_sel,
+                fetch_deps=getattr(args, "fetch_deps", None),
                 timeout=int(getattr(args, "timeout", 300)),
             )
 

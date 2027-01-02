@@ -486,6 +486,12 @@ def _services_ready(report: dict) -> bool:
     )
 
 
+def _repair_tools(system):
+    if system == "linux":
+        return ("git", "bwrap", "fd", "rg")
+    return ("git", "sandbox-exec", "fd")
+
+
 def _project_readiness(
     info: Project, report: dict | None, repositories: list[dict]
 ) -> dict:
@@ -497,7 +503,10 @@ def _project_readiness(
         report
         and report["host"]["supported"]
         and report["sqlite"]["quick_check"] == "ok"
-        and all(report["tools"][tool] for tool in ("git", "sandbox-exec", "fd"))
+        and all(
+            report["tools"].get(tool)
+            for tool in _repair_tools(report["host"].get("os_name"))
+        )
     )
     sdks_ready = bool(repositories) and all(repo["sdks_ready"] for repo in repositories)
     previews = {}
@@ -892,7 +901,7 @@ def _doctor_report(
         }
 
     tools: dict[str, str | None] = {}
-    for tool in ("git", "caddy", "sandbox-exec", "fd", "cloudflared"):
+    for tool in (*_repair_tools(sys.platform), "caddy", "cloudflared"):
         found = shutil.which(tool)
         tools[tool] = found
         if tool != "cloudflared":
