@@ -397,6 +397,7 @@ class DescriptionQuestion(Input):
 class DescriptionDraft(Input):
     description: Text
     question: DescriptionQuestion | None = None
+    needs_details: bool = False
 
 
 class Submission(Input):

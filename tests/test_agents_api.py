@@ -285,9 +285,9 @@ class AgentsApiWorkerTest(unittest.TestCase):
                 self.assertNotIn(secret, result.text)
                 self.assertNotIn(body["description"], str(run.call_args.args))
                 self.assertIn("--no-tools", run.call_args.args[0])
-                self.assertEqual(run.call_args.kwargs["timeout"], 8)
+                self.assertEqual(run.call_args.kwargs["timeout"], 30)
         with patch.object(
-            subprocess, "run", side_effect=subprocess.TimeoutExpired("pi", 8)
+            subprocess, "run", side_effect=subprocess.TimeoutExpired("pi", 30)
         ):
             self.assertEqual(self.member.post(self.assist, json=body).status_code, 504)
         self.assertEqual(self.member.get("/api/projects/A/bugs").json(), [])

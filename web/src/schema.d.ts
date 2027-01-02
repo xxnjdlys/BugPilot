@@ -1526,6 +1526,11 @@ export interface components {
         DescriptionDraft: {
             /** Description */
             description: string;
+            /**
+             * Needs Details
+             * @default false
+             */
+            needs_details?: boolean;
             question?: components["schemas"]["DescriptionQuestion"] | null;
         };
         /** DescriptionQuestion */

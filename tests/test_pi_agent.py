@@ -16,7 +16,11 @@ import unittest
 from unittest.mock import patch
 
 from bugpilot import agents, isolation, pi_agent
-from bugpilot.models import DescriptionDraft
+from bugpilot.models import (
+    DescriptionChoice,
+    DescriptionDraft,
+    DescriptionQuestion,
+)
 import pi_stub
 
 
@@ -387,7 +391,7 @@ class PiAgentTest(unittest.TestCase):
         self.server.script["draft"] = [json.dumps(answer, ensure_ascii=False)]
         text = "SCENARIO:draft 我点一下发送，对方收到两条。@secret.txt"
         actual = pi_agent.draft_description(self.runtime, text)
-        self.assertEqual(actual.model_dump(), answer)
+        self.assertEqual(actual.model_dump(), {**answer, "needs_details": False})
         self.assertEqual(len(self.server.requests), 1)
         sent = self.server.requests[0]
         self.assertFalse(sent.get("tools"))
@@ -406,6 +410,16 @@ class PiAgentTest(unittest.TestCase):
         self.assertNotIn(str(self.task), messages)
         self.assertNotIn("bugpilot_report", messages)
         self.assertFalse(list((self.home / ".pi/agent/sessions").rglob("*.jsonl")))
+
+    def test_description_without_details_preserves_original_even_if_rewritten(self):
+        self.server.script["draft"] = [
+            json.dumps({"needs_details": True, "description": "请改一下这个问题。"})
+        ]
+        original = "SCENARIO:draft 上次说的那个，还是老样子。麻烦改一下。"
+        draft = pi_agent.draft_description(self.runtime, original)
+        self.assertTrue(draft.needs_details)
+        self.assertEqual(draft.description, original)
+        self.assertIsNone(draft.question)
 
     def test_report_comes_from_the_tool_call_and_the_run_ends(self):
         result = self.invoke("report")
@@ -789,7 +803,8 @@ class PiAgentParseTest(unittest.TestCase):
         self.assertTrue(any("对方" in c.text for c in messages.question.choices))
 
         # Choosing a delayed response must not contradict a guessed one in the draft.
-        player = next((d for d in examples if "下一首" in d.description), None)
+        tracks = [d for d in examples if "下一首" in d.description]
+        player = next((d for d in tracks if d.question), None)
         self.assertIsNotNone(player, "缺少未说清哪个对象变化慢的示例")
         self.assertIsNotNone(player.question)
         self.assertNotIn("【预期行为】", player.description)
@@ -797,11 +812,193 @@ class PiAgentParseTest(unittest.TestCase):
             self.assertNotIn(detail, player.description)
             self.assertTrue(any(detail in c.text for c in player.question.choices))
 
+        known = next(d for d in tracks if "6 秒" in d.description)
+        self.assertIn("声音", known.description)
+        self.assertIsNone(known.question)
+
         # A stated goal belongs in the draft and needs no further confirmation.
         scroll = next((d for d in examples if "滚动位置" in d.description), None)
         self.assertIsNotNone(scroll, "缺少用户已说明滚动位置预期的示例")
         self.assertIn("【预期行为】", scroll.description)
         self.assertIsNone(scroll.question)
+
+        # System feedback between two actions belongs with the observed results.
+        share = next(d for d in examples if "相册" in d.description)
+        actions = share.description.split("【复现步骤】")[1]
+        steps, observed = actions.split("【实际现象】")
+        self.assertIn("「分享」", steps)
+        self.assertIn("「取消」", steps)
+        for feedback in ("滑出", "变白"):
+            self.assertNotIn(feedback, steps)
+            self.assertIn(feedback, observed)
+        self.assertIsNone(share.question)
+
+        # Checking again is a question, not something the user already tried.
+        profile = next(d for d in examples if "签名" in d.description)
+        self.assertNotIn("重新进入", profile.description)
+        self.assertIsNotNone(profile.question)
+        self.assertIn("重新进入", profile.question.text)
+        self.assertEqual(len(profile.question.choices), 2)
+
+        # Inactivity is context. An empty field does not imply clearing it.
+        idle = next(d for d in examples if "直播" in d.description)
+        self.assertNotIn("【复现步骤】", idle.description)
+        self.assertIn("没有操作屏幕", idle.description.split("【实际现象】")[1])
+        mail = next(d for d in examples if "地址栏" in d.description)
+        steps = mail.description.split("【复现步骤】")[1].split("【实际现象】")[0]
+        self.assertEqual(steps.strip(), "1. 在平板撰写邮件时点击地址栏。")
+        publish = next(d for d in examples if "标题为空" in d.description)
+        steps = publish.description.split("【复现步骤】")[1].split("【实际现象】")[0]
+        self.assertEqual(steps.strip(), "1. 在标题为空时点击「发布」。")
+
+    def test_description_prompt_key_order_and_recheck_contrast_example(self):
+        raw_outputs = [
+            line.removeprefix("示例输出：")
+            for line in pi_agent._DESCRIPTION_PROMPT.splitlines()
+            if line.startswith("示例输出：")
+        ]
+        self.assertTrue(raw_outputs)
+        for raw in raw_outputs:
+            parsed = json.loads(raw)
+            if "description" in parsed and "question" in parsed:
+                keys = list(parsed.keys())
+                self.assertLess(
+                    keys.index("description"),
+                    keys.index("question"),
+                    raw,
+                )
+        nickname = next(
+            (
+                DescriptionDraft.model_validate_json(raw)
+                for raw in raw_outputs
+                if "昵称" in raw
+            ),
+            None,
+        )
+        self.assertIsNotNone(nickname, "缺少刷新复查动作写入复现步骤的昵称对比示例")
+        steps = nickname.description.split("【复现步骤】")[1].split("【实际现象】")[0]
+        self.assertIn("刷新页面两次", steps)
+        self.assertIsNone(nickname.question)
+
+    def test_sanitize_question_strips_ungrounded_stage_transition_choice(self):
+        original = "点击导出按钮，要等 18 秒才开始。"
+        draft = DescriptionDraft(
+            description="点击导出按钮后延迟 18 秒才开始\n\n【复现步骤】\n1. 点击「导出」。\n【实际现象】点击后需等待 18 秒才开始。",
+            question=DescriptionQuestion(
+                text="你说的「才开始」指哪一项等待了 18 秒？",
+                choices=[
+                    DescriptionChoice(
+                        label="导出文件",
+                        text="点击导出后要等 18 秒文件才开始下载。",
+                    ),
+                    DescriptionChoice(
+                        label="进度或成功提示",
+                        text="点击导出后要等 18 秒才出现进度或成功提示。",
+                    ),
+                    DescriptionChoice(
+                        label="两者都慢",
+                        text="提示出现后要等 18 秒文件才开始下载。",
+                    ),
+                ],
+            ),
+        )
+        cleaned = pi_agent._sanitize_question(original, draft)
+        self.assertEqual(cleaned.description, draft.description)
+        self.assertIsNotNone(cleaned.question)
+        self.assertEqual(
+            [choice.label for choice in cleaned.question.choices],
+            ["导出文件", "进度或成功提示"],
+        )
+
+    def test_sanitize_question_drops_question_when_fewer_than_two_clean_choices(self):
+        original = "点提交按钮后半天没反应。"
+        draft = DescriptionDraft(
+            description="点击提交后无响应",
+            question=DescriptionQuestion(
+                text="你说的「没反应」指哪一项？",
+                choices=[
+                    DescriptionChoice(
+                        label="页面无变化",
+                        text="点击提交后页面没有任何变化。",
+                    ),
+                    DescriptionChoice(
+                        label="确认后卡住",
+                        text="弹出弹窗后页面一直卡住。",
+                    ),
+                ],
+            ),
+        )
+        cleaned = pi_agent._sanitize_question(original, draft)
+        self.assertEqual(cleaned.description, draft.description)
+        self.assertIsNone(cleaned.question)
+
+    def test_sanitize_question_keeps_choices_when_transition_noun_is_anchored(self):
+        cases = (
+            (
+                "reenter_in_question",
+                "在个人页改签名，点保存后提示成功，个人页还是旧签名。",
+                DescriptionDraft(
+                    description="保存签名提示成功后个人页仍显示旧签名",
+                    question=DescriptionQuestion(
+                        text="重新进入个人页后，显示的是哪条签名？",
+                        choices=[
+                            DescriptionChoice(
+                                label="仍是旧签名",
+                                text="重新进入个人页后仍显示旧签名。",
+                            ),
+                            DescriptionChoice(
+                                label="变为新签名",
+                                text="重新进入个人页后显示新签名。",
+                            ),
+                        ],
+                    ),
+                ),
+            ),
+            (
+                "prompt_in_label",
+                "点导出后要等 18 秒。",
+                DescriptionDraft(
+                    description="点击导出后延迟 18 秒",
+                    question=DescriptionQuestion(
+                        text="哪一项延迟了 18 秒？",
+                        choices=[
+                            DescriptionChoice(
+                                label="提示后开始",
+                                text="提示出现后才开始下载。",
+                            ),
+                            DescriptionChoice(
+                                label="下载开始",
+                                text="文件下载 18 秒后才开始。",
+                            ),
+                        ],
+                    ),
+                ),
+            ),
+            (
+                "prompt_in_original",
+                "点保存后出现提示，再等很久才变。",
+                DescriptionDraft(
+                    description="点击保存出现提示后变化延迟",
+                    question=DescriptionQuestion(
+                        text="哪一项变慢了？",
+                        choices=[
+                            DescriptionChoice(
+                                label="列表更新",
+                                text="提示出现后列表更新很慢。",
+                            ),
+                            DescriptionChoice(
+                                label="状态文案",
+                                text="提示出现后状态文案更新很慢。",
+                            ),
+                        ],
+                    ),
+                ),
+            ),
+        )
+        for name, original, draft in cases:
+            with self.subTest(case=name):
+                cleaned = pi_agent._sanitize_question(original, draft)
+                self.assertEqual(cleaned, draft)
 
     def test_logs_refuse_linked_files_before_truncation(self):
         root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
@@ -1028,6 +1225,73 @@ sys.exit(1)
             self.assertEqual(result.error, "crashed")
             self.assertEqual(result.exit_code, 1)
             self.assertEqual(result.detail, "OAuth refresh failed（退出码 1）")
+
+    def test_draft_description_timeout_scales_with_effective_thinking(self):
+        cases = (
+            ("off", ("off", "low", "high"), "off", 30),
+            ("explicit_low", ("off", "low", "high"), "low", 60),
+            ("reasoning_only_forced_on", ("low", "high"), "off", 60),
+        )
+        ok_stdout = (
+            json.dumps(
+                {
+                    "type": "message_end",
+                    "message": {
+                        "role": "assistant",
+                        "stopReason": "stop",
+                        "content": [
+                            {
+                                "type": "text",
+                                "text": json.dumps(
+                                    {"description": "点击导出后白屏", "question": None},
+                                    ensure_ascii=False,
+                                ),
+                            }
+                        ],
+                    },
+                },
+                ensure_ascii=False,
+            ).encode()
+            + b"\n"
+        )
+        for name, supported, requested, expected_timeout in cases:
+            with self.subTest(case=name):
+                runtime = agents.Runtime(
+                    agents.Profile("mock", "mock-1", True, True, supported),
+                    Path("/usr/bin/env"),
+                    Path("/tmp/pi.js"),
+                    agent_dir=Path("/tmp/agent"),
+                    thinking_level=requested,
+                )
+                self.assertEqual(pi_agent._draft_timeout(runtime), expected_timeout)
+                with patch.object(
+                    pi_agent.subprocess,
+                    "run",
+                    return_value=subprocess.CompletedProcess(
+                        args=[], returncode=0, stdout=ok_stdout
+                    ),
+                ) as run_mock:
+                    draft = pi_agent.draft_description(runtime, "点导出后页面白了")
+                self.assertEqual(draft.description, "点击导出后白屏")
+                self.assertEqual(run_mock.call_args.kwargs["timeout"], expected_timeout)
+
+        thinking_runtime = agents.Runtime(
+            agents.Profile("mock", "mock-1", True, True, ("low", "high")),
+            Path("/usr/bin/env"),
+            Path("/tmp/pi.js"),
+            agent_dir=Path("/tmp/agent"),
+            thinking_level="off",
+        )
+        with (
+            patch.object(
+                pi_agent.subprocess,
+                "run",
+                side_effect=subprocess.TimeoutExpired(cmd=["pi"], timeout=60),
+            ) as run_mock,
+            self.assertRaises(TimeoutError),
+        ):
+            pi_agent.draft_description(thinking_runtime, "点导出后页面白了")
+        self.assertEqual(run_mock.call_args.kwargs["timeout"], 60)
 
 
 if __name__ == "__main__":

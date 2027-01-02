@@ -121,6 +121,7 @@ describe('提报表单', () => {
         choices: [
           { label: '一条', text: '只显示一条。' },
           { label: '两条', text: '显示两条。' },
+          { label: '不确定', text: '我不确定。' },
         ],
       },
     }
@@ -175,13 +176,38 @@ describe('提报表单', () => {
         }),
       )
       const draft = view.get<HTMLTextAreaElement>('dialog textarea')
+      const original = view.get<HTMLDetailsElement>('dialog details')
+      expect(original.element.open).toBe(false)
+      await original.get('summary').trigger('click')
+      expect(original.element.open).toBe(true)
+      expect(original.get('p').text()).toBe(desc.element.value)
       expect(draft.element.value).toBe(data.description)
       const choices = view.findAll('.question button')
+      const question = view.get('.question')
+      expect(choices.map((choice) => choice.text())).toEqual(['一条', '两条', '不确定'])
+      expect(choices.map((choice) => choice.attributes('title'))).toEqual([
+        '只显示一条。',
+        '显示两条。',
+        undefined,
+      ])
+      expect(question.text()).not.toContain('已补充：')
       await choices[0]!.trigger('click')
       expect(draft.element.value).toContain('只显示一条。')
+      expect(question.text()).toContain('已补充：只显示一条。')
+      await choices[0]!.trigger('click')
+      expect(draft.element.value).toBe(data.description)
+      expect(question.text()).not.toContain('已补充：')
+      await choices[0]!.trigger('click')
+      expect(question.text()).toContain('已补充：只显示一条。')
+      await choices[1]!.trigger('click')
+      expect(draft.element.value).toContain('显示两条。')
+      expect(question.text()).toContain('已补充：显示两条。')
+      expect(question.text()).not.toContain('已补充：只显示一条。')
       await choices[2]!.trigger('click')
       expect(draft.element.value).toBe(data.description)
+      expect(question.text()).not.toContain('已补充：')
       await choices[1]!.trigger('click')
+      expect(question.text()).toContain('已补充：显示两条。')
       await draft.setValue('聊天' + draft.element.value)
       expect(desc.element.value).toBe('只发一次却有两条')
       await view.get('dialog .button-primary').trigger('click')
@@ -193,6 +219,24 @@ describe('提报表单', () => {
       expect(post).toHaveBeenCalledOnce()
       await view.get('.draft-notice button').trigger('click')
       expect(desc.element.value).toBe('只发一次却有两条')
+      view.unmount()
+    })
+
+    it.each([true, false])('根据明确标记显示补充引导，needs_details=%s', async (needsDetails) => {
+      const description = needsDetails ? '有这么一个问题，希望这样修改。' : '登录页按钮重叠'
+      vi.spyOn(api, 'POST').mockResolvedValue({
+        response: new Response(),
+        data: { description, question: null, needs_details: needsDetails },
+      })
+      const view = mount(ReportForm, { props: { ...props, assistant } })
+      await view.get('textarea').setValue(description)
+      await view.get('.assist-button').trigger('click')
+      await flushPromises()
+      expect(view.get('#draft-title').text()).toBe(
+        needsDetails ? '再补充一点细节' : '整理好了，看看对不对',
+      )
+      expect(view.get('dialog').text().includes('AI 保留了原文')).toBe(needsDetails)
+      expect(view.get<HTMLTextAreaElement>('dialog textarea').element.value).toBe(description)
       view.unmount()
     })
 
@@ -208,6 +252,8 @@ describe('提报表单', () => {
       expect(view.get('dialog [role=alert]').text()).toContain('无法连接')
       await view.get('dialog .button-primary').trigger('click')
       expect(post).toHaveBeenCalledTimes(2)
+      expect(view.get('dialog [role=status]').text()).toContain('正在整理')
+      expect(view.get<HTMLButtonElement>('dialog .button-primary').element.disabled).toBe(true)
       await view.get('dialog').trigger('cancel')
       expect(post).toHaveBeenNthCalledWith(
         2,
@@ -218,6 +264,77 @@ describe('提报表单', () => {
       await view.get('form').trigger('submit')
       expect(view.emitted('submit')?.[0]?.[0]).toMatchObject({ description: '原话' })
       view.unmount()
+    })
+
+    it('慢响应 6 秒后提示可保留原文，65 秒超时中止，关闭时清理计时器', async () => {
+      vi.useFakeTimers()
+      vi.spyOn(AbortSignal, 'timeout').mockImplementation((ms) => {
+        const timeout = new AbortController()
+        setTimeout(
+          () => timeout.abort(Object.assign(new Error('TimeoutError'), { name: 'TimeoutError' })),
+          ms,
+        )
+        return timeout.signal
+      })
+      const signals: AbortSignal[] = []
+      vi.spyOn(api, 'POST').mockImplementation((_path, init) => {
+        const signal = (init as { signal?: AbortSignal | null } | undefined)?.signal
+        if (signal instanceof AbortSignal) signals.push(signal)
+        return new Promise((_resolve, reject) => {
+          if (signal instanceof AbortSignal) {
+            signal.addEventListener('abort', () => reject(signal.reason), { once: true })
+          }
+        })
+      })
+      const view = mount(ReportForm, { props: { ...props, assistant } })
+      try {
+        await view.get('textarea').setValue('点击提交没有反应')
+        await view.get('.assist-button').trigger('click')
+        await flushPromises()
+        expect(signals).toHaveLength(1)
+        const firstSignal = signals[0]!
+        expect(view.get('dialog [role=status]').text()).toBe('正在整理你的描述…')
+        expect(firstSignal.aborted).toBe(false)
+
+        await vi.advanceTimersByTimeAsync(5_999)
+        expect(view.get('dialog [role=status]').text()).toBe('正在整理你的描述…')
+
+        await vi.advanceTimersByTimeAsync(1)
+        expect(view.get('dialog [role=status]').text()).toBe(
+          '模型响应较慢，仍在整理中…也可先点「保留原文」',
+        )
+
+        await vi.advanceTimersByTimeAsync(6_000)
+        expect(firstSignal.aborted).toBe(false)
+        expect(view.get('dialog [role=status]').text()).toBe(
+          '模型响应较慢，仍在整理中…也可先点「保留原文」',
+        )
+
+        await vi.advanceTimersByTimeAsync(52_999)
+        expect(firstSignal.aborted).toBe(false)
+
+        await vi.advanceTimersByTimeAsync(1)
+        await flushPromises()
+        expect(firstSignal.aborted).toBe(true)
+        expect(view.get('dialog [role=alert]').text()).toContain('请求超时')
+
+        await view.get('dialog .button-primary').trigger('click')
+        await flushPromises()
+        expect(signals).toHaveLength(2)
+        expect(view.get('dialog [role=status]').text()).toBe('正在整理你的描述…')
+
+        await vi.advanceTimersByTimeAsync(3_000)
+        expect(view.get('dialog [role=status]').text()).toBe('正在整理你的描述…')
+
+        await view.get('dialog .button-secondary').trigger('click')
+        await flushPromises()
+        expect(signals[1]!.aborted).toBe(true)
+        expect(view.find('dialog').exists()).toBe(false)
+        await vi.advanceTimersByTimeAsync(70_000)
+      } finally {
+        view.unmount()
+        vi.useRealTimers()
+      }
     })
   })
 
